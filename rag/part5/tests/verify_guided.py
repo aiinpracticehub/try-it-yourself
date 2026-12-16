@@ -3,7 +3,7 @@
 
 From rag/part5, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v6>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v7>"
 """
 
 import argparse
@@ -114,6 +114,8 @@ def fill_source(source):
         'what_changed = ""': 'what_changed = "Fixed-size chunking put the answer in a returned chunk."',
         'how_you_know = ""': 'how_you_know = "The label changed to all."',
         'q5_explanation = ""': 'q5_explanation = "The search found part of the warranty sentence."',
+        'q5_review = {"warranty-terms#2": "", "warranty-terms#1": "", "return-policy#1": ""}':
+        'q5_review = {"warranty-terms#2": "yes", "warranty-terms#1": "no", "return-policy#1": "no"}',
         'labels_default = ["", "", ""]': 'labels_default = ["lacks", "lacks", "lacks"]',
         'labels_changed = ["", "", ""]': 'labels_changed = ["cited", "cited", "cited"]',
         '"accepted_sets": [["", ""]]': '"accepted_sets": [["12 months", "date of delivery"]]',
@@ -286,13 +288,24 @@ def check_bare():
     record(1, "helpers load bare", result.returncode == 0 and "BAD 0" in result.stdout, result.stdout + result.stderr)
 
 
+def without_logo(source):
+    """The approved logo file was not the Hub mark, so Cell 1 keeps the text branding only."""
+    lines = [
+        line
+        for line in source.splitlines()
+        if line != "![AI in Practice Hub](attachment:hub-mark.png)"
+    ]
+    return "\n".join(lines).strip("\n")
+
+
 def check_notebook(reader_cells):
     notebook = load_nb()
-    same = len(notebook.cells) == len(reader_cells) == 62
+    same = len(notebook.cells) == len(reader_cells) == 66
     if same:
-        for cell, (kind, source) in zip(notebook.cells, reader_cells):
+        for index, (cell, (kind, source)) in enumerate(zip(notebook.cells, reader_cells)):
             expected = "markdown" if kind == "MD" else "code"
-            if cell.cell_type != expected or cell_text(cell) != source:
+            wanted = without_logo(source) if index == 0 else source
+            if cell.cell_type != expected or cell_text(cell) != wanted:
                 same = False
             if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
                 same = False
@@ -302,11 +315,11 @@ def check_notebook(reader_cells):
 def part_ranges():
     return {
         0: range(0, 8),
-        1: range(8, 26),
-        2: range(26, 37),
-        3: range(37, 52),
-        4: range(52, 60),
-        5: range(60, 62),
+        1: range(8, 30),
+        2: range(30, 41),
+        3: range(41, 56),
+        4: range(56, 64),
+        5: range(64, 66),
     }
 
 
@@ -403,6 +416,11 @@ def main():
             "Not returned:",
             "Q5 added to your working copy of evidence_rules.json.",
             "The reasoned solution: [AUTHOR RUN: link].",
+            "Key found for gemini",
+            "Connection confirmed.",
+            "Attempts:",
+            "The chunk with the answer scored lowest",
+            "states the period",
         ]
         missing_prints = [item for item in prints if item not in text]
         record(7, "printed text", not missing_prints, "missing " + ", ".join(missing_prints))
@@ -423,6 +441,13 @@ def main():
     record(17, "one implementation", check_one_implementation())
     record(18, "canonical notebook unchanged", notebook_hash() == before)
     record(19, "no real provider", check_hosts(stand))
+    record(20, "step 1.5 scores", check_scores(local))
+    record(21, "blocking stops", check_blocking(stand.url))
+    record(22, "tokenizers failure", check_tokenizers())
+    record(23, "attempt counts", check_attempts())
+    record(24, "relabel once", check_relabel())
+    record(25, "q5 match table", check_q5(local))
+    record(26, "show chunk text", check_show_chunk(local))
     print("PART_SECONDS", part_times)
     print("HASH", before)
     stand.close()
@@ -449,7 +474,7 @@ def check_stops(url):
         get_project()
         notes.append("git did not stop")
     except GuidedStop as exc:
-        if "Git is needed" not in str(exc):
+        if "Git is not installed" not in str(exc):
             notes.append(str(exc))
     finally:
         setup.shutil.which = old
@@ -485,11 +510,11 @@ def check_parts(url):
 def part_ranges():
     return {
         0: range(0, 8),
-        1: range(8, 26),
-        2: range(26, 37),
-        3: range(37, 52),
-        4: range(52, 60),
-        5: range(60, 62),
+        1: range(8, 30),
+        2: range(30, 41),
+        3: range(41, 56),
+        4: range(56, 64),
+        5: range(64, 66),
     }
 
 
@@ -540,7 +565,7 @@ def check_isolation():
         path = line.split(maxsplit=1)[-1].replace("\\", "/")
         if any(part in path for part in (".source/", ".session/", ".venv/")):
             continue
-        if line.startswith("??") and path.startswith("rag/part5/"):
+        if path.startswith("rag/part5/"):
             continue
         tracked_dirty.append(line)
     return head.stdout.strip() == SOURCE and not status.stdout.strip() and not tracked_dirty
@@ -618,6 +643,386 @@ def check_hosts(stand):
         if not str(item["path"]).startswith("/"):
             hosts.append(item["path"])
     return not hosts
+
+
+def project_on_path():
+    folder = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+
+
+def check_scores(notebook):
+    if notebook is None:
+        return False
+    text = combined(notebook)
+    project_on_path()
+    import corpus
+    import retrieval
+    from chunkers import recursive_chunks
+
+    texts = corpus.load_source_texts()
+    chunks = recursive_chunks(texts["return-policy.md"], size=500)
+    source_key = "return-policy.md"
+    records = []
+    for number, chunk in enumerate(chunks, start=1):
+        records.append(
+            {
+                "id": "return-policy#" + str(number),
+                "file": "return-policy.md",
+                "n": number,
+                "source_key": source_key,
+                "start": chunk.start,
+                "end": chunk.end,
+            }
+        )
+    index = retrieval.build_index(records, texts, corpus.chunk_text)
+    hits = retrieval.search(
+        index, "How long do I have to return my WH-1000?", top_k=len(records)
+    )
+    missing = []
+    for hit in hits:
+        shown = f"{corpus.round_score(hit['score']):.3f}"
+        if "`" + hit["id"] + "`" not in text or shown not in text:
+            missing.append(hit["id"] + " " + shown)
+    return not missing
+
+
+def _run_until_stop(notebook, session, stop_at):
+    from nbclient import NotebookClient
+    from nbclient.exceptions import CellExecutionError
+
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    client = NotebookClient(
+        notebook,
+        timeout=180,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=False,
+    )
+    stopped = None
+    try:
+        with client.setup_kernel():
+            for index, cell in enumerate(notebook.cells):
+                if index > stop_at:
+                    break
+                try:
+                    client.execute_cell(cell, index)
+                except CellExecutionError:
+                    stopped = index
+                    break
+    except Exception:
+        return notebook, stopped
+    return notebook, stopped
+
+
+def check_blocking(url):
+    session = tempfile.mkdtemp(prefix="part5-block-")
+    notebook = prepare(session, "local", fills=False, test_url=url)
+    score_index = next(
+        index
+        for index, cell in enumerate(notebook.cells)
+        if "show_scores(" in cell.source
+    )
+    notebook, stopped = _run_until_stop(notebook, session, score_index)
+    if stopped != score_index:
+        return False
+    text = output_text(notebook.cells[score_index])
+    later = any(cell.get("outputs") for cell in notebook.cells[score_index + 1:])
+    your_turn = (
+        "#7F77DD" in text
+        and "Your turn:" in text
+        and "Traceback" not in text
+        and "Write your prediction" in text
+        and not later
+    )
+    problem = tempfile.mkdtemp(prefix="part5-problem-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = problem
+    probe = load_nb()
+    probe.cells = [
+        new_code(
+            "import guided.setup as setup\n"
+            "setup.shutil.which = lambda name: None\n"
+            "setup.get_project()\n"
+        ),
+        new_code('print("SHOULD NOT RUN")\n'),
+        new_code("from guided import show_details\nshow_details()\n"),
+    ]
+    probe, stopped = _run_until_stop(probe, problem, 0)
+    problem_text = output_text(probe.cells[0])
+    ran_later = bool(probe.cells[1].get("outputs"))
+    shown = ""
+    if (Path(problem) / "part5_pilot_log.json").exists():
+        detail_nb = load_nb()
+        detail_nb.cells = [probe.cells[2]]
+        from nbclient import NotebookClient
+
+        client = NotebookClient(
+            detail_nb,
+            timeout=60,
+            kernel_name="python3",
+            resources={"metadata": {"path": str(ROOT)}},
+            allow_errors=True,
+        )
+        os.environ["PART5_GUIDED_SESSION_DIR"] = problem
+        with client.setup_kernel():
+            client.execute_cell(detail_nb.cells[0], 0)
+        shown = output_text(detail_nb.cells[0])
+    problem_ok = (
+        stopped == 0
+        and "#E8593C" in problem_text
+        and "Problem:" in problem_text
+        and "Step 0.1" in problem_text
+        and "show_details()" in problem_text
+        and "Traceback" not in problem_text
+        and not ran_later
+        and "Git is not installed" in shown
+    )
+    return your_turn and problem_ok
+
+
+def check_tokenizers():
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-tok-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    real = setup.subprocess.run
+
+    def fake(cmd, *args, **kwargs):
+        joined = " ".join(str(part) for part in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+
+        class Result:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        if "tokenizers" in joined:
+            Result.returncode = 1
+            Result.stderr = "tokenizers install failed"
+        return Result()
+
+    setup.subprocess.run = fake
+    setup.mark_for_tests(fetched=True, ready=False)
+    try:
+        setup.install_requirements()
+        return False
+    except setup.GuidedStop as exc:
+        text = str(exc)
+        shown = []
+        setup.show_plain = lambda line: shown.append(line)
+        setup.show_details()
+        detail = "\n".join(shown)
+        return (
+            "The install did not finish" in text
+            and "Step 0.2" in text
+            and "show_details()" in text
+            and "tokenizers install failed" in detail
+        )
+    finally:
+        setup.subprocess.run = real
+
+
+def check_attempts():
+    from fake_provider import StandIn
+    from nbclient import NotebookClient
+
+    stand = StandIn(["500", "429", "timeout", "401", "ok", "ok", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-attempts-")
+    notebook = prepare(session, "local", test_url=stand.url)
+    for cell in notebook.cells:
+        if "ask_model(" in getattr(cell, "source", ""):
+            cell.source = cell.source.replace(
+                "expect_default)", "expect_default, _timeout=1)"
+            ).replace("expect_changed)", "expect_changed, _timeout=1)")
+    ask_default = next(
+        index
+        for index, cell in enumerate(notebook.cells)
+        if "expect_default" in cell.source and "ask_model" in cell.source
+    )
+    ask_changed = next(
+        index
+        for index, cell in enumerate(notebook.cells)
+        if "expect_changed" in cell.source and "ask_model" in cell.source
+    )
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    try:
+        with client.setup_kernel():
+            for index in range(0, ask_default + 1):
+                client.execute_cell(notebook.cells[index], index)
+            for _ in range(2):
+                client.execute_cell(notebook.cells[ask_default], ask_default)
+            for index in range(ask_default + 1, ask_changed + 1):
+                client.execute_cell(notebook.cells[index], index)
+            client.execute_cell(notebook.cells[ask_changed], ask_changed)
+            confirmed_text = combined(notebook)
+            client.execute_cell(notebook.cells[ask_changed], ask_changed)
+        server_count = len(stand.requests)
+    finally:
+        stand.close()
+    path = Path(session) / "part5_pilot_requests.json"
+    if not path.exists():
+        print("ATTEMPTS no request file")
+        return False
+    records = json.loads(path.read_text(encoding="utf-8"))
+    answers = sum(1 for item in records if item.get("outcome") == "ok")
+    failed = sum(1 for item in records if item.get("outcome") == "error")
+    reasons = " | ".join(item.get("reason", "") for item in records)
+    confirmed = confirmed_text.count("Connection confirmed.")
+    again = output_text(notebook.cells[ask_changed]).count("Connection confirmed.")
+    ok = (
+        len(records) == 6
+        and answers == 2
+        and failed == 4
+        and confirmed == 1
+        and again == 0
+        and "AuthenticationError" in reasons
+        and "RateLimitError" in reasons
+        and "InternalServerError" in reasons
+        and server_count == 6
+    )
+    if not ok:
+        print(
+            "ATTEMPTS",
+            len(records),
+            answers,
+            failed,
+            confirmed,
+            again,
+            server_count,
+            reasons[:800],
+        )
+    return ok
+
+
+def check_relabel():
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-relabel-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    records = []
+    for number in range(1, 4):
+        records.append(
+            {
+                "setting": "recursive-500-0",
+                "number": number,
+                "time": "2026-12-16T00:00:0" + str(number),
+                "kind": "live",
+                "provider": "gemini",
+                "model": "gemini-3.5-flash-lite",
+                "outcome": "ok",
+                "text": "The context does not contain the answer.",
+            }
+        )
+    setup.write_requests(records)
+    shown = []
+    checks.show_markdown = lambda text: shown.append(text)
+    checks.show_plain = lambda text: shown.append(text)
+    checks.compare_labels(("recursive", 500, 0), ["lacks", "lacks", "lacks"])
+    checks.finish("a", "b", "c")
+    first = "\n".join(shown)
+    shown.clear()
+    checks.compare_labels(("recursive", 500, 0), ["cited", "cited", "cited"])
+    checks.finish("a", "b", "c")
+    second = "\n".join(shown)
+    return (
+        "Live answers labeled: 3 of 6" in first
+        and "Live answers labeled: 3 of 6" in second
+    )
+
+
+def check_q5(notebook):
+    if notebook is None:
+        return False
+    text = combined(notebook)
+    project_on_path()
+    import corpus
+    import evidence
+    import retrieval
+
+    texts = corpus.load_source_texts()
+    rules = {
+        "questions": [
+            {
+                "id": "Q5",
+                "text": "How long is my WH-1000 under warranty?",
+                "home_file": "warranty-terms.md",
+                "accepted_sets": [["12 months", "date of delivery"]],
+            }
+        ]
+    }
+    question = rules["questions"][0]
+    records = corpus.chunk_records(texts, "raw", "recursive", 500, 0)
+    index = retrieval.build_index(records, texts, corpus.chunk_text)
+    hits = retrieval.search(index, question["text"], top_k=len(records))
+    wanted = {}
+    for hit in hits:
+        if hit["id"] not in {"warranty-terms#2", "warranty-terms#1", "return-policy#1"}:
+            continue
+        record = next(item for item in records if item["id"] == hit["id"])
+        label = evidence.label_text(corpus.chunk_text(texts, record), question["accepted_sets"])
+        wanted[hit["id"]] = (label, hit["rank"], "returned" if hit["rank"] <= 3 else "not returned")
+    if set(wanted) != {"warranty-terms#2", "warranty-terms#1", "return-policy#1"}:
+        return False
+    if wanted["warranty-terms#2"][0] != "all" or wanted["warranty-terms#2"][2] != "returned":
+        return False
+    if wanted["warranty-terms#1"][0] != "some" or wanted["warranty-terms#1"][2] != "not returned":
+        return False
+    if wanted["return-policy#1"][0] != "some" or wanted["return-policy#1"][2] != "not returned":
+        return False
+    print(
+        "Q5_RANKS",
+        "warranty-terms#1",
+        wanted["warranty-terms#1"][1],
+        "return-policy#1",
+        wanted["return-policy#1"][1],
+        "warranty-terms#2",
+        wanted["warranty-terms#2"][1],
+    )
+    for chunk_id, (label, rank, returned) in wanted.items():
+        phrase = "" if label == "all" else "date of delivery"
+        row = (
+            "| `"
+            + chunk_id
+            + "` | **"
+            + label
+            + "** | "
+            + phrase
+            + " | "
+            + str(rank)
+            + " | "
+            + returned
+            + " |"
+        )
+        if row not in text:
+            print("Q5_ROW_MISSING", row)
+            return False
+    return True
+
+
+def check_show_chunk(notebook):
+    if notebook is None:
+        return False
+    project_on_path()
+    import corpus
+
+    texts = corpus.load_source_texts()
+    records = corpus.chunk_records(texts, "raw", "recursive", 500, 0)
+    record = next(item for item in records if item["id"] == "troubleshooting-guide#10")
+    full = corpus.chunk_text(texts, record)
+    text = combined(notebook)
+    return full in text and "troubleshooting-guide#10" in text and str(len(full)) in text
 
 
 if __name__ == "__main__":

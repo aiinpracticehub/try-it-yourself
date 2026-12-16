@@ -45,14 +45,14 @@ def checkpoint(n, sentence):
             "the search ranked it lower."
         )
         show_markdown(
-            '<div style="border-left: 4px solid #0F6E56; padding-left: 12px;">\n\n'
+            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
             "**Stop point 1.** You can stop here. You have run a real embedding "
             "model and a real search, and explained a miss. Part 2 takes about "
             "[AUTHOR RUN: minutes] minutes and needs no key.\n\n</div>"
         )
         return
     show_markdown(
-        '<div style="border-left: 4px solid #0F6E56; padding-left: 12px;">\n\n'
+        '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
         "**Stop point 2.** You can stop here. You changed one setting at a time "
         "and saw which change mattered. Everything so far ran on this machine.\n\n"
         "</div>"
@@ -246,46 +246,59 @@ def check_task():
     show_plain(
         'Your key matches the frozen evidence: "12 months" and "date of delivery".'
     )
-    from guided.show import _make_search, top3_details
+    from guided.show import _make_search
 
+    import corpus
     import evidence
+    import retrieval
 
     loaded = evidence.load_rules(rules_path)
-    any_some = False
+    question = next(item for item in loaded["questions"] if item["id"] == "Q5")
     stored = {}
     for setting in (("recursive", 500, 0), ("fixed", 1000, 100)):
         search = _make_search(setting)
-        rows = top3_details(search, "Q5", loaded)
+        hits = retrieval.search(search.index, question["text"], top_k=len(search.records))
         name = setting[0] + "-" + str(setting[1]) + "-" + str(setting[2])
-        stored[name] = rows
-        show_markdown("**" + name + "**")
+        rows = []
         table = []
-        for row in rows:
-            phrase = row["phrase"] if row["label"] == "some" else ""
+        for hit in hits:
+            record = next(item for item in search.records if item["id"] == hit["id"])
+            text = corpus.chunk_text(search.texts, record)
+            label = evidence.label_text(text, question["accepted_sets"])
+            if label not in {"all", "some"}:
+                continue
+            phrase = ""
+            if label == "some":
+                for group in question["accepted_sets"]:
+                    for piece in group:
+                        if piece in text:
+                            phrase = piece
+                            break
+            returned = "returned" if hit["rank"] <= 3 else "not returned"
+            rows.append(
+                {
+                    "id": hit["id"],
+                    "label": label,
+                    "phrase": phrase,
+                    "rank": hit["rank"],
+                    "returned": returned,
+                }
+            )
             table.append(
                 [
-                    str(row["rank"]),
-                    "`" + row["id"] + "`",
-                    f"{row['score']:.3f}",
-                    "**" + row["label"] + "**",
+                    "`" + hit["id"] + "`",
+                    "**" + label + "**",
                     phrase,
+                    str(hit["rank"]),
+                    returned,
                 ]
             )
-            if row["label"] == "some":
-                any_some = True
-        from guided.setup import show_markdown as _md
-
-        head = "| Rank | Chunk | Score | Label | Phrase |"
+        stored[name] = rows
+        show_markdown("**" + name + "**")
+        head = "| Chunk | Label | Phrase | Rank | Returned |"
         rule = "|---|---|---|---|---|"
         body = ["| " + " | ".join(item) + " |" for item in table]
-        _md("\n".join([head, rule, *body]))
-    if any_some:
-        show_markdown(
-            "A chunk labeled **some** holds only part of the key. Here that part "
-            'is "date of delivery". The phrase also appears in the warranty '
-            "file's opening sentence and in the return policy. It tells you when "
-            "a period starts, not how long the warranty lasts."
-        )
+        show_markdown("\n".join([head, rule, *body]))
     show_markdown("A better ranking is not required. Check what each chunk actually says.")
     added = [event for event in read_events() if event["event"] == "q5_added"]
     expected = added[-1]["requests"] if added else 0
@@ -307,28 +320,38 @@ def last_task_rows():
     return events[-1].get("rows", {})
 
 
+_Q5_REVIEW_IDS = ("warranty-terms#2", "warranty-terms#1", "return-policy#1")
+
+
 def record_review(q5_review, q5_explanation):
     require_ready()
     if not _CHECK_PASSED:
         stop("next", "Run the check above first.")
-    rows = last_task_rows()
-    for name, answers in q5_review.items():
-        for index, answer in enumerate(answers):
-            label = rows.get(name, [{}, {}, {}])[index].get("label", "none")
-            if label in {"all", "some"} and str(answer).strip().lower() not in {"yes", "no"}:
-                stop(
-                    "next",
-                    "For each chunk labeled all or some, write yes or no, and "
-                    "write your explanation. Then run this cell again.",
-                )
-    if not str(q5_explanation).strip():
+    answers = q5_review if isinstance(q5_review, dict) else {}
+    missing = False
+    recorded = {}
+    for chunk_id in _Q5_REVIEW_IDS:
+        value = str(answers.get(chunk_id, "")).strip().lower()
+        if value not in {"yes", "no"}:
+            missing = True
+        else:
+            recorded[chunk_id] = value
+    for value in answers.values():
+        if str(value).strip().lower() not in {"yes", "no"}:
+            missing = True
+    if missing or not str(q5_explanation).strip():
         stop(
             "next",
-            "For each chunk labeled all or some, write yes or no, and write "
-            "your explanation. Then run this cell again.",
+            "Write yes or no for each of the three chunks, and write your explanation. "
+            "Then run this cell again.",
         )
-    log_event("review", answers=q5_review, explanation=str(q5_explanation))
-    show_plain("Recorded. Compare your answers with the reasoned solution at the end.")
+    log_event("review", answers=recorded, explanation=str(q5_explanation))
+    show_markdown(
+        "**What happened.** Only `warranty-terms#2` states the period. "
+        'The other two hold "date of delivery" alone, which says when a period starts, '
+        "not how long the warranty lasts. A partial match can look like evidence "
+        "without answering the question."
+    )
 
 
 def compare_labels(setting, labels):
@@ -381,6 +404,16 @@ def compare_labels(setting, labels):
         "The signals are hints, not a grade. Where they differ from your label, "
         "read that answer again."
     )
+    # A later labeling of the same answers replaces these labels. The log keeps
+    # the history; the summary counts the latest labels once.
+    records = live_mod.read_requests()
+    paired = 0
+    for record in records:
+        if record.get("setting") == name and record.get("outcome") == "ok":
+            if paired < len(used):
+                record["label"] = used[paired]
+                paired += 1
+    live_mod.write_requests(records)
     log_event("labels", setting=name, labels=used)
 
 
@@ -414,23 +447,14 @@ def finish(what_failed, what_changed, how_you_know):
     events = read_events()
     requests = read_requests()
     live = [item for item in requests if item.get("kind") == "live" and item.get("outcome") == "ok"]
-    labeled = [event for event in events if event["event"] == "labels"]
-    labeled_live = 0
-    for event in labeled:
-        labeled_live += sum(
-            1
-            for item in live
-            if item.get("setting") == event.get("setting")
-        )
-    # Count labeled live answers, not the product of events and requests.
+    latest_labels = {}
+    for event in events:
+        if event["event"] == "labels":
+            latest_labels[event.get("setting")] = event.get("labels", [])
     labeled_count = 0
-    for event in labeled:
-        matches = [
-            item
-            for item in live
-            if item.get("setting") == event.get("setting")
-        ]
-        labeled_count += min(len(event.get("labels", [])), len(matches))
+    for setting, labels in latest_labels.items():
+        matches = [item for item in live if item.get("setting") == setting]
+        labeled_count += min(len(labels), len(matches))
     q5_passed = any(event["event"] == "task_checked" and event.get("result") == "pass" for event in events)
     first_search = _first(events, "first_search")
     comparisons = {
@@ -500,7 +524,9 @@ def finish(what_failed, what_changed, how_you_know):
         "Key setup time: " + _span(stop2["time"] if stop2 else "", connect["time"] if connect else ""),
         "Time to first model answer: "
         + _span(stop2["time"] if stop2 else "", first_live["time"] if first_live else ""),
-        "Requests used: " + str(len(requests)) + " of 6",
+        "Attempts: " + str(len(requests)) + " of 6",
+        "Answers received: " + str(sum(1 for item in requests if item.get("outcome") == "ok")),
+        "Attempts failed: " + str(sum(1 for item in requests if item.get("outcome") == "error")),
         "Live answers labeled: " + str(labeled_count) + " of 6",
         "Q5: key added "
         + ("yes" if q5_added else "no")

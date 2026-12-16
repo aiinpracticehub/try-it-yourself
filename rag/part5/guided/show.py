@@ -187,7 +187,8 @@ def _home_records(qid, chunks, rules=None):
     return records, texts, question
 
 
-def score_against(qid, chunks, prediction):
+def show_scores(qid, chunks, scores, prediction):
+    """Display scores the cell already computed. This function computes none."""
     require_ready()
     if not str(prediction).strip():
         stop(
@@ -195,29 +196,61 @@ def score_against(qid, chunks, prediction):
             "Write your prediction in the cell above and run that cell. "
             "Then run this cell again.",
         )
-    corpus, evidence, retrieval = _modules()
-    records, texts, question = _home_records(qid, chunks)
-    index = retrieval.build_index(records, texts, corpus.chunk_text)
-    hits = retrieval.search(index, question["text"], top_k=len(chunks))
+    values = [float(score) for score in scores]
+    if len(values) != len(chunks):
+        stop(
+            "problem",
+            "The scores and the chunks are different lengths, so they cannot be lined up. "
+            "Check the scoring lines in Step 1.5, then run this step again.",
+        )
+    _corpus, evidence, _retrieval = _modules()
+    question = _question(qid)
+    stem = question["home_file"].rsplit(".", 1)[0]
+    order = sorted(range(len(values)), key=lambda index: (-values[index], index))
     rows = []
-    for hit in hits:
-        record = next(item for item in records if item["id"] == hit["id"])
-        text = corpus.chunk_text(texts, record)
-        label = evidence.label_text(text, question["accepted_sets"])
+    for rank, index in enumerate(order, start=1):
+        label = evidence.label_text(chunks[index].text, question["accepted_sets"])
         rows.append(
             [
-                str(hit["rank"]),
-                _id_cell(hit["id"]),
-                _score_cell(hit["score"]),
+                str(rank),
+                _id_cell(stem + "#" + str(index + 1)),
+                f"{values[index]:.3f}",
                 _label_cell(label),
             ]
         )
     _table(["Rank", "Chunk", "Score", "Label"], rows)
     log_event("prediction", step="1.5", text=str(prediction))
     show_markdown(
-        "**What happened.** The top score went to `return-policy#3`, which "
-        "explains how to start a return, not to the chunk with the answer. "
+        "**What happened.** The chunk with the answer scored lowest of the five. "
+        "The top score went to `return-policy#3`, which explains how to start a return. "
         "Close in meaning is not the same as holding the answer."
+    )
+
+
+def show_chunk(chunk_id, setting=("recursive", 500, 0)):
+    """Id, length and full text of one chunk. Computes no score."""
+    require_ready()
+    chosen = tuple(setting)
+    _check_setting(chosen)
+    corpus, _evidence, _retrieval = _modules()
+    search = _make_search(chosen)
+    record = next((item for item in search.records if item["id"] == chunk_id), None)
+    if record is None:
+        stop(
+            "next",
+            "There is no chunk "
+            + str(chunk_id)
+            + " under this setting. Try troubleshooting-guide#10. Then run this cell again.",
+        )
+    text = corpus.chunk_text(search.texts, record)
+    show_markdown(
+        "**"
+        + str(chunk_id)
+        + "**\n\n"
+        + str(len(text))
+        + " characters\n\n```\n"
+        + text
+        + "\n```"
     )
 
 

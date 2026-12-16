@@ -50,16 +50,21 @@ def session_dir():
     return folder
 
 
-def stop(kind, text):
-    if kind == "note":
-        message = "Note: " + text
-    elif kind == "next":
-        message = "Next step: " + text
-    elif kind == "problem":
-        message = "Problem: " + text
-    else:
-        message = text
-    raise GuidedStop(message)
+def stop(kind, text, detail=None):
+    # The block is shown first. The exception is one plain line, so a Run all stops
+    # without a traceback. A Problem's technical detail stays in the session log.
+    if kind == "problem":
+        shown = text.rstrip()
+        if "show_details()" not in shown:
+            shown += " For the technical detail, run show_details()."
+        log_event("problem", message=shown, detail=scrub(detail if detail else text))
+        show_block("problem", shown)
+        raise GuidedStop("Problem: " + shown)
+    if kind in _BLOCK:
+        show_block(kind, text)
+        raise GuidedStop(_BLOCK[kind][1] + ": " + text)
+    show_plain(text)
+    raise GuidedStop(text)
 
 
 def show_plain(text):
@@ -73,6 +78,47 @@ def show_markdown(text):
         print(text)
         return
     display(Markdown(text))
+
+
+# One meaning each: Note, Your turn, Problem. Success has no color.
+_BLOCK = {
+    "note": ("#B7791F", "Note"),
+    "next": ("#7F77DD", "Your turn"),
+    "problem": ("#E8593C", "Problem"),
+}
+
+
+def scrub(text):
+    """Drop key values before anything is shown or written."""
+    cleaned = str(text or "")
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PART5_GUIDED_GETPASS"):
+        secret = os.environ.get(name, "")
+        if len(secret) >= 4 and secret in cleaned:
+            cleaned = cleaned.replace(secret, "[redacted]")
+    return cleaned
+
+
+def show_block(kind, text):
+    """Thin left border plus the word label. The words still carry the meaning."""
+    color, label = _BLOCK[kind]
+    show_markdown(
+        '<div style="border-left: 4px solid '
+        + color
+        + '; padding-left: 12px;">\n\n**'
+        + label
+        + ":** "
+        + text
+        + "\n\n</div>"
+    )
+
+
+def show_details():
+    """Technical detail of the last Problem in this session. Never a key."""
+    for event in reversed(read_events()):
+        if event.get("event") == "problem":
+            show_plain(scrub(event.get("detail") or ""))
+            return
+    show_plain("No problem has been recorded in this session.")
 
 
 def log_event(kind, **fields):
@@ -143,13 +189,17 @@ def get_project():
     if sys.version_info < (3, 12):
         version = ".".join(str(part) for part in sys.version_info[:3])
         stop(
-            "next",
-            "This exercise needs Python 3.12 or newer. This is Python " + version + ".",
+            "problem",
+            "This exercise needs Python 3.12 or newer, and this is Python "
+            + version
+            + ". Install a newer Python and create the virtual environment again. "
+            "Then run Step 0.1 again.",
         )
     if not _git_ok():
         stop(
             "problem",
-            "Git is needed to fetch the project. Install Git, then run this cell again.",
+            "Git is not installed, and it is needed to fetch the project. "
+            "Install Git from git-scm.com. Then run Step 0.1 again.",
         )
     folder = project_dir()
     if not folder.exists():
@@ -161,11 +211,13 @@ def get_project():
                 ["git", "-C", str(folder), "checkout", "--quiet", "--detach", SOURCE_COMMIT]
             )
         if cloned.returncode != 0 or checked is None or checked.returncode != 0:
+            detail = (cloned.stderr or "") + "\n" + ("" if checked is None else (checked.stderr or ""))
             shutil.rmtree(folder, ignore_errors=True)
             stop(
                 "problem",
                 "The project could not be fetched from GitHub. "
-                "Check your connection, then run this cell again.",
+                "Check your internet connection. Then run Step 0.1 again.",
+                detail=detail.strip(),
             )
     head = _run(["git", "-C", str(folder), "rev-parse", "HEAD"])
     status = _run(["git", "-C", str(folder), "status", "--porcelain"])
@@ -174,8 +226,9 @@ def get_project():
             "problem",
             "The project folder "
             + str(folder)
-            + " is not the expected copy. Rename or remove that folder, "
-            "then run this cell again.",
+            + " is not the expected copy. Rename or remove that folder. "
+            "Then run Step 0.1 again.",
+            detail=(head.stderr or "") + "\n" + (status.stdout or "") + (status.stderr or ""),
         )
     part5 = str(folder / "part5")
     if not _part5_on_path:
@@ -263,14 +316,23 @@ def install_requirements():
         log_event("install_failed")
         stop(
             "problem",
-            "The install did not finish. Check your connection, then run this cell again.",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            detail="\n".join(tail),
         )
     # model2vec 0.10.0 calls Tokenizer.get_vocab, which tokenizers 1.0 removed.
-    subprocess.run(
+    pinned = subprocess.run(
         [sys.executable, "-m", "pip", "install", "-q", "tokenizers>=0.21,<1"],
         capture_output=True,
         text=True,
     )
+    if pinned.returncode != 0:
+        tail = (pinned.stdout + "\n" + pinned.stderr).splitlines()[-20:]
+        show_plain("\n".join(tail))
+        stop(
+            "problem",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            detail="\n".join(tail),
+        )
     show_plain(_installed_line())
     pinned = dict(_requirements())["numpy"]
     loaded = sys.modules.get("numpy")

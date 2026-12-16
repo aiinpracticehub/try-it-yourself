@@ -11,7 +11,7 @@ from guided.checks import (
     run_project,
 )
 from guided.live import show_recorded_run
-from guided.setup import get_project
+from guided.setup import get_project, show_details
 
 __all__ = [
     "get_project",
@@ -23,4 +23,5 @@ __all__ = [
     "record_review",
     "finish",
     "show_recorded_run",
+    "show_details",
 ]

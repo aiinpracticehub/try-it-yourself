@@ -20,6 +20,7 @@ GUIDED_SETTINGS = (("recursive", 500, 0), ("fixed", 1000, 100))
 _KEY = ""
 _PROVIDER = ""
 _TIMEOUT = 60
+_CONFIRMED = False
 
 
 def _providers():
@@ -52,11 +53,16 @@ def connect_model(provider=None):
     chosen = PILOT_PROVIDER if provider is None else provider
     if chosen == "ollama":
         if in_colab():
-            stop("problem", "Ollama is available on your own computer, not in Colab.")
-    elif chosen not in generation.PROVIDERS:
+            stop(
+                "problem",
+                "Ollama is available on your own computer, not in Colab. "
+                "Use gemini or openai. Then run Step 3.1 again.",
+            )
+    elif chosen not in {"gemini", "openai"}:
         stop(
             "problem",
-            "That provider is not available. Use the default, or ollama on your own computer.",
+            "That provider is not available. Use gemini, openai, or ollama on your own computer. "
+            "Then run Step 3.1 again.",
         )
     spec = generation.PROVIDERS[chosen]
     key = ""
@@ -66,13 +72,32 @@ def connect_model(provider=None):
         else:
             key = _local_secret()
         if not key:
-            stop("next", "No key was entered. Run this cell again to try once more, or go to Part 4. It needs no key.")
+            stop(
+                "next",
+                "No key was entered. Run this cell again to try once more, or go to Part 4. It needs no key.",
+            )
     _KEY = key
     _PROVIDER = chosen
     left = 6 - len(read_requests())
+    model = generation.model_name(chosen)
     log_event("connect", provider=chosen, result="ok")
+    if chosen == "ollama":
+        show_plain(
+            "Ollama is local, model "
+            + model
+            + ". Nothing has been sent yet. "
+            + str(left)
+            + " of 6 attempts left."
+        )
+        return
     show_plain(
-        "Connected to " + chosen + " " + generation.model_name(chosen) + ". " + str(left) + " requests left."
+        "Key found for "
+        + chosen
+        + ", model "
+        + model
+        + ". Nothing has been sent yet. "
+        + str(left)
+        + " of 6 attempts left."
     )
 
 
@@ -186,7 +211,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
     room = max(0, 6 - len(read_requests()))
     to_send = min(remaining, room)
     if to_send == 0:
-        show_plain(str(len(read_requests())) + " of 6 requests used.")
+        _attempts_line()
         log_event("prediction", step="3.3" if name.startswith("recursive") else "3.6", text=str(expectation))
         return
     import evidence
@@ -198,6 +223,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
     test_url = os.environ.get("PART5_GUIDED_TEST_BASE_URL", "").strip()
     kind = "stand-in" if test_url else "live"
     received = list(had)
+    got_new = False
     for offset in range(to_send):
         number = len(read_requests()) + 1
         record = {
@@ -224,14 +250,19 @@ def ask_model(qid, setting, expectation, _timeout=None):
             log_event("request", setting=name, number=number, mode=kind, outcome="error")
             if received:
                 _show_answers(received, again=False)
+            if got_new:
+                _confirm_once()
+            _attempts_line()
             stop(
                 "problem",
-                "Request "
+                "Attempt "
                 + str(number)
-                + " did not succeed: "
+                + " did not get an answer: "
                 + reason
-                + ". It counts toward your six. Run this cell again to send the "
-                "requests this setting has left, or run show_recorded_run() and go to Part 4.",
+                + ". It counts as one of your six. Check the key and your connection. "
+                "Then run this step again to send the attempts this setting has left, "
+                "or run show_recorded_run() and go to Part 4.",
+                detail=reason,
             )
         record["outcome"] = "ok"
         record["text"] = text
@@ -240,8 +271,11 @@ def ask_model(qid, setting, expectation, _timeout=None):
         write_requests(records)
         log_event("request", setting=name, number=number, mode=kind, outcome="ok")
         received.append(record)
+        got_new = True
     _show_answers(received, again=False)
-    show_plain(str(len(read_requests())) + " of 6 requests used.")
+    if got_new:
+        _confirm_once()
+    _attempts_line()
     log_event("prediction", step="3.3" if name.startswith("recursive") else "3.6", text=str(expectation))
 
 
@@ -264,6 +298,29 @@ def _send(messages, test_url, timeout):
         messages=messages,
     )
     return response.choices[0].message.content or ""
+
+
+def _attempts_line():
+    records = read_requests()
+    answers = sum(1 for item in records if item.get("outcome") == "ok")
+    failed = sum(1 for item in records if item.get("outcome") == "error")
+    show_plain(
+        "Attempts: "
+        + str(len(records))
+        + " of 6. Answers: "
+        + str(answers)
+        + ". Failed: "
+        + str(failed)
+        + "."
+    )
+
+
+def _confirm_once():
+    global _CONFIRMED
+    if _CONFIRMED:
+        return
+    _CONFIRMED = True
+    show_plain("Connection confirmed.")
 
 
 def _show_answers(records, again):

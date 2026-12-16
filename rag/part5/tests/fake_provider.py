@@ -3,6 +3,7 @@
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -54,7 +55,17 @@ class StandIn:
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                if action in {"401", "rejected"}:
+                    data = b'{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}'
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if action == "timeout":
+                    # Longer than the helper's test timeout, so the client fails and the kernel stays up.
+                    time.sleep(3)
                     return
                 data = json.dumps(
                     {
