@@ -55,6 +55,33 @@ class StandIn:
                     self.end_headers()
                     self.wfile.write(data)
                     return
+                if action == "403":
+                    data = b'{"error":{"message":"forbidden"}}'
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if action == "401leak":
+                    auth = self.headers.get("Authorization", "")
+                    payload = {
+                        "error": {
+                            "message": "bad "
+                            + auth
+                            + " fixt****9f3c LEAKMARKER"
+                        }
+                    }
+                    data = json.dumps(payload).encode("utf-8")
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if action == "drop":
+                    self.close_connection = True
+                    return
                 if action in {"401", "rejected"}:
                     data = b'{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}'
                     self.send_response(401)

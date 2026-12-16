@@ -50,28 +50,44 @@ def session_dir():
     return folder
 
 
+def _in_notebook():
+    """True when a kernel can draw the colored block. A plain interpreter cannot."""
+    try:
+        from IPython import get_ipython
+    except Exception:
+        return False
+    return get_ipython() is not None
+
+
 def stop(kind, text, detail=None):
-    # The block is shown first. The exception is one plain line, so a Run all stops
-    # without a traceback. A Problem's technical detail stays in the session log.
+    # In a notebook the block carries the message and the stop line is one
+    # fixed sentence. Outside IPython the stop line is the whole labeled message.
+    text = scrub(text)
     if kind == "problem":
         shown = text.rstrip()
         if "show_details()" not in shown:
             shown += " For the technical detail, run show_details()."
-        log_event("problem", message=shown, detail=scrub(detail if detail else text))
-        show_block("problem", shown)
+        logged = scrub(detail if detail else shown)
+        log_event("problem", message=shown, detail=logged)
+        if _in_notebook():
+            show_block("problem", shown)
+            raise GuidedStop("Stopped here. See the message above.")
         raise GuidedStop("Problem: " + shown)
     if kind in _BLOCK:
-        show_block(kind, text)
+        if _in_notebook():
+            show_block(kind, text)
+            raise GuidedStop("Stopped here. See the message above.")
         raise GuidedStop(_BLOCK[kind][1] + ": " + text)
     show_plain(text)
     raise GuidedStop(text)
 
 
 def show_plain(text):
-    print(text)
+    print(scrub(text))
 
 
 def show_markdown(text):
+    text = scrub(text)
     try:
         from IPython.display import Markdown, display
     except Exception:
@@ -88,14 +104,41 @@ _BLOCK = {
 }
 
 
+def _secrets():
+    found = []
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PART5_GUIDED_GETPASS"):
+        secret = os.environ.get(name, "")
+        if len(secret) >= 4:
+            found.append(secret)
+    try:
+        from guided import live as live_mod
+
+        held = getattr(live_mod, "_KEY", "") or ""
+        if len(held) >= 4:
+            found.append(held)
+    except Exception:
+        pass
+    return found
+
+
 def scrub(text):
     """Drop key values before anything is shown or written."""
     cleaned = str(text or "")
-    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PART5_GUIDED_GETPASS"):
-        secret = os.environ.get(name, "")
-        if len(secret) >= 4 and secret in cleaned:
+    for secret in _secrets():
+        if secret in cleaned:
             cleaned = cleaned.replace(secret, "[redacted]")
     return cleaned
+
+
+def scrub_value(value):
+    """Scrub every string in a log or request record. Other types stay as they are."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, list):
+        return [scrub_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub_value(item) for key, item in value.items()}
+    return value
 
 
 def show_block(kind, text):
@@ -127,7 +170,7 @@ def log_event(kind, **fields):
     if path.exists():
         events = json.loads(path.read_text(encoding="utf-8"))
     event = {"event": kind, "time": datetime.now().isoformat(timespec="seconds")}
-    event.update(fields)
+    event.update(scrub_value(fields))
     events.append(event)
     path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
     return events
@@ -152,7 +195,7 @@ def read_requests():
 
 
 def write_requests(records):
-    request_path().write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
+    request_path().write_text(json.dumps(scrub_value(records), indent=2) + "\n", encoding="utf-8")
 
 
 def _run(args, cwd=None):

@@ -288,24 +288,13 @@ def check_bare():
     record(1, "helpers load bare", result.returncode == 0 and "BAD 0" in result.stdout, result.stdout + result.stderr)
 
 
-def without_logo(source):
-    """The approved logo file was not the Hub mark, so Cell 1 keeps the text branding only."""
-    lines = [
-        line
-        for line in source.splitlines()
-        if line != "![AI in Practice Hub](attachment:hub-mark.png)"
-    ]
-    return "\n".join(lines).strip("\n")
-
-
 def check_notebook(reader_cells):
     notebook = load_nb()
     same = len(notebook.cells) == len(reader_cells) == 66
     if same:
-        for index, (cell, (kind, source)) in enumerate(zip(notebook.cells, reader_cells)):
+        for cell, (kind, source) in zip(notebook.cells, reader_cells):
             expected = "markdown" if kind == "MD" else "code"
-            wanted = without_logo(source) if index == 0 else source
-            if cell.cell_type != expected or cell_text(cell) != wanted:
+            if cell.cell_type != expected or cell_text(cell) != source:
                 same = False
             if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
                 same = False
@@ -448,6 +437,12 @@ def main():
     record(24, "relabel once", check_relabel())
     record(25, "q5 match table", check_q5(local))
     record(26, "show chunk text", check_show_chunk(local))
+    record(27, "message shown once", check_message_once())
+    record(28, "credential protection", check_credentials())
+    record(29, "empty error text", check_empty_error())
+    record(30, "six failure reasons", check_six_reasons())
+    record(31, "q5 check after part 3", check_q5_after_requests())
+    record(32, "q5 id wording", check_q5_wording(local))
     print("PART_SECONDS", part_times)
     print("HASH", before)
     stand.close()
@@ -875,7 +870,7 @@ def check_attempts():
     records = json.loads(path.read_text(encoding="utf-8"))
     answers = sum(1 for item in records if item.get("outcome") == "ok")
     failed = sum(1 for item in records if item.get("outcome") == "error")
-    reasons = " | ".join(item.get("reason", "") for item in records)
+    kinds = " ".join(str(item.get("error_type", "")) for item in records)
     confirmed = confirmed_text.count("Connection confirmed.")
     again = output_text(notebook.cells[ask_changed]).count("Connection confirmed.")
     ok = (
@@ -884,9 +879,9 @@ def check_attempts():
         and failed == 4
         and confirmed == 1
         and again == 0
-        and "AuthenticationError" in reasons
-        and "RateLimitError" in reasons
-        and "InternalServerError" in reasons
+        and "AuthenticationError" in kinds
+        and "RateLimitError" in kinds
+        and "InternalServerError" in kinds
         and server_count == 6
     )
     if not ok:
@@ -898,7 +893,7 @@ def check_attempts():
             confirmed,
             again,
             server_count,
-            reasons[:800],
+            kinds,
         )
     return ok
 
@@ -1023,6 +1018,283 @@ def check_show_chunk(notebook):
     full = corpus.chunk_text(texts, record)
     text = combined(notebook)
     return full in text and "troubleshooting-guide#10" in text and str(len(full)) in text
+
+
+def _stop_notebook(cells):
+    from nbclient import NotebookClient
+
+    notebook = load_nb()
+    notebook.cells = cells
+    session = tempfile.mkdtemp(prefix="part5-stopmsg-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    client = NotebookClient(
+        notebook,
+        timeout=120,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    with client.setup_kernel():
+        for index, cell in enumerate(notebook.cells):
+            client.execute_cell(cell, index)
+    return notebook, session
+
+
+def check_message_once():
+    yours = (
+        "Write your prediction in the cell above and run that cell. "
+        "Then run this cell again."
+    )
+    problem = (
+        "Git is not installed, and it is needed to fetch the project. "
+        "Install Git from git-scm.com. Then run Step 0.1 again."
+    )
+    notebook, _session = _stop_notebook(
+        [
+            new_code('from guided.setup import stop\nstop("next", "%s")\n' % yours),
+            new_code('from guided.setup import stop\nstop("problem", "%s")\n' % problem),
+        ]
+    )
+    first = output_text(notebook.cells[0])
+    second = output_text(notebook.cells[1])
+    return (
+        first.count(yours) == 1
+        and first.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in first
+        and "Your turn: " + yours not in first
+        and second.count("Git is not installed, and it is needed") == 1
+        and second.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in second
+        and "Problem: Git is not installed" not in second
+    )
+
+
+def _arm_requests(session, url):
+    import guided.live as live
+    import guided.setup as setup
+
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    live._PROVIDER = "gemini"
+    live._KEY = FAKE_KEY
+    live._CONFIRMED = True
+    live._chunks_for = lambda qid, setting: [{"id": "return-policy#1", "text": "sample"}]
+    return live, setup
+
+
+def _caught_phrase(live, setting):
+    from guided.setup import GuidedStop
+
+    try:
+        live.ask_model("Q1", setting, "because", _timeout=1)
+    except GuidedStop as exc:
+        return str(exc)
+    return ""
+
+
+def check_credentials():
+    from fake_provider import StandIn
+    import nbformat
+
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part5-leak-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "sys.path.insert(0, r'%s')\n"
+            "import guided.live as live\n"
+            "import guided.setup as setup\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live._PROVIDER = 'gemini'\n"
+            "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
+            "live._CONFIRMED = True\n"
+            "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
+            "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n" % source
+        )
+    ]
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    try:
+        from nbclient import NotebookClient
+
+        client = NotebookClient(
+            notebook,
+            timeout=120,
+            kernel_name="python3",
+            resources={"metadata": {"path": str(ROOT)}},
+            allow_errors=True,
+        )
+        with client.setup_kernel():
+            client.execute_cell(notebook.cells[0], 0)
+    finally:
+        stand.close()
+    saved = Path(session) / "executed.ipynb"
+    nbformat.write(notebook, saved)
+    blob = output_text(notebook.cells[0])
+    blob += saved.read_text(encoding="utf-8")
+    for name in ("part5_pilot_log.json", "part5_pilot_requests.json"):
+        path = Path(session) / name
+        if path.exists():
+            blob += path.read_text(encoding="utf-8")
+    hidden = (FAKE_KEY, "fixt****9f3c", "LEAKMARKER")
+    leaked = [item for item in hidden if item in blob]
+    text = output_text(notebook.cells[0])
+    if leaked:
+        print("LEAKED", leaked)
+    return (
+        not leaked
+        and "the provider rejected the key (status 401)" in text
+        and "Stopped here. See the message above." in text
+    )
+
+
+def check_empty_error():
+    import guided.live as live
+    import guided.setup as setup
+    from guided.setup import GuidedStop
+
+    session = tempfile.mkdtemp(prefix="part5-empty-")
+    live_mod, _setup = _arm_requests(session, "http://127.0.0.1:9/v1")
+    real_send = live_mod._send
+
+    def empty(*args, **kwargs):
+        raise Exception()
+
+    live_mod._send = empty
+    try:
+        try:
+            live_mod.ask_model("Q1", ("recursive", 500, 0), "because")
+            return False
+        except GuidedStop as exc:
+            message = str(exc)
+    finally:
+        live_mod._send = real_send
+    records = setup.read_requests()
+    failed = [item for item in records if item.get("outcome") == "error"]
+    pending = [item for item in records if item.get("outcome") == "pending"]
+    return (
+        "the request failed" in message
+        and "Traceback" not in message
+        and len(failed) == 1
+        and not pending
+        and failed[0].get("error_type") == "Exception"
+        and "status" not in failed[0]
+    )
+
+
+def check_six_reasons():
+    from fake_provider import StandIn
+    import guided.setup as setup
+
+    stand = StandIn(["401", "429", "timeout", "drop", "500", "403"]).start()
+    session = tempfile.mkdtemp(prefix="part5-six-")
+    live, _setup = _arm_requests(session, stand.url)
+    expected = [
+        "the provider rejected the key (status 401)",
+        "the provider's rate or quota limit was reached (status 429)",
+        "the request timed out",
+        "the provider could not be reached",
+        "the provider reported an error (status 500)",
+        "the provider rejected the key (status 403)",
+    ]
+    settings = [("recursive", 500, 0)] * 3 + [("fixed", 1000, 100)] * 3
+    details = []
+    phrases = []
+    try:
+        for phrase, setting in zip(expected, settings):
+            seen = _caught_phrase(live, setting)
+            phrases.append(seen)
+            shown = []
+            setup.show_plain = lambda line, box=shown: box.append(line)
+            setup.show_details()
+            details.append("\n".join(shown))
+            if phrase not in seen or FAKE_KEY in seen or FAKE_KEY in details[-1]:
+                break
+    finally:
+        stand.close()
+    records = setup.read_requests()
+    if len(phrases) != 6 or any(item not in phrases[index] for index, item in enumerate(expected)):
+        print("SIX", list(zip(expected, phrases)))
+        print("DETAILS", details)
+    connection = details[3] if len(details) > 3 else ""
+    return (
+        len(phrases) == 6
+        and all(item in phrases[index] for index, item in enumerate(expected))
+        and details[0] == "AuthenticationError status 401"
+        and details[1] == "RateLimitError status 429"
+        and details[2] == "APITimeoutError"
+        and connection != ""
+        and "status" not in connection
+        and "status 500" in details[4]
+        and "echo" not in details[4].lower()
+        and details[5] == "PermissionDeniedError status 403"
+        and all(FAKE_KEY not in item for item in details)
+        and len(records) == 6
+        and all(item.get("outcome") == "error" for item in records)
+    )
+
+
+def check_q5_after_requests():
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-q5again-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    shown = []
+    checks.show_plain = lambda text: shown.append(str(text))
+    checks.show_markdown = lambda text: shown.append(str(text))
+    checks.add_question(
+        {
+            "id": "Q5",
+            "text": "How long is my WH-1000 under warranty?",
+            "home_file": "warranty-terms.md",
+            "accepted_sets": [["12 months", "date of delivery"]],
+        }
+    )
+    checks.check_task()
+    first = "\n".join(shown)
+    shown.clear()
+    records = setup.read_requests()
+    records.append(
+        {
+            "setting": "recursive-500-0",
+            "number": 1,
+            "outcome": "ok",
+            "kind": "stand-in",
+            "text": "ok",
+        }
+    )
+    setup.write_requests(records)
+    try:
+        checks.check_task()
+    except Exception as exc:
+        print("Q5_AGAIN", type(exc).__name__, exc)
+        return False
+    second = "\n".join(shown)
+    return (
+        "No model requests were made in Part 4." in first
+        and "No model requests were made in Part 4." not in second
+    )
+
+
+def check_q5_wording(notebook):
+    if notebook is None:
+        return False
+    text = combined(notebook)
+    return (
+        'Your key is correct: "12 months" and "date of delivery".' in text
+        and "An id is a position, not a fixed piece of text." in text
+        and "Under the default setting, only `warranty-terms#2` states the period." in text
+    )
 
 
 if __name__ == "__main__":

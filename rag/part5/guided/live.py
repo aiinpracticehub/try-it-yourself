@@ -180,11 +180,36 @@ def show_message(qid, setting):
     show_markdown("**Message**\n\n" + messages[1]["content"])
 
 
-def _redact(text, key):
-    cleaned = text
-    if key and key in cleaned:
-        cleaned = cleaned.replace(key, "[redacted]")
-    return cleaned.splitlines()[0][:300]
+def _classify(exc):
+    """A fixed reason from the kind of failure. The provider's text is never read."""
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        status = None
+    name = type(exc).__name__
+    if status in (401, 403):
+        phrase = "the provider rejected the key"
+    elif status == 429:
+        phrase = "the provider's rate or quota limit was reached"
+    elif name in ("APITimeoutError", "TimeoutError"):
+        phrase = "the request timed out"
+        status = None
+    elif name in ("APIConnectionError", "ConnectError"):
+        phrase = "the provider could not be reached"
+        status = None
+    elif status is not None and status >= 400:
+        phrase = "the provider reported an error"
+    else:
+        phrase = "the request failed"
+        status = None
+    if status is not None:
+        phrase += " (status " + str(status) + ")"
+    return phrase, name, status
+
+
+def _failure_detail(type_name, status):
+    if status is None:
+        return type_name
+    return type_name + " status " + str(status)
 
 
 def ask_model(qid, setting, expectation, _timeout=None):
@@ -241,13 +266,27 @@ def ask_model(qid, setting, expectation, _timeout=None):
         try:
             text = _send(messages, test_url, _timeout)
         except Exception as exc:
-            reason = type(exc).__name__ + ": " + _redact(str(exc), _KEY)
+            try:
+                phrase, type_name, status = _classify(exc)
+            except Exception:
+                phrase, type_name, status = "the request failed", "Exception", None
             record["outcome"] = "error"
-            record["reason"] = reason
+            record["error_type"] = type_name
+            if status is not None:
+                record["status"] = status
             records = read_requests()
-            records[-1] = record
-            write_requests(records)
-            log_event("request", setting=name, number=number, mode=kind, outcome="error")
+            if records:
+                records[-1] = record
+                write_requests(records)
+            log_event(
+                "request",
+                setting=name,
+                number=number,
+                mode=kind,
+                outcome="error",
+                error_type=type_name,
+                status=status,
+            )
             if received:
                 _show_answers(received, again=False)
             if got_new:
@@ -258,11 +297,11 @@ def ask_model(qid, setting, expectation, _timeout=None):
                 "Attempt "
                 + str(number)
                 + " did not get an answer: "
-                + reason
+                + phrase
                 + ". It counts as one of your six. Check the key and your connection. "
                 "Then run this step again to send the attempts this setting has left, "
                 "or run show_recorded_run() and go to Part 4.",
-                detail=reason,
+                detail=_failure_detail(type_name, status),
             )
         record["outcome"] = "ok"
         record["text"] = text
