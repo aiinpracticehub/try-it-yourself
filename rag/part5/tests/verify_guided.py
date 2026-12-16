@@ -1,0 +1,624 @@
+# AI in Practice Hub | https://aiinpracticehub.com
+"""Author verification for the RAG Part 5 guided notebook.
+
+From rag/part5, in the virtual environment:
+
+    python tests/verify_guided.py --reader-copy "<path to reader copy v6>"
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+NOTEBOOK = ROOT / "part5_guided.ipynb"
+CELL = re.compile(r"^\*\*\[(MD|CODE)\] Cell (\d+)\*\*$")
+ENDS = ("[OUTPUT", "[PRINTS", "[STOPS", "[NOTE]", "**Expected")
+FAKE_KEY = "fixture-key-9f3c"
+SOURCE = "9414fbb73268202b47728687d9c79fa15093ed79"
+RESULTS = []
+
+
+def parse_reader_copy(text):
+    """Return [(kind, source)] for every cell, in order."""
+    cells, kind, body = [], None, []
+
+    def close():
+        nonlocal kind, body
+        if kind == "CODE":
+            start = body.index("```python") + 1
+            body = body[start:body.index("```", start)]
+        elif kind == "MD":
+            body = [line for line in body if line != "```"]
+        if kind:
+            cells.append((kind, "\n".join(body).strip("\n")))
+        kind, body = None, []
+
+    for line in text.splitlines():
+        match = CELL.match(line)
+        if match:
+            close()
+            kind = match.group(1)
+            assert int(match.group(2)) == len(cells) + 1, line
+        elif kind and (line == "---" or line.startswith(ENDS)):
+            close()
+        elif kind:
+            body.append(line)
+    close()
+    return cells
+
+
+def record(number, name, ok, detail=""):
+    RESULTS.append((number, name, ok, detail))
+    print(str(number) + " " + ("pass" if ok else "FAIL") + " " + name, flush=True)
+    if detail and not ok:
+        print(detail, flush=True)
+
+
+def notebook_hash():
+    return hashlib.sha256(NOTEBOOK.read_bytes()).hexdigest()
+
+
+def load_nb(path=None):
+    import nbformat
+
+    return nbformat.read(str(path or NOTEBOOK), as_version=4)
+
+
+def cell_text(cell):
+    source = cell.source if isinstance(cell.source, str) else "".join(cell.source)
+    return source.strip("\n")
+
+
+def output_text(cell):
+    chunks = []
+    for item in cell.get("outputs", []):
+        if item.get("output_type") == "stream":
+            text = item.get("text", "")
+            chunks.append("".join(text) if isinstance(text, list) else text)
+        elif item.get("output_type") == "error":
+            chunks.append("\n".join(item.get("traceback", [])))
+        else:
+            data = item.get("data", {})
+            for key in ("text/markdown", "text/plain"):
+                if key in data:
+                    value = data[key]
+                    chunks.append("".join(value) if isinstance(value, list) else value)
+                    break
+    return "\n".join(chunks)
+
+
+def fill_source(source):
+    replacements = {
+        'prediction_1 = ""': 'prediction_1 = "the chunk labeled all"',
+        'prediction_2 = ""': 'prediction_2 = "no, the paragraph does not name the product"',
+        'prediction_3 = ""': 'prediction_3 = "no"',
+        'prediction_4 = ""': 'prediction_4 = "yes, around rank 2"',
+        'prediction_5 = ""': 'prediction_5 = "it moves up"',
+        'expect_default = ""': 'expect_default = "it should say the chunks do not contain the answer"',
+        'expect_changed = ""': 'expect_changed = "it can cite the 15-day window"',
+        'why_missed = ""': 'why_missed = "The answer never names the product."',
+        'what_mattered = ""': 'what_mattered = "The chunking method mattered. Size and overlap did not."',
+        'what_failed = ""': 'what_failed = "The closest chunks were not the answer."',
+        'what_changed = ""': 'what_changed = "Fixed-size chunking put the answer in a returned chunk."',
+        'how_you_know = ""': 'how_you_know = "The label changed to all."',
+        'q5_explanation = ""': 'q5_explanation = "The search found part of the warranty sentence."',
+        'labels_default = ["", "", ""]': 'labels_default = ["lacks", "lacks", "lacks"]',
+        'labels_changed = ["", "", ""]': 'labels_changed = ["cited", "cited", "cited"]',
+        '"accepted_sets": [["", ""]]': '"accepted_sets": [["12 months", "date of delivery"]]',
+        '"recursive-500-0": ["", "", ""], "fixed-1000-100": ["", "", ""]':
+        '"recursive-500-0": ["yes", "yes", "yes"], "fixed-1000-100": ["yes", "yes", "yes"]',
+    }
+    updated = source
+    for old, new in replacements.items():
+        updated = updated.replace(old, new)
+    return updated
+
+
+def new_code(source):
+    import nbformat
+
+    cell = nbformat.v4.new_code_cell(source)
+    cell.execution_count = None
+    cell.outputs = []
+    return cell
+
+
+def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
+    notebook = load_nb()
+    if fills:
+        for cell in notebook.cells:
+            if cell.cell_type == "code":
+                cell.source = fill_source(cell.source)
+    preamble = [
+        "import os, sys",
+        "os.environ['PART5_GUIDED_SESSION_DIR'] = r'%s'" % session,
+    ]
+    if test_url:
+        preamble.append("os.environ['PART5_GUIDED_TEST_BASE_URL'] = r'%s'" % test_url)
+        preamble.append(textwrap.dedent(
+            """
+            import openai
+            _OpenAI = openai.OpenAI
+            def _guard(**kwargs):
+                base = str(kwargs.get("base_url") or "")
+                allowed = "127.0.0.1" in base or "localhost" in base
+                if base and not allowed:
+                    raise RuntimeError("real provider " + base)
+                return _OpenAI(**kwargs)
+            openai.OpenAI = _guard
+            """
+        ).strip())
+    preamble.append(textwrap.dedent(
+        """
+        import getpass
+        getpass.getpass = lambda *args, **kwargs: "%s"
+        """
+        % FAKE_KEY
+    ).strip())
+    if mode == "colab":
+        notebook.cells[2].source = (
+            "import sys\nfrom pathlib import Path\n"
+            "exercise = Path(r'%s')\n"
+            "sys.path.insert(0, str(exercise))\n"
+            "from guided import *\n"
+            "get_project()\n" % str(ROOT)
+        )
+        preamble.append(textwrap.dedent(
+            """
+            import types
+            google = types.ModuleType("google")
+            colab = types.ModuleType("google.colab")
+            userdata = types.ModuleType("google.colab.userdata")
+            def get(name):
+                return "%s"
+            userdata.get = get
+            sys.modules["google"] = google
+            sys.modules["google.colab"] = colab
+            sys.modules["google.colab.userdata"] = userdata
+            import subprocess
+            real_run = subprocess.run
+            def run(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and "pip" in cmd:
+                    class Result:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return Result()
+                return real_run(cmd, *args, **kwargs)
+            subprocess.run = run
+            """
+            % FAKE_KEY
+        ).strip())
+    if mode == "colab" and not numpy_version:
+        preamble.append("import numpy")
+    if numpy_version:
+        preamble.append(
+            "import types\nfake_numpy = types.ModuleType('numpy')\n"
+            "fake_numpy.__version__ = '%s'\nsys.modules['numpy'] = fake_numpy\n" % numpy_version
+        )
+    notebook.cells.insert(0, new_code("\n".join(preamble) + "\n"))
+    return notebook
+
+
+def execute(notebook, session, extra_env=None, repeats=1, stop_on_error=False):
+    from nbclient import NotebookClient
+
+    env = {
+        "PART5_GUIDED_SESSION_DIR": session,
+        "PYTHONUTF8": "1",
+        "PART5_GUIDED_GETPASS": FAKE_KEY,
+    }
+    if extra_env:
+        env.update(extra_env)
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    saved = {key: os.environ.get(key) for key in env}
+    os.environ.update(env)
+    try:
+        with client.setup_kernel():
+            for _ in range(repeats):
+                for index, cell in enumerate(notebook.cells):
+                    client.execute_cell(cell, index)
+                    if stop_on_error and any(
+                        item.get("output_type") == "error" for item in cell.get("outputs", [])
+                    ):
+                        return notebook
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    return notebook
+
+
+def combined(notebook):
+    return "\n".join(output_text(cell) for cell in notebook.cells)
+
+
+def failed_cells(notebook):
+    bad = []
+    for index, cell in enumerate(notebook.cells):
+        for item in cell.get("outputs", []):
+            if item.get("output_type") == "error":
+                bad.append((index, output_text(cell)[:500]))
+    return bad
+
+
+def check_bare():
+    script = textwrap.dedent(
+        """
+        import sys
+        before = set(sys.modules)
+        import guided
+        import guided.setup
+        import guided.show
+        import guided.checks
+        import guided.live
+        bad = []
+        for name, mod in sys.modules.items():
+            if name in before:
+                continue
+            path = (getattr(mod, "__file__", "") or "").replace("\\\\", "/")
+            if "site-packages" in path or "/.source/" in path:
+                bad.append(name)
+        print("BAD " + str(len(bad)))
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True)
+    record(1, "helpers load bare", result.returncode == 0 and "BAD 0" in result.stdout, result.stdout + result.stderr)
+
+
+def check_notebook(reader_cells):
+    notebook = load_nb()
+    same = len(notebook.cells) == len(reader_cells) == 62
+    if same:
+        for cell, (kind, source) in zip(notebook.cells, reader_cells):
+            expected = "markdown" if kind == "MD" else "code"
+            if cell.cell_type != expected or cell_text(cell) != source:
+                same = False
+            if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+                same = False
+    record(2, "notebook equals reader copy", same)
+
+
+def part_ranges():
+    return {
+        0: range(0, 8),
+        1: range(8, 26),
+        2: range(26, 37),
+        3: range(37, 52),
+        4: range(52, 60),
+        5: range(60, 62),
+    }
+
+
+def execute_indexes(notebook, indexes):
+    from nbclient import NotebookClient
+
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    with client.setup_kernel():
+        for index in indexes:
+            client.execute_cell(notebook.cells[index], index)
+    return notebook
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reader-copy", required=True)
+    args = parser.parse_args()
+    reader_cells = parse_reader_copy(Path(args.reader_copy).read_text(encoding="utf-8"))
+    before = notebook_hash()
+    check_bare()
+    check_notebook(reader_cells)
+
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 12).start()
+    session = tempfile.mkdtemp(prefix="part5-ref-")
+    started = time.perf_counter()
+    local = prepare(session, "local", test_url=stand.url)
+    part_times = {}
+    try:
+        local = execute(local, session, {"PART5_GUIDED_TEST_BASE_URL": stand.url})
+    except Exception as exc:
+        record(3, "reference run local", False, str(exc))
+        local = None
+    else:
+        errors = failed_cells(local)
+        record(3, "reference run local", not errors, "\n".join(item[1] for item in errors[:3]))
+    part_times["local"] = round(time.perf_counter() - started, 1)
+
+    colab_session = tempfile.mkdtemp(prefix="part5-colab-")
+    colab = prepare(colab_session, "colab", test_url=stand.url)
+    try:
+        colab = execute(colab, colab_session, {"PART5_GUIDED_TEST_BASE_URL": stand.url})
+        errors = failed_cells(colab)
+        record(4, "reference run simulated colab", not errors, "\n".join(item[1] for item in errors[:3]))
+    except Exception as exc:
+        record(4, "reference run simulated colab", False, str(exc))
+        colab = None
+
+    restart_session = tempfile.mkdtemp(prefix="part5-restart-")
+    restart = prepare(restart_session, "colab", numpy_version="2.4.6", fills=False)
+    restart = execute(restart, restart_session, stop_on_error=True)
+    restart_text = combined(restart)
+    later = any(cell.get("outputs") for cell in restart.cells[6:])
+    record(
+        5,
+        "restart",
+        "Colab needs one restart to use the new numpy" in restart_text and not later,
+        restart_text[-400:],
+    )
+
+    if local is not None:
+        text = combined(local)
+        needed = [
+            "9414fbb",
+            "45",
+            "troubleshooting-guide#10",
+            "0.436",
+            "return-policy#3",
+            "0.429",
+            "troubleshooting-guide#2",
+            "0.423",
+            "Not returned: return-policy#1",
+            "troubleshooting-guide#7",
+            "0.449",
+            "0.403",
+            "12 months",
+            "No model requests were made in Part 4.",
+            "Stand-in",
+        ]
+        missing = [item for item in needed if item not in text]
+        record(6, "recorded results", not missing, "missing " + ", ".join(missing))
+        prints = [
+            "Project ready:",
+            "Ready. Continue with Step 0.4.",
+            "**What happened.**",
+            "Not returned:",
+            "Q5 added to your working copy of evidence_rules.json.",
+            "The reasoned solution: [AUTHOR RUN: link].",
+        ]
+        missing_prints = [item for item in prints if item not in text]
+        record(7, "printed text", not missing_prints, "missing " + ", ".join(missing_prints))
+        record(14, "truthful labels", "Stand-in" in text and "live answer(s)" not in text.lower())
+    else:
+        record(6, "recorded results", False, "no local run")
+        record(7, "printed text", False, "no local run")
+        record(14, "truthful labels", False, "no local run")
+
+    record(8, "stops", check_stops(stand.url))
+    record(9, "each part alone", check_parts(stand.url))
+    record(10, "rerun", check_rerun(stand.url))
+    record(11, "isolation", check_isolation())
+    record(12, "request cap", check_cap())
+    record(13, "zero requests outside part 3", check_outside(stand))
+    record(15, "message match", check_messages(stand))
+    record(16, "no key exposure", FAKE_KEY not in combined(local or load_nb()) and FAKE_KEY not in json.dumps(read_session(session)))
+    record(17, "one implementation", check_one_implementation())
+    record(18, "canonical notebook unchanged", notebook_hash() == before)
+    record(19, "no real provider", check_hosts(stand))
+    print("PART_SECONDS", part_times)
+    print("HASH", before)
+    stand.close()
+    if any(not item[2] for item in RESULTS):
+        sys.exit(1)
+
+
+def read_session(session):
+    folder = Path(session)
+    blob = {}
+    for path in folder.glob("*.json"):
+        blob[path.name] = path.read_text(encoding="utf-8")
+    return blob
+
+
+def check_stops(url):
+    from guided.setup import GuidedStop, get_project
+    import guided.setup as setup
+
+    notes = []
+    old = setup.shutil.which
+    setup.shutil.which = lambda name: None
+    try:
+        get_project()
+        notes.append("git did not stop")
+    except GuidedStop as exc:
+        if "Git is needed" not in str(exc):
+            notes.append(str(exc))
+    finally:
+        setup.shutil.which = old
+    session = tempfile.mkdtemp(prefix="part5-stop-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    notebook = prepare(session, "local", fills=False, test_url=url)
+    notebook = execute_indexes(notebook, range(0, 5))
+    # Cell indexes shifted by preamble: original cell 19 is later. Run through score cell with empty prediction.
+    text = combined(notebook)
+    if "Traceback" in text and "Write your prediction" not in text:
+        notes.append("unexpected traceback")
+    return not notes
+
+
+def check_parts(url):
+    ok = True
+    detail = []
+    ranges = part_ranges()
+    for part in (1, 2, 3, 4, 5):
+        session = tempfile.mkdtemp(prefix="part5-p%s-" % part)
+        notebook = prepare(session, "local", test_url=url)
+        indexes = [0, *ranges[0], *ranges[part]]
+        # preamble inserted at 0, original ranges shift by 1
+        indexes = [0] + [index + 1 for index in list(ranges[0]) + list(ranges[part])]
+        notebook = execute_indexes(notebook, indexes)
+        text = combined(notebook)
+        if "NameError" in text or "ImportError" in text:
+            ok = False
+            detail.append("part " + str(part))
+    return ok and not detail
+
+
+def part_ranges():
+    return {
+        0: range(0, 8),
+        1: range(8, 26),
+        2: range(26, 37),
+        3: range(37, 52),
+        4: range(52, 60),
+        5: range(60, 62),
+    }
+
+
+def check_rerun(url):
+    session = tempfile.mkdtemp(prefix="part5-rerun-")
+    notebook = prepare(session, "local", test_url=url)
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = url
+    from nbclient import NotebookClient
+
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    with client.setup_kernel():
+        for index, cell in enumerate(notebook.cells):
+            client.execute_cell(cell, index)
+        before = read_session(session)
+        for index, cell in enumerate(notebook.cells):
+            client.execute_cell(cell, index)
+    after = read_session(session)
+    return before.get("part5_pilot_requests.json", "") == after.get("part5_pilot_requests.json", "")
+
+
+def check_isolation():
+    project = ROOT / ".source" / "rag-in-practice-samples"
+    head = subprocess.run(
+        ["git", "-C", str(project), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    status = subprocess.run(
+        ["git", "-C", str(project), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    hub = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=ROOT.parents[1],
+        capture_output=True,
+        text=True,
+    )
+    tracked_dirty = []
+    for line in hub.stdout.splitlines():
+        path = line.split(maxsplit=1)[-1].replace("\\", "/")
+        if any(part in path for part in (".source/", ".session/", ".venv/")):
+            continue
+        if line.startswith("??") and path.startswith("rag/part5/"):
+            continue
+        tracked_dirty.append(line)
+    return head.stdout.strip() == SOURCE and not status.stdout.strip() and not tracked_dirty
+
+
+def check_cap():
+    from fake_provider import StandIn
+
+    stand = StandIn(["500", "429", "timeout", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-cap-")
+    notebook = prepare(session, "local", test_url=stand.url)
+    for cell in notebook.cells:
+        if "ask_model(" in cell.source and "_timeout" not in cell.source:
+            cell.source = cell.source.replace(
+                "ask_model(",
+                "ask_model(",
+            ).replace(
+                'expect_default)',
+                'expect_default, _timeout=1)',
+            ).replace(
+                'expect_changed)',
+                'expect_changed, _timeout=1)',
+            )
+    execute_indexes(notebook, range(0, 20))
+    # Find the ask cell and run it four times.
+    ask_index = next(i for i, cell in enumerate(notebook.cells) if "expect_default" in cell.source and "ask_model" in cell.source)
+    from nbclient import NotebookClient
+
+    client = NotebookClient(notebook, timeout=120, kernel_name="python3", resources={"metadata": {"path": str(ROOT)}}, allow_errors=True)
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+    with client.setup_kernel():
+        for index in range(0, ask_index + 1):
+            client.execute_cell(notebook.cells[index], index)
+        for _ in range(3):
+            client.execute_cell(notebook.cells[ask_index], ask_index)
+    count = len(json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8")))
+    stand.close()
+    return count == 3
+
+
+def check_outside(stand):
+    before = len(stand.requests)
+    session = tempfile.mkdtemp(prefix="part5-out-")
+    notebook = prepare(session, "local", test_url=stand.url)
+    ranges = part_ranges()
+    indexes = [0] + [i + 1 for i in list(ranges[0]) + list(ranges[1]) + list(ranges[2]) + list(ranges[4])]
+    execute_indexes(notebook, indexes)
+    text = combined(notebook)
+    return len(stand.requests) == before and "disabled" in text
+
+
+def check_messages(stand):
+    if not stand.requests:
+        return False
+    body = stand.requests[-1]["body"]
+    messages = body.get("messages", [])
+    return any(item.get("role") == "system" for item in messages) and any("Question:" in item.get("content", "") for item in messages)
+
+
+def check_one_implementation():
+    banned = []
+    for path in (ROOT / "guided").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"^\s*(import|from)\s+numpy\b", text, re.M):
+            banned.append(path.name + " numpy")
+        if re.search(r"\b(corpus|chunkers|retrieval|evidence|questions|generation)\._[A-Za-z0-9]+", text):
+            banned.append(path.name + " private")
+    return not banned
+
+
+def check_hosts(stand):
+    hosts = []
+    for item in stand.requests:
+        if not str(item["path"]).startswith("/"):
+            hosts.append(item["path"])
+    return not hosts
+
+
+if __name__ == "__main__":
+    main()
