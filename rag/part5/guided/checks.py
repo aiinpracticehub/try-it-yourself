@@ -6,12 +6,14 @@ import shutil
 from pathlib import Path
 
 from guided.setup import (
+    current_session_id,
     log_event,
     project_dir,
     read_events,
     read_requests,
     require_ready,
     session_dir,
+    session_events,
     show_markdown,
     show_plain,
     stop,
@@ -450,12 +452,39 @@ def _first(events, kind, **match):
     return None
 
 
+# Last text kept for each step. Order is the step, not the order of calls.
+_SUMMARY_STEPS = (
+    "1.5",
+    "1.7",
+    "2.1",
+    "2.2",
+    "2.3",
+    "3.3",
+    "3.6",
+    "Stop point 1",
+    "Stop point 2",
+)
+
+
 def finish(what_failed, what_changed, how_you_know):
-    events = read_events()
+    # Live answers and the labels on them persist, so the level counts them
+    # from every session. The search, the comparisons and the Q5 check are
+    # steps of this session only.
+    events = session_events()
+    all_events = read_events()
     requests = read_requests()
+    sid = current_session_id()
     live = [item for item in requests if item.get("kind") == "live" and item.get("outcome") == "ok"]
+    live_now = [item for item in live if item.get("session_id") == sid]
+    stand_in_now = [
+        item
+        for item in requests
+        if item.get("session_id") == sid
+        and item.get("kind") == "stand-in"
+        and item.get("outcome") == "ok"
+    ]
     latest_labels = {}
-    for event in events:
+    for event in all_events:
         if event["event"] == "labels":
             latest_labels[event.get("setting")] = event.get("labels", [])
     labeled_count = 0
@@ -481,28 +510,25 @@ def finish(what_failed, what_changed, how_you_know):
     elif first_search and guided <= comparisons and q5_passed:
         level = "Search complete"
     else:
-        done = []
-        if first_search:
-            done.append("the first search")
-        if comparisons:
-            done.append(str(len(comparisons)) + " comparison(s)")
-        if q5_passed:
-            done.append("the Q5 check")
         level = "Not yet at Search complete"
-        if done:
-            show_markdown("So far: " + ", ".join(done) + ".")
     viewed_record = any(event["event"] == "recorded_run_viewed" for event in events)
-    stand_in = [item for item in requests if item.get("kind") == "stand-in"]
-    if live:
-        show_markdown("You received " + str(len(live)) + " live answer(s).")
-    elif stand_in:
-        show_markdown(
-            "You saw " + str(len(stand_in)) + " stand-in answer(s). No live model call was made."
+    shown_again = [event for event in events if event["event"] == "shown_again"]
+    if live_now:
+        opening = "You received " + str(len(live_now)) + " live answer(s) in this session."
+    elif shown_again:
+        opening = (
+            "No model call was made in this session. "
+            + str(len(shown_again))
+            + " stored answer(s) were shown again."
+        )
+    elif stand_in_now:
+        opening = (
+            "You saw " + str(len(stand_in_now)) + " stand-in answer(s). No live model call was made."
         )
     elif viewed_record:
-        show_markdown("You viewed a recorded run. No model call was made from this notebook.")
+        opening = "You viewed a recorded run. No model call was made from this notebook."
     else:
-        show_markdown("You did not call a model. The search ran on this machine.")
+        opening = "You did not call a model. The search ran on this machine."
     setups = [event for event in events if event["event"] == "setup"]
     start = setups[0]["time"] if setups else ""
     ready = _first(events, "ready")
@@ -512,7 +538,7 @@ def finish(what_failed, what_changed, how_you_know):
         (event for event in events if event["event"] == "connect" and event.get("result") == "ok"),
         None,
     )
-    first_live = next((item for item in requests if item.get("kind") == "live" and item.get("outcome") == "ok"), None)
+    first_live = live_now[0] if live_now else None
     q5_added = _first(events, "q5_added")
     review = _first(events, "review")
     filled = sum(
@@ -520,43 +546,56 @@ def finish(what_failed, what_changed, how_you_know):
         for value in (what_failed, what_changed, how_you_know)
         if str(value).strip()
     )
+    answers = sum(1 for item in requests if item.get("outcome") == "ok")
+    failed = sum(1 for item in requests if item.get("outcome") == "error")
     lines = [
-        "Execution level: " + level,
-        "Recorded run viewed: " + ("yes" if viewed_record else "no"),
-        "Started: " + _clock(start) + "   Finished: " + _clock(datetime_now()),
-        "Time to Ready: " + _span(start, ready["time"] if ready else ""),
-        "Time to first search: " + _span(start, first_search["time"] if first_search else ""),
-        "Time to stop point 1: " + _span(start, stop1["time"] if stop1 else ""),
-        "Time to stop point 2: " + _span(start, stop2["time"] if stop2 else ""),
-        "Key setup time: " + _span(stop2["time"] if stop2 else "", connect["time"] if connect else ""),
-        "Time to first model answer: "
+        "This session",
+        "  Execution level: " + level,
+        "  Recorded run viewed: " + ("yes" if viewed_record else "no"),
+        "  Started: " + _clock(start) + "   Finished: " + _clock(datetime_now()),
+        "  Time to Ready: " + _span(start, ready["time"] if ready else ""),
+        "  Time to first search: " + _span(start, first_search["time"] if first_search else ""),
+        "  Time to stop point 1: " + _span(start, stop1["time"] if stop1 else ""),
+        "  Time to stop point 2: " + _span(start, stop2["time"] if stop2 else ""),
+        "  Key setup time: " + _span(stop2["time"] if stop2 else "", connect["time"] if connect else ""),
+        "  Time to first model answer: "
         + _span(stop2["time"] if stop2 else "", first_live["time"] if first_live else ""),
-        "Attempts: " + str(len(requests)) + " of 6",
-        "Answers received: " + str(sum(1 for item in requests if item.get("outcome") == "ok")),
-        "Attempts failed: " + str(sum(1 for item in requests if item.get("outcome") == "error")),
-        "Live answers labeled: " + str(labeled_count) + " of 6",
-        "Q5: key added "
+        "  Live answers received in this session: " + str(len(live_now)),
+        "  Stored answers shown again: " + str(len(shown_again)),
+        "  Q5: key added "
         + ("yes" if q5_added else "no")
         + ", check passed "
         + ("yes" if q5_passed else "no")
         + ", review recorded "
         + ("yes" if review else "no"),
-        "Explain-back lines filled: " + str(filled) + " of 3",
+        "  Explain-back lines filled: " + str(filled) + " of 3",
+        "All sessions (the cap does not reset)",
+        "  Attempts used: " + str(len(requests)) + " of 6",
+        "  Answers received: " + str(answers),
+        "  Attempts failed: " + str(failed),
+        "  Live answers labeled: " + str(labeled_count) + " of 6",
+        "Your predictions and answers",
     ]
-    show_markdown("**For the feedback form**\n\n" + "\n".join(lines))
-    predictions = [event for event in events if event["event"] == "prediction"]
-    if predictions:
-        pred_lines = ["**Your predictions and answers**", ""]
-        for event in predictions:
-            text = event.get("text") or "not filled"
-            pred_lines.append("- " + event.get("step", "") + ": " + text)
-        for label, value in (
-            ("what failed", what_failed),
-            ("what changed", what_changed),
-            ("how you know", how_you_know),
-        ):
-            pred_lines.append("- " + label + ": " + (str(value).strip() or "not filled"))
-        show_markdown("\n".join(pred_lines))
+    latest = {}
+    for event in events:
+        if event["event"] == "prediction":
+            latest[str(event.get("step", ""))] = event.get("text") or "not filled"
+        elif event["event"] == "stop_point":
+            latest["Stop point " + str(event.get("number"))] = event.get("sentence") or "not filled"
+    ordered = [step for step in _SUMMARY_STEPS if step in latest]
+    for step in latest:
+        if step not in ordered:
+            ordered.append(step)
+    for step in ordered:
+        lines.append("  " + step + ": " + str(latest[step]))
+    for label, value in (
+        ("what failed", what_failed),
+        ("what changed", what_changed),
+        ("how you know", how_you_know),
+    ):
+        lines.append("  " + label + ": " + (str(value).strip() or "not filled"))
+    show_markdown(opening)
+    show_markdown("**Your session summary**\n\n```\n" + "\n".join(lines) + "\n```")
     show_markdown("The reasoned solution: [AUTHOR RUN: link].")
     log_event(
         "finish",

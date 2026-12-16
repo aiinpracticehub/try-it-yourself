@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
 import warnings
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,14 @@ PROJECT_NAME = "rag-in-practice-samples"
 _fetched = False
 _ready = False
 _part5_on_path = False
+# One id per kernel, remembered for the session folder it was chosen from.
+# A different folder is a different run, which the tests use.
+_SESSION_ID = ""
+_SESSION_DIR = ""
+# True only when this kernel continued a restart whose events have no session id.
+_INCLUDE_UNSCOPED = False
+
+CONTACT_LINE = "Still stuck? Write to hello@aiinpracticehub.com. Please leave out API keys, passwords and other private details."
 
 
 class GuidedStop(Exception):
@@ -157,20 +166,69 @@ def show_block(kind, text):
 
 def show_details():
     """Technical detail of the last Problem in this session. Never a key."""
-    for event in reversed(read_events()):
+    found = None
+    for event in reversed(session_events()):
         if event.get("event") == "problem":
-            show_plain(scrub(event.get("detail") or ""))
-            return
-    show_plain("No problem has been recorded in this session.")
+            found = event
+            break
+    if found is None:
+        show_plain("No problem has been recorded in this session.")
+    else:
+        show_plain(scrub(found.get("detail") or ""))
+    show_plain(CONTACT_LINE)
+
+
+def current_session_id():
+    """The id for this kernel.
+
+    A new kernel starts a new session. The one expected Part 0 restart is the
+    exception: when the log ends in restart_needed, the new kernel continues
+    that session so the setup time is not split off. Running Step 0.1 again
+    in the same kernel does not start another session. Events and request
+    records written before session ids existed have none, and they belong to
+    an earlier session, except the events of a restart this kernel continued.
+    """
+    global _SESSION_ID, _SESSION_DIR, _INCLUDE_UNSCOPED
+    folder = str(session_dir())
+    if _SESSION_ID and _SESSION_DIR == folder:
+        return _SESSION_ID
+    events = read_events()
+    _INCLUDE_UNSCOPED = False
+    if events and events[-1].get("event") == "restart_needed":
+        continued = str(events[-1].get("session_id") or "")
+        if continued:
+            _SESSION_ID = continued
+        else:
+            _SESSION_ID = uuid.uuid4().hex
+            _INCLUDE_UNSCOPED = True
+    else:
+        _SESSION_ID = uuid.uuid4().hex
+    _SESSION_DIR = folder
+    return _SESSION_ID
+
+
+def session_events():
+    """Logged events that belong to this kernel's session."""
+    sid = current_session_id()
+    chosen = []
+    for event in read_events():
+        event_id = event.get("session_id")
+        if event_id == sid or (_INCLUDE_UNSCOPED and not event_id):
+            chosen.append(event)
+    return chosen
 
 
 def log_event(kind, **fields):
     path = session_dir() / "part5_pilot_log.json"
+    # Choose the id before appending, so a restart_needed still at the end
+    # of the log can continue this session.
+    sid = current_session_id()
     events = []
     if path.exists():
         events = json.loads(path.read_text(encoding="utf-8"))
     event = {"event": kind, "time": datetime.now().isoformat(timespec="seconds")}
     event.update(scrub_value(fields))
+    event["session_id"] = sid
     events.append(event)
     path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
     return events

@@ -5,6 +5,7 @@ import os
 from datetime import datetime
 
 from guided.setup import (
+    current_session_id,
     in_colab,
     log_event,
     read_requests,
@@ -229,12 +230,14 @@ def ask_model(qid, setting, expectation, _timeout=None):
         stop("next", "No model is connected. Run Step 3.1 first, or go to Part 4.")
     name = _setting_name(setting)
     had = answers_for(name)
-    if had:
-        _show_answers(had, again=True)
     already = len(requests_for(name))
     remaining = max(0, 3 - already)
     room = max(0, 6 - len(read_requests()))
     to_send = min(remaining, room)
+    # A stored answer is shown again and is not sent. The cap is the whole file,
+    # so a new session does not get new attempts.
+    if had:
+        _show_stored(had)
     if to_send == 0:
         _attempts_line()
         log_event("prediction", step="3.3" if name.startswith("recursive") else "3.6", text=str(expectation))
@@ -247,7 +250,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
     messages = _messages(question, chunks)
     test_url = os.environ.get("PART5_GUIDED_TEST_BASE_URL", "").strip()
     kind = "stand-in" if test_url else "live"
-    received = list(had)
+    received = []
     got_new = False
     for offset in range(to_send):
         number = len(read_requests()) + 1
@@ -259,6 +262,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
             "provider": _PROVIDER,
             "model": generation.model_name(_PROVIDER),
             "outcome": "pending",
+            "session_id": current_session_id(),
         }
         records = read_requests()
         records.append(record)
@@ -288,7 +292,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
                 status=status,
             )
             if received:
-                _show_answers(received, again=False)
+                _show_answers(received)
             if got_new:
                 _confirm_once()
             _attempts_line()
@@ -311,7 +315,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
         log_event("request", setting=name, number=number, mode=kind, outcome="ok")
         received.append(record)
         got_new = True
-    _show_answers(received, again=False)
+    _show_answers(received)
     if got_new:
         _confirm_once()
     _attempts_line()
@@ -344,9 +348,9 @@ def _attempts_line():
     answers = sum(1 for item in records if item.get("outcome") == "ok")
     failed = sum(1 for item in records if item.get("outcome") == "error")
     show_plain(
-        "Attempts: "
+        "Attempts used: "
         + str(len(records))
-        + " of 6. Answers: "
+        + " of 6, across all sessions. Answers: "
         + str(answers)
         + ". Failed: "
         + str(failed)
@@ -362,26 +366,49 @@ def _confirm_once():
     show_plain("Connection confirmed.")
 
 
-def _show_answers(records, again):
-    import generation
-
+def _show_stored(records):
+    """Show answers already on file. Nothing is sent and no attempt is used."""
     for record in records:
         label = "Stand-in" if record.get("kind") == "stand-in" else "Live"
-        when = ""
-        if again:
-            when = " Received " + record.get("time", "") + "."
+        when = str(record.get("time", "")).replace("T", " ")
+        show_markdown(
+            "**"
+            + label
+            + "** "
+            + record.get("provider", "")
+            + ", "
+            + record.get("model", "")
+            + ". "
+            + str(record.get("number", ""))
+            + ".\n\n"
+            + "Shown again from "
+            + when
+            + ". Nothing was sent this time.\n\n"
+            + record.get("text", "")
+        )
+        # kind is log_event's own argument, so the answer's kind uses another name.
+        log_event(
+            "shown_again",
+            setting=record.get("setting", ""),
+            number=record.get("number"),
+            answer_kind=record.get("kind", ""),
+            answer_time=record.get("time", ""),
+        )
+
+
+def _show_answers(records):
+    for record in records:
+        label = "Stand-in" if record.get("kind") == "stand-in" else "Live"
         show_markdown(
             "**"
             + label
             + "** "
             + record.get("provider", _PROVIDER)
             + ", "
-            + record.get("model", generation.model_name(_PROVIDER))
+            + record.get("model", "")
             + ". "
             + str(record.get("number", ""))
-            + "."
-            + when
-            + "\n\n"
+            + ".\n\n"
             + record.get("text", "")
         )
 
