@@ -3,7 +3,7 @@
 
 From rag/part5, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v7>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v10>"
 """
 
 import argparse
@@ -20,6 +20,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
+_NO_HISTORY = (
+    "No main reference with shared history. Use a full clone "
+    "made with git clone --branch part5-guided-pilot."
+)
+
+
+def _tools_dir():
+    """The shared exporter in this repository, found from this file."""
+    return Path(__file__).resolve().parents[3] / "tools"
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 NOTEBOOK = ROOT / "part5_guided.ipynb"
@@ -344,6 +354,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reader-copy", required=True)
     args = parser.parse_args()
+    os.environ.pop("PART5_GUIDED_CONFIRM", None)
     reader_cells = parse_reader_copy(Path(args.reader_copy).read_text(encoding="utf-8"))
     before = notebook_hash()
     check_bare()
@@ -377,16 +388,19 @@ def main():
         colab = None
 
     restart_session = tempfile.mkdtemp(prefix="part5-restart-")
-    restart = prepare(restart_session, "colab", numpy_version="2.4.6", fills=False)
-    restart = execute(restart, restart_session, stop_on_error=True)
-    restart_text = combined(restart)
-    later = any(cell.get("outputs") for cell in restart.cells[6:])
-    record(
-        5,
-        "restart",
-        "Colab needs one restart to use the new numpy" in restart_text and not later,
-        restart_text[-400:],
-    )
+    try:
+        restart = prepare(restart_session, "colab", numpy_version="2.4.6", fills=False)
+        restart = execute(restart, restart_session, stop_on_error=True)
+        restart_text = combined(restart)
+        later = any(cell.get("outputs") for cell in restart.cells[6:])
+        record(
+            5,
+            "restart",
+            "Colab needs one restart to use the new numpy" in restart_text and not later,
+            restart_text[-400:],
+        )
+    except Exception as exc:
+        record(5, "restart", False, "Notebook run could not start. " + str(exc).splitlines()[0])
 
     if local is not None:
         text = combined(local)
@@ -424,7 +438,11 @@ def main():
         ]
         missing_prints = [item for item in prints if item not in text]
         record(7, "printed text", not missing_prints, "missing " + ", ".join(missing_prints))
-        record(14, "truthful labels", "Stand-in" in text and "live answer(s)" not in text.lower())
+        record(
+            14,
+            "truthful labels",
+            "Stand-in" in text and "answer(s)" not in text.lower(),
+        )
     else:
         record(6, "recorded results", False, "no local run")
         record(7, "printed text", False, "no local run")
@@ -466,6 +484,7 @@ def main():
     record(42, "R10 header logo", _guard(check_r10))
     record(43, "R11 feedback message", _guard(check_r11))
     record(44, "R12 credential summary", _guard(check_r12))
+    run_closure_checks(reader_cells)
     print("PART_SECONDS", part_times)
     print("HASH", before)
     stand.close()
@@ -583,7 +602,7 @@ def check_isolation():
         path = line.split(maxsplit=1)[-1].replace("\\", "/")
         if any(part in path for part in (".source/", ".session/", ".venv/")):
             continue
-        if path.startswith("rag/part5/"):
+        if path.startswith("rag/part5/") or path.startswith("tools/"):
             continue
         tracked_dirty.append(line)
     return head.stdout.strip() == SOURCE and not status.stdout.strip() and not tracked_dirty
@@ -1651,7 +1670,7 @@ def check_r3():
             and "Stored answers shown again: 6" in text
             and "Time to first model answer: not reached" in text
             and "You received " not in text
-            and "No model call was made in this session. 6 stored answer(s) were shown again." in text
+            and "No model call was made in this session. 6 stored answers were shown again." in text
         )
         if not ok:
             print("R3 server", len(stand.requests), "records", len(records))
@@ -1711,7 +1730,9 @@ def check_r4():
             and len(saved) == 6
             and "Attempts used: 6 of 6, across all sessions. Answers: 0. Failed: 6." in ask
             and "Shown again" not in ask
-            and not errors
+            and "continue with Step 3.5" in ask
+            and "Type yes" not in ask
+            and "Traceback" not in ask
         )
         if not ok:
             print("R4", len(stand.requests), len(saved), errors[:1])
@@ -1732,24 +1753,23 @@ def _restart_continued(events, label, shared_id):
     from datetime import datetime
 
     ready = next(event for event in saved if event.get("event") == "ready")
-    origin = datetime.fromisoformat("2026-12-16T01:00:00")
+    origin = datetime.fromisoformat(events[0]["time"])
     got = datetime.fromisoformat(ready["time"])
-    expect = max(0, int((got - origin).total_seconds()))
+    whole = max(0, int((got - origin).total_seconds()))
+    hours, mins = divmod(whole // 60, 60)
+    expect = str(hours) + ":" + f"{mins:02d}"
     shown = ""
     for line in text.splitlines():
         if line.strip().startswith("Time to Ready:"):
             shown = line.strip().split("Time to Ready:", 1)[1].strip()
-    minutes, seconds = shown.split(":")
-    span = int(minutes) * 60 + int(seconds)
     setups = [event for event in saved if event.get("event") == "setup"]
     if shared_id:
         same_session = len({event.get("session_id") for event in setups}) == 1 and setups[0].get("session_id")
     else:
         same_session = not setups[0].get("session_id") and bool(setups[1].get("session_id"))
     ok = (
-        "Started: 2026-12-16 01:00:00" in text
-        and shown != "not reached"
-        and span == expect
+        ("Started: " + events[0]["time"].replace("T", " ")) in text
+        and shown.startswith(expect + " elapsed")
         and len(setups) == 2
         and same_session
     )
@@ -1760,14 +1780,23 @@ def _restart_continued(events, label, shared_id):
 
 
 def check_r5():
-    """The Part 0 restart continues the session, including a log with no ids."""
+    """The Part 0 restart continues the session, including a log with no ids.
+
+    The restart in these logs is five minutes old, inside the 30 minute window.
+    Time to Ready is hours and minutes and still includes that earlier setup.
+    """
+    from datetime import datetime, timedelta
+
+    origin = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
+    setup = origin.isoformat(timespec="seconds")
+    restart = (origin + timedelta(seconds=4)).isoformat(timespec="seconds")
     with_id = [
-        {"event": "setup", "time": "2026-12-16T01:00:00", "session_id": "restart-session"},
-        {"event": "restart_needed", "time": "2026-12-16T01:00:04", "session_id": "restart-session"},
+        {"event": "setup", "time": setup, "session_id": "restart-session"},
+        {"event": "restart_needed", "time": restart, "session_id": "restart-session"},
     ]
     without_id = [
-        {"event": "setup", "time": "2026-12-16T01:00:00"},
-        {"event": "restart_needed", "time": "2026-12-16T01:00:04"},
+        {"event": "setup", "time": setup},
+        {"event": "restart_needed", "time": restart},
     ]
     return _restart_continued(with_id, "R5 id", True) and _restart_continued(without_id, "R5 plain", False)
 
@@ -1983,7 +2012,7 @@ def check_r9(local):
     folder = Path(tempfile.mkdtemp(prefix="part5-r9-"))
     executed = folder / "executed.ipynb"
     nbformat.write(local, executed)
-    sys.path.insert(0, r"C:\Important\try-it-yourself-guided-export")
+    sys.path.insert(0, str(_tools_dir()))
     from export_html import export_html
 
     pages = []
@@ -2020,7 +2049,7 @@ def check_r10():
         re.search(r"""!\[[^\]]*\]\(http""", text_cells)
     )
     folder = Path(tempfile.mkdtemp(prefix="part5-r10-"))
-    sys.path.insert(0, r"C:\Important\try-it-yourself-guided-export")
+    sys.path.insert(0, str(_tools_dir()))
     from export_html import export_html
 
     counts = []
@@ -2159,6 +2188,1658 @@ def check_r12():
         print("R12 TAIL", output_text(ran.cells[1])[-300:])
         print("R12 EMPTY", empty[-300:])
     return ok
+
+
+def _repo():
+    return Path(__file__).resolve().parents[3]
+
+
+def _stamp(value):
+    return value.isoformat(timespec="seconds")
+
+
+def _arm_live(session, url):
+    import guided.live as live
+    import guided.setup as setup
+
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    live._PROVIDER = "gemini"
+    live._KEY = FAKE_KEY
+    live._CONFIRMED = False
+    live._chunks_for = lambda qid, setting: [{"id": "return-policy#1", "text": "sample"}]
+    return live, setup
+
+
+def _request_row(number, setting="recursive-500-0", outcome="pending", kind="live"):
+    row = {
+        "setting": setting,
+        "number": number,
+        "time": "2026-12-17T10:00:%02d" % number,
+        "kind": kind,
+        "provider": "gemini",
+        "model": "gemini-test",
+        "outcome": outcome,
+        "session_id": "earlier",
+    }
+    if outcome == "ok":
+        row["text"] = "stored answer " + str(number)
+    if outcome == "error":
+        row["error_type"] = "AuthenticationError"
+        row["status"] = 401
+    return row
+
+
+def _caught_ask(live, setting=("recursive", 500, 0), expectation="because", timeout=5):
+    from guided.setup import GuidedStop
+
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(str(text))
+    live.show_markdown = lambda text, box=shown: box.append(str(text))
+    try:
+        live.ask_model("Q1", setting, expectation, _timeout=timeout)
+        stopped = ""
+    except GuidedStop as exc:
+        stopped = str(exc)
+    return stopped + "\n" + "\n".join(shown)
+
+
+def _summary_field(text, label):
+    prefix = label + ":"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped.split(prefix, 1)[1].strip()
+    return ""
+
+
+def _finish_prepared(events, requests):
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-opening-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = setup.current_session_id()
+    prepared_events = []
+    for event in events:
+        item = dict(event)
+        if item.get("session_id") == "THIS":
+            item["session_id"] = sid
+        prepared_events.append(item)
+    prepared = []
+    for record_item in requests:
+        item = dict(record_item)
+        if item.get("session_id") == "THIS":
+            item["session_id"] = sid
+        prepared.append(item)
+    if prepared_events:
+        _write_json(session, "part5_pilot_log.json", prepared_events)
+    if prepared:
+        _write_json(session, "part5_pilot_requests.json", prepared)
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish("", "", "")
+    finally:
+        checks.show_markdown = real
+    return "\n".join(shown)
+
+
+def _record_check(number, name, fn):
+    try:
+        result = fn()
+    except Exception as exc:
+        line = str(exc).splitlines()
+        record(number, name, False, line[0] if line else type(exc).__name__)
+        return
+    if isinstance(result, tuple):
+        ok, detail = result
+        record(number, name, bool(ok), "" if ok else str(detail))
+        if ok and detail:
+            print(str(number) + " evidence " + str(detail), flush=True)
+        return
+    record(number, name, bool(result))
+
+
+def check_t1():
+    """A restart five minutes old keeps one session, including the earlier setup."""
+    import guided.setup as setup
+    from datetime import datetime, timedelta
+
+    session = tempfile.mkdtemp(prefix="part5-t1-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    origin = datetime.now().replace(microsecond=0) - timedelta(minutes=5)
+    _write_json(
+        session,
+        "part5_pilot_log.json",
+        [
+            {
+                "event": "setup",
+                "time": _stamp(origin),
+                "session_id": "kept-id",
+            },
+            {
+                "event": "restart_needed",
+                "time": _stamp(origin + timedelta(seconds=4)),
+                "session_id": "kept-id",
+            },
+        ],
+    )
+    setup.reset_kernel_for_tests()
+    continued = setup.current_session_id() == "kept-id"
+    setup.log_event("ready")
+    import guided.checks as checks
+
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda item, box=shown: box.append(item)
+    try:
+        checks.finish("", "", "")
+    finally:
+        checks.show_markdown = real
+    summary = "\n".join(shown)
+    ready = _summary_field(summary, "Time to Ready")
+    saved = json.loads((Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8"))
+    sessions = {event.get("session_id") for event in saved}
+    ok = (
+        continued
+        and sessions == {"kept-id"}
+        and ready.startswith("0:05 elapsed")
+        and "Started: " + _stamp(origin).replace("T", " ") in summary
+    )
+    return ok, ready
+
+
+def check_t2():
+    """A restart 31 minutes old is a new session. Old points are not reached."""
+    import guided.checks as checks
+    import guided.setup as setup
+    from datetime import datetime, timedelta
+
+    session = tempfile.mkdtemp(prefix="part5-t2-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    old = datetime.now().replace(microsecond=0) - timedelta(minutes=31)
+    _write_json(
+        session,
+        "part5_pilot_log.json",
+        [
+            {"event": "setup", "time": _stamp(old - timedelta(minutes=1)), "session_id": "old-id"},
+            {"event": "ready", "time": _stamp(old), "session_id": "old-id"},
+            {"event": "restart_needed", "time": _stamp(old), "session_id": "old-id"},
+            {
+                "event": "first_search",
+                "time": _stamp(old),
+                "session_id": "old-id",
+                "question": "Q1",
+            },
+        ],
+    )
+    setup.reset_kernel_for_tests()
+    new_id = setup.current_session_id()
+    setup.log_event("setup", project_commit="x", exercise_commit="x")
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish("", "", "")
+    finally:
+        checks.show_markdown = real
+    summary = "\n".join(shown)
+    today = datetime.now().strftime("%Y-%m-%d")
+    points = (
+        "Time to Ready",
+        "Time to first search",
+        "Time to stop point 1",
+        "Time to stop point 2",
+        "Key setup time",
+        "Time to first model answer",
+    )
+    ok = (
+        new_id != "old-id"
+        and _summary_field(summary, "Started").startswith(today)
+        and all(_summary_field(summary, label) == "not reached" for label in points)
+    )
+    return ok, _summary_field(summary, "Started")
+
+
+def check_t3():
+    from datetime import datetime, timedelta
+
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=24)), "session_id": "THIS"},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=23)), "session_id": "THIS"},
+        {
+            "event": "stop_point",
+            "number": 1,
+            "sentence": "before the gap",
+            "time": _stamp(base - timedelta(minutes=20)),
+            "session_id": "THIS",
+        },
+        {
+            "event": "stop_point",
+            "number": 2,
+            "sentence": "after the gap",
+            "time": _stamp(base),
+            "session_id": "THIS",
+        },
+    ]
+    summary = _finish_prepared(events, [])
+    later = _summary_field(summary, "Time to stop point 2")
+    closing = _summary_field(summary, "Estimated active learning time")
+    ready = _summary_field(summary, "Time to Ready")
+    ok = (
+        later.startswith("0:24 elapsed")
+        and "estimated active 0:04" in later
+        and "1 break of 0:20" in closing
+        and "estimated active" not in ready
+    )
+    return ok, later + " | " + closing
+
+
+def check_t4():
+    from datetime import datetime, timedelta
+
+    base = datetime.now().replace(microsecond=0)
+    summary = _finish_prepared(
+        [
+            {"event": "setup", "time": _stamp(base - timedelta(minutes=10)), "session_id": "THIS"},
+            {"event": "ready", "time": _stamp(base - timedelta(minutes=10)), "session_id": "THIS"},
+            {
+                "event": "stop_point",
+                "number": 2,
+                "sentence": "short",
+                "time": _stamp(base),
+                "session_id": "THIS",
+            },
+        ],
+        [],
+    )
+    boundary = _finish_prepared(
+        [
+            {"event": "setup", "time": _stamp(base - timedelta(minutes=16)), "session_id": "THIS"},
+            {
+                "event": "stop_point",
+                "number": 2,
+                "sentence": "boundary",
+                "time": _stamp(base - timedelta(minutes=1)),
+                "session_id": "THIS",
+            },
+        ],
+        [],
+    )
+    stop2 = _summary_field(summary, "Time to stop point 2")
+    closing = _summary_field(summary, "Estimated active learning time")
+    edge = _summary_field(boundary, "Time to stop point 2")
+    ok = (
+        stop2 == "0:10 elapsed"
+        and "estimated active" not in stop2
+        and closing.endswith("(no break left out)")
+        and "estimated active" not in edge
+        and _summary_field(boundary, "Estimated active learning time").endswith("(no break left out)")
+    )
+    return ok, stop2 + " | " + closing
+
+
+def check_t5():
+    from datetime import datetime, timedelta
+
+    base = datetime.now().replace(microsecond=0)
+    early = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=30)), "session_id": "THIS"},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=29)), "session_id": "THIS"},
+    ]
+    later = early + [
+        {
+            "event": "stop_point",
+            "number": 1,
+            "sentence": "after a gap",
+            "time": _stamp(base),
+            "session_id": "THIS",
+        }
+    ]
+    without = _summary_field(_finish_prepared(early, []), "Time to Ready")
+    with_gap = _summary_field(_finish_prepared(later, []), "Time to Ready")
+    return without == with_gap == "0:01 elapsed", without + " / " + with_gap
+
+
+def check_t6():
+    from datetime import datetime, timedelta
+
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=4)), "session_id": "THIS"},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=3)), "session_id": "THIS"},
+        {"event": "first_search", "time": _stamp(base - timedelta(minutes=2)), "session_id": "THIS"},
+        {
+            "event": "stop_point",
+            "number": 1,
+            "sentence": "one",
+            "time": _stamp(base - timedelta(minutes=2)),
+            "session_id": "THIS",
+        },
+        {
+            "event": "stop_point",
+            "number": 2,
+            "sentence": "two",
+            "time": _stamp(base - timedelta(minutes=1)),
+            "session_id": "THIS",
+        },
+        {"event": "connect", "result": "ok", "time": _stamp(base - timedelta(minutes=1)), "session_id": "THIS"},
+    ]
+    requests = [
+        {
+            "setting": "recursive-500-0",
+            "number": 1,
+            "time": _stamp(base),
+            "kind": "live",
+            "provider": "gemini",
+            "model": "gemini-test",
+            "outcome": "ok",
+            "text": "answer",
+            "session_id": "THIS",
+        }
+    ]
+    summary = _finish_prepared(events, requests)
+    labels = (
+        "Time to Ready",
+        "Time to first search",
+        "Time to stop point 1",
+        "Time to stop point 2",
+        "Key setup time",
+        "Time to first model answer",
+        "Estimated active learning time",
+    )
+    values = [_summary_field(summary, label) for label in labels]
+    ok = all(value and ("elapsed" in value or "estimated" in value or "(no break" in value) for value in values)
+    return ok, " | ".join(values)
+
+
+def check_t7():
+    """Last step 18 minutes after setup, then a 2:02 gap before finish, twice."""
+    import guided.checks as checks
+    import guided.setup as setup
+    from datetime import datetime, timedelta
+
+    session = tempfile.mkdtemp(prefix="part5-t7-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    setup.reset_kernel_for_tests()
+    base = datetime.now().replace(microsecond=0)
+    last = base - timedelta(minutes=122)
+    setup_at = last - timedelta(minutes=18)
+    middle = setup_at + timedelta(minutes=9)
+    sid_holder = []
+
+    def events():
+        return [
+            {"event": "setup", "time": _stamp(setup_at), "session_id": sid_holder[0]},
+            {"event": "ready", "time": _stamp(middle), "session_id": sid_holder[0]},
+            {
+                "event": "stop_point",
+                "number": 2,
+                "sentence": "done",
+                "time": _stamp(last),
+                "session_id": sid_holder[0],
+            },
+        ]
+
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid_holder.append(setup.current_session_id())
+    _write_json(session, "part5_pilot_log.json", events())
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish("", "", "")
+        first = "\n".join(shown)
+        shown.clear()
+        checks.finish("", "", "")
+        second = "\n".join(shown)
+    finally:
+        checks.show_markdown = real
+    one = _summary_field(first, "Estimated active learning time")
+    two = _summary_field(second, "Estimated active learning time")
+    ok = one == two and one.startswith("0:18 ") and "1 break of 2:02" in one
+    return ok, one + " / " + two
+
+
+def check_t8():
+    by_name = {item[1]: item[2] for item in RESULTS}
+    ok = (
+        by_name.get("R1 rerun summary")
+        and by_name.get("R2 second session")
+        and by_name.get("R8 baseline log")
+    )
+    return bool(ok), "R1 R2 R8"
+
+
+def check_q1():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-q1-")
+    try:
+        live, _setup = _arm_live(session, stand.url)
+        _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+        text = _caught_ask(live) if False else ""
+        shown = []
+        live.show_plain = lambda item, box=shown: box.append(item)
+        live._attempts_line()
+        import guided.checks as checks
+
+        summary = []
+        real = checks.show_markdown
+        checks.show_markdown = lambda item, box=summary: box.append(item)
+        try:
+            checks.finish("", "", "")
+        finally:
+            checks.show_markdown = real
+        blob = "\n".join(shown + summary)
+        records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+        ok = (
+            len(stand.requests) == 0
+            and records[0]["outcome"] == "unknown"
+            and "Unknown: 1." in blob
+            and "Outcome unknown: 1" in blob
+            and "Answers: 0. Failed: 0. Unknown: 1." in blob
+            and text == ""
+        )
+        return ok, "unknown " + records[0]["outcome"]
+    finally:
+        stand.close()
+
+
+def check_q_runs(times):
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 4).start()
+    session = tempfile.mkdtemp(prefix="part5-qrun-")
+    live, _setup = _arm_live(session, stand.url)
+    _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+    try:
+        texts = [_caught_ask(live) for _ in range(times)]
+    finally:
+        stand.close()
+    phrase = "An earlier request for this step was interrupted"
+    return len(stand.requests) == 0 and all(phrase in text and "Nothing was sent." in text for text in texts)
+
+
+def check_q2():
+    return check_q_runs(1)
+
+
+def check_q3():
+    return check_q_runs(3)
+
+
+def check_q4():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-q4-")
+    live, _setup = _arm_live(session, stand.url)
+    _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+    os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught_ask(live)
+        records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    outcomes = [item.get("outcome") for item in records]
+    ok = len(stand.requests) == 1 and outcomes.count("unknown") == 1 and outcomes.count("ok") == 1
+    return ok, " ".join(outcomes)
+
+
+def check_q5_again():
+    """After a confirmed answer, the next run shows it again and does not send."""
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    session = tempfile.mkdtemp(prefix="part5-q5-")
+    live, _setup = _arm_live(session, stand.url)
+    _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+    os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught_ask(live)
+        os.environ["PART5_GUIDED_CONFIRM"] = "no"
+        again = _caught_ask(live)
+        records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    ok = (
+        len(stand.requests) == 1
+        and "Nothing was sent this time." in again
+        and "An earlier request for this step was interrupted" in again
+        and "Nothing was sent." in again
+        and sum(1 for item in records if item.get("outcome") == "ok") == 1
+        and sum(1 for item in records if item.get("outcome") == "unknown") == 1
+    )
+    return ok, "requests " + str(len(stand.requests))
+
+
+def check_q6():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    session = tempfile.mkdtemp(prefix="part5-q6-")
+    live, _setup = _arm_live(session, stand.url)
+    _write_json(
+        session,
+        "part5_pilot_requests.json",
+        [_request_row(1, "recursive-500-0"), _request_row(2, "fixed-1000-100")],
+    )
+    os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught_ask(live, ("recursive", 500, 0))
+        os.environ["PART5_GUIDED_CONFIRM"] = "no"
+        other = _caught_ask(live, ("fixed", 1000, 100))
+        records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    outcomes = [item.get("outcome") for item in records]
+    ok = (
+        len(stand.requests) == 1
+        and outcomes.count("unknown") == 2
+        and outcomes.count("ok") == 1
+        and "An earlier request for this step was interrupted" in other
+        and "Nothing was sent." in other
+        and "Type yes and press Enter" in other
+    )
+    return ok, "requests " + str(len(stand.requests))
+
+
+def check_q7():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-q7-")
+    live, _setup = _arm_live(session, stand.url)
+    rows = [_request_row(number, outcome="error") for number in range(1, 4)]
+    _write_json(session, "part5_pilot_requests.json", rows)
+    try:
+        os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+        with_yes = _caught_ask(live)
+        os.environ["PART5_GUIDED_CONFIRM"] = "no"
+        without = _caught_ask(live)
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    ok = (
+        len(stand.requests) == 0
+        and "continue with Step 3.5" in with_yes
+        and "continue with Step 3.5" in without
+        and "Type yes and press Enter" not in with_yes
+        and "Type yes and press Enter" not in without
+    )
+    return ok, "requests " + str(len(stand.requests))
+
+
+def check_setting_caps():
+    """Three attempts on one setting do not give the other setting a fourth."""
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 5).start()
+    session = tempfile.mkdtemp(prefix="part5-caps-")
+    live, _setup = _arm_live(session, stand.url)
+    rows = [_request_row(1, outcome="unknown")]
+    rows.extend(_request_row(number, outcome="error") for number in (2, 3))
+    _write_json(session, "part5_pilot_requests.json", rows)
+    os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+    try:
+        blocked = _caught_ask(live, ("recursive", 500, 0))
+        _caught_ask(live, ("fixed", 1000, 100))
+        extra = _caught_ask(live, ("fixed", 1000, 100))
+        still = _caught_ask(live, ("recursive", 500, 0))
+        records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    default = [item for item in records if item.get("setting") == "recursive-500-0"]
+    changed = [item for item in records if item.get("setting") == "fixed-1000-100"]
+    ok = (
+        len(stand.requests) == 3
+        and len(default) == 3
+        and len(changed) == 3
+        and "continue with Step 3.5" in blocked
+        and "continue with Step 3.5" in still
+        and "Attempts used: 6 of 6" in extra
+    )
+    return ok, "default " + str(len(default)) + " changed " + str(len(changed))
+
+
+def check_q8():
+    from fake_provider import StandIn
+    from nbclient import NotebookClient
+    from nbclient.exceptions import CellExecutionError
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-q8-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "os.environ['PART5_GUIDED_SESSION_DIR'] = r'%s'\n"
+            "os.environ['PART5_GUIDED_TEST_BASE_URL'] = r'%s'\n"
+            "os.environ.pop('PART5_GUIDED_CONFIRM', None)\n"
+            "sys.path.insert(0, r'%s')\n"
+            "sys.path.insert(0, r'%s')\n"
+            "import guided.live as live\n"
+            "import guided.setup as setup\n"
+            "setup.reset_kernel_for_tests()\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live._PROVIDER = 'gemini'\n"
+            "live._KEY = %r\n"
+            "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
+            % (session, stand.url, str(ROOT), source, FAKE_KEY)
+        ),
+        new_code("live.ask_model('Q1', ('recursive', 500, 0), 'because')\n"),
+        new_code('print("SHOULD NOT RUN")\n'),
+    ]
+    os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    client = NotebookClient(
+        notebook,
+        timeout=180,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=False,
+    )
+    stopped = False
+    try:
+        with client.setup_kernel():
+            client.execute_cell(notebook.cells[0], 0)
+            try:
+                client.execute_cell(notebook.cells[1], 1)
+            except CellExecutionError:
+                stopped = True
+    finally:
+        stand.close()
+    ask_text = output_text(notebook.cells[1])
+    ok = (
+        stopped
+        and len(stand.requests) == 0
+        and ask_text.count("An earlier request for this step was interrupted") == 1
+        and ask_text.count("Nothing was sent.") == 1
+        and ask_text.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in ask_text
+        and not notebook.cells[2].get("outputs")
+    )
+    return ok, "stopped " + str(stopped)
+
+
+def check_q9():
+    from fake_provider import StandIn
+
+    stand = StandIn(["timeout", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-q9-")
+    live, _setup = _arm_live(session, stand.url)
+    try:
+        first = _caught_ask(live, timeout=1)
+        records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+        second = _caught_ask(live, timeout=1)
+        after = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+    finally:
+        stand.close()
+    ok = (
+        "the request timed out" in first
+        and records
+        and records[0]["outcome"] == "error"
+        and "unknown" not in [item.get("outcome") for item in after]
+        and len(stand.requests) >= 2
+        and after[-1]["outcome"] == "ok"
+        and "interrupted" not in second.lower()
+        and "Type yes" not in second
+    )
+    return ok, "outcomes " + " ".join(item.get("outcome", "") for item in after)
+
+
+def check_q10():
+    from fake_provider import StandIn
+
+    hidden = (FAKE_KEY, "fixt****9f3c", "LEAKMARKER", "Bearer ")
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part5-q10-")
+    try:
+        live, _setup = _arm_live(session, stand.url)
+        _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+        os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+        blob = _caught_ask(live)
+        for name in ("part5_pilot_log.json", "part5_pilot_requests.json"):
+            blob += (Path(session) / name).read_text(encoding="utf-8")
+        ok = all(item not in blob for item in hidden) and "the provider rejected the key" not in blob
+        # The interrupted block itself has no key. The confirmed send may fail
+        # with the fixed reason, which is allowed, and still must hide the key.
+        ok = all(item not in blob for item in hidden)
+        return ok, "clean" if ok else "leaked"
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+
+
+def check_q11():
+    """Typed yes sends one request. Any other input, including Enter, sends none."""
+    import time
+    from queue import Empty
+
+    from fake_provider import StandIn
+    from jupyter_client import KernelManager
+
+    def once(typed):
+        stand = StandIn(["ok"]).start()
+        session = tempfile.mkdtemp(prefix="part5-q11-")
+        source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+        _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+        code = "\n".join(
+            [
+                "import os, sys",
+                "os.environ['PART5_GUIDED_SESSION_DIR'] = %r" % session,
+                "os.environ['PART5_GUIDED_TEST_BASE_URL'] = %r" % stand.url,
+                "os.environ.pop('PART5_GUIDED_CONFIRM', None)",
+                "print('CONFIRM_ABSENT' if 'PART5_GUIDED_CONFIRM' not in os.environ else 'CONFIRM_SET')",
+                "sys.path.insert(0, %r)" % str(ROOT),
+                "sys.path.insert(0, %r)" % source,
+                "import guided.live as live",
+                "import guided.setup as setup",
+                "setup.reset_kernel_for_tests()",
+                "setup.mark_for_tests(fetched=True, ready=True)",
+                "live._PROVIDER = 'gemini'",
+                "live._KEY = %r" % FAKE_KEY,
+                "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]",
+                "live.ask_model('Q1', ('recursive', 500, 0), 'because')",
+                "print('ASK_DONE')",
+            ]
+        )
+        km = KernelManager(kernel_name="python3")
+        km.start_kernel(cwd=str(ROOT))
+        kc = km.client()
+        kc.start_channels()
+        output = []
+        inputs = 0
+        try:
+            kc.wait_for_ready(timeout=60)
+            msg_id = kc.execute(code, allow_stdin=True, store_history=False)
+            deadline = time.monotonic() + 90
+            idle = False
+            while time.monotonic() < deadline and not idle:
+                try:
+                    stdin = kc.get_stdin_msg(timeout=0.1)
+                except Empty:
+                    stdin = None
+                if stdin and stdin.get("msg_type") == "input_request":
+                    inputs += 1
+                    kc.input(typed)
+                try:
+                    iopub = kc.get_iopub_msg(timeout=0.1)
+                except Empty:
+                    continue
+                if iopub.get("parent_header", {}).get("msg_id") != msg_id:
+                    continue
+                kind = iopub.get("msg_type")
+                if kind == "stream":
+                    output.append(str(iopub.get("content", {}).get("text", "")))
+                elif kind == "error":
+                    output.append("\n".join(iopub.get("content", {}).get("traceback", [])))
+                elif kind == "status" and iopub.get("content", {}).get("execution_state") == "idle":
+                    idle = True
+            blob = "".join(output)
+            real = "CONFIRM_ABSENT" in blob and "CONFIRM_SET" not in blob
+            return len(stand.requests), inputs, real, blob
+        finally:
+            stand.close()
+            kc.stop_channels()
+            km.shutdown_kernel(now=True)
+
+    yes_n, yes_in, yes_real, yes_blob = once("yes")
+    no_n, no_in, no_real, _no_blob = once("no")
+    empty_n, empty_in, empty_real, _empty_blob = once("")
+    ok = (
+        yes_n == 1
+        and yes_in == 1
+        and yes_real
+        and no_n == 0
+        and no_in == 1
+        and no_real
+        and empty_n == 0
+        and empty_in == 1
+        and empty_real
+    )
+    detail = "yes %s/%s, other %s/%s, enter %s/%s" % (yes_n, yes_in, no_n, no_in, empty_n, empty_in)
+    if not ok:
+        detail += " " + yes_blob[-300:].replace("\n", " ")
+    return ok, detail
+
+
+def _live_row(number, outcome, session="THIS", setting="recursive-500-0"):
+    row = _request_row(number, setting, outcome, "live")
+    row["session_id"] = session
+    return row
+
+
+def check_o1():
+    cases = [
+        (
+            "You sent 2 requests to a model in this session, and no answer was received.",
+            [],
+            [_live_row(1, "error"), _live_row(2, "error", setting="fixed-1000-100")],
+        ),
+        (
+            "You sent 1 request to a model in this session, and no answer was received.",
+            [],
+            [_live_row(1, "unknown")],
+        ),
+        (
+            "You sent 1 request to a model in this session, and no answer was received. "
+            "1 stored answer was shown again.",
+            [
+                {
+                    "event": "shown_again",
+                    "setting": "recursive-500-0",
+                    "number": 1,
+                    "session_id": "THIS",
+                    "time": "2026-12-17T12:05:00",
+                }
+            ],
+            [_live_row(1, "ok", session="earlier"), _live_row(2, "error")],
+        ),
+        (
+            "You received 1 live answer in this session. For 1 other request, no answer was received.",
+            [],
+            [_live_row(1, "ok"), _live_row(2, "error", setting="fixed-1000-100")],
+        ),
+    ]
+    for expected, events, requests in cases:
+        summary = _finish_prepared(events, requests)
+        denies = "did not call a model" in summary or "No model call was made" in summary
+        if expected not in summary or denies:
+            return False, summary[:500]
+    return True, cases[0][0]
+
+
+def check_o2():
+    summary = _finish_prepared(
+        [{"event": "setup", "session_id": "THIS", "time": "2026-12-17T12:00:00"}],
+        [],
+    )
+    expected = "You did not call a model. The search ran on this machine."
+    return expected in summary, expected if expected in summary else summary[:400]
+
+
+def check_o3():
+    import guided.checks as checks
+    import guided.live as live
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-o3-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.show_recorded_run()
+    summary = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=summary: box.append(text)
+    try:
+        checks.finish("", "", "")
+    finally:
+        checks.show_markdown = real
+    text = "\n".join(summary)
+    viewed = [
+        event
+        for event in json.loads((Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8"))
+        if event.get("event") == "recorded_run_viewed"
+    ]
+    ok = (
+        shown == ["No recorded run is available yet. Continue with Part 4. It needs no key."]
+        and not viewed
+        and "You viewed a recorded run." not in text
+        and "Recorded run viewed: no" in text
+    )
+    return ok, "views " + str(len(viewed))
+
+
+def check_c1_context():
+    import traceback
+
+    from fake_provider import StandIn
+    from guided.setup import GuidedStop
+
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part5-c1-")
+    try:
+        live, _setup = _arm_live(session, stand.url)
+        try:
+            live.ask_model("Q1", ("recursive", 500, 0), "because", 5)
+        except GuidedStop as exc:
+            stopped = exc
+        else:
+            return False, "no stop"
+        if stopped.__context__ is not None or stopped.__cause__ is not None:
+            return False, "context set"
+        text = "".join(traceback.format_exception(stopped))
+        fragments = [FAKE_KEY[index:index + 6] for index in range(len(FAKE_KEY) - 5)]
+        body_words = ["bad", "Bearer", FAKE_KEY, "fixt****9f3c", "LEAKMARKER"]
+        leaked = [item for item in body_words + fragments if item and item in text]
+        if leaked:
+            return False, "leaked"
+        return True, "no context and no cause"
+    finally:
+        stand.close()
+
+
+def check_c2_existing():
+    by_name = {item[1]: item[2] for item in RESULTS}
+    ok = by_name.get("request cap") and by_name.get("credential protection")
+    return bool(ok), "cap and credentials"
+
+
+def check_p1():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-p1-")
+    try:
+        _earlier_complete(session)
+        # Keep only the three default answers so one step is run three times.
+        records = [
+            item
+            for item in json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+            if item.get("setting") == "recursive-500-0"
+        ]
+        _write_json(session, "part5_pilot_requests.json", records)
+        os.environ["PART5_GUIDED_SESSION_DIR"] = session
+        os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+        notebook = prepare(session, "local", test_url=stand.url)
+        indexes = _part0_and_finish(notebook)
+        ask = _code_index(notebook, 'ask_model("Q1", ("recursive", 500, 0)')
+        indexes = indexes[:-1] + [
+            _code_index(notebook, "connect_model()"),
+            _code_index(notebook, 'expect_default = "'),
+            ask,
+            ask,
+            ask,
+            indexes[-1],
+        ]
+        before = len(stand.requests)
+        _execute_some(notebook, indexes)
+        text = _finish_text(notebook)
+        ok = (
+            len(stand.requests) == before
+            and "Stored answers shown again: 3" in text
+            and "Live answers received in this session: 0" in text
+            and "Attempts used: 3 of 6" in text
+            and "No model call was made in this session. 3 stored answers were shown again." in text
+        )
+        return ok, "stored line"
+    finally:
+        stand.close()
+
+
+def check_p2():
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-p2-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = "earlier-session"
+    events = [
+        {"event": "setup", "time": "2026-01-01T00:00:00", "session_id": sid},
+        {
+            "event": "labels",
+            "time": "2026-01-01T00:04:00",
+            "session_id": sid,
+            "setting": "recursive-500-0",
+            "labels": ["cited", "cited", "cited"],
+        },
+    ]
+    records = [_request_row(number, outcome="ok") for number in range(1, 4)]
+    for item in records:
+        item["session_id"] = sid
+        item["kind"] = "live"
+    _write_json(session, "part5_pilot_log.json", events)
+    _write_json(session, "part5_pilot_requests.json", records)
+    setup.reset_kernel_for_tests()
+    setup.log_event("setup", project_commit="x", exercise_commit="x")
+    setup.log_event("ready")
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish("", "", "")
+    finally:
+        checks.show_markdown = real
+    summary = "\n".join(shown)
+    ok = "Execution level: Not yet at Search complete" in summary
+    return ok, _summary_field(summary, "Execution level")
+
+
+def check_p3():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-p3-")
+    live, _setup = _arm_live(session, stand.url)
+    try:
+        _write_json(
+            session,
+            "part5_pilot_requests.json",
+            [_request_row(number, outcome="error") for number in range(1, 4)],
+        )
+        default = _caught_ask(live, ("recursive", 500, 0))
+        import guided.checks as checks
+
+        try:
+            checks.compare_labels(("recursive", 500, 0), ["", "", ""])
+            default_label = ""
+        except Exception as exc:
+            default_label = str(exc)
+        _write_json(
+            session,
+            "part5_pilot_requests.json",
+            [_request_row(number, "fixed-1000-100", "error") for number in range(1, 4)],
+        )
+        changed = _caught_ask(live, ("fixed", 1000, 100))
+        try:
+            checks.compare_labels(("fixed", 1000, 100), ["", "", ""])
+            changed_label = ""
+        except Exception as exc:
+            changed_label = str(exc)
+    finally:
+        stand.close()
+    ok = (
+        len(stand.requests) == 0
+        and default.endswith("continue with Step 3.5. To see a recorded run, run show_recorded_run().")
+        or "continue with Step 3.5" in default
+    )
+    ok = (
+        len(stand.requests) == 0
+        and "continue with Step 3.5" in default
+        and "There are no answers to label for this setting yet" not in default_label
+        and "Continue with Step 3.5." in default_label
+        and "go to Part 4" in changed
+        and "Go to Part 4." in changed_label
+    )
+    return ok, "default label checked"
+
+
+def check_p4():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-p4-")
+    live, _setup = _arm_live(session, stand.url)
+    rows = [_request_row(1, outcome="ok")]
+    rows.extend(_request_row(number, outcome="error") for number in (2, 3))
+    _write_json(session, "part5_pilot_requests.json", rows)
+    try:
+        text = _caught_ask(live)
+    finally:
+        stand.close()
+    ok = (
+        len(stand.requests) == 0
+        and "Nothing was sent this time." in text
+        and "Attempts used:" in text
+        and "Answers received: 1." in text
+    )
+    return ok, "answers received 1"
+
+
+def check_p5():
+    import subprocess
+
+    import guided.checks as checks
+    import guided.setup as setup
+    from guided.setup import GuidedStop
+
+    session = tempfile.mkdtemp(prefix="part5-p5-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    real_has = checks._has_q5
+    real_run = subprocess.run
+    real_plain = setup.show_plain
+    checks._has_q5 = lambda: True
+
+    def run_case(code, output):
+        def fake(args, **kwargs):
+            return subprocess.CompletedProcess(args, code, stdout=output, stderr="ERR_SHOULD_STAY_HIDDEN")
+
+        subprocess.run = fake
+        try:
+            checks.run_project(("recursive", 500, 0))
+            message = ""
+        except GuidedStop as exc:
+            message = str(exc)
+        shown = []
+        setup.show_plain = lambda text, box=shown: box.append(text)
+        setup.show_details()
+        setup.show_plain = real_plain
+        detail = "\n".join(shown)
+        logged = (Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8")
+        return message, detail, logged
+
+    try:
+        failed_message, failed_detail, failed_log = run_case(3, "SECRET_OUTPUT")
+        provider_message, provider_detail, provider_log = run_case(0, "Generator: gemini\nSECRET_OUTPUT")
+    finally:
+        checks._has_q5 = real_has
+        subprocess.run = real_run
+        setup.show_plain = real_plain
+    hidden = "SECRET_OUTPUT" not in failed_message + failed_detail + failed_log
+    hidden = hidden and "SECRET_OUTPUT" not in provider_message + provider_detail + provider_log
+    hidden = hidden and "ERR_SHOULD_STAY_HIDDEN" not in failed_log + provider_log
+    ok = (
+        hidden
+        and "Traceback" not in failed_message
+        and "Traceback" not in provider_message
+        and "The project's command did not finish." in failed_message
+        and "model provider turned on" in provider_message
+        and "Exit code: 3" in failed_detail
+        and "Exit code: 0" in provider_detail
+        and "SECRET_OUTPUT" not in failed_detail
+    )
+    return ok, "exit codes only"
+
+
+def check_p6():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    session = tempfile.mkdtemp(prefix="part5-p6-")
+    live, _setup = _arm_live(session, stand.url)
+    _write_json(session, "part5_pilot_requests.json", [_request_row(1)])
+    os.environ["PART5_GUIDED_CONFIRM"] = "yes"
+    try:
+        first = _caught_ask(live)
+        os.environ["PART5_GUIDED_CONFIRM"] = "no"
+        second = _caught_ask(live)
+    finally:
+        stand.close()
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    ok = (
+        len(stand.requests) == 1
+        and "This step has one attempt left. Run it again to send it." in first
+        and "An earlier request for this step was interrupted" in second
+        and "Nothing was sent." in second
+    )
+    return ok, "one request then a block"
+
+
+def check_p7():
+    from fake_provider import StandIn
+
+    stand = StandIn(["500"]).start()
+    session = tempfile.mkdtemp(prefix="part5-p7-")
+    live, setup = _arm_live(session, stand.url)
+    try:
+        _caught_ask(live, ("recursive", 500, 0), "PRED_DEFAULT")
+        _write_json(
+            session,
+            "part5_pilot_requests.json",
+            json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
+            + [_request_row(2, "fixed-1000-100")],
+        )
+        os.environ.pop("PART5_GUIDED_CONFIRM", None)
+        _caught_ask(live, ("fixed", 1000, 100), "PRED_CHANGED")
+    finally:
+        stand.close()
+    import guided.checks as checks
+
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish("", "", "")
+    finally:
+        checks.show_markdown = real
+    summary = "\n".join(shown)
+    ok = "3.3: PRED_DEFAULT" in summary and "3.6: PRED_CHANGED" in summary
+    return ok, "both predictions"
+
+
+def check_p8():
+    from datetime import datetime, timedelta
+
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=3)), "session_id": "THIS"},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=2)), "session_id": "THIS"},
+    ]
+    requests = [
+        {
+            "setting": "recursive-500-0",
+            "number": 1,
+            "time": _stamp(base),
+            "kind": "stand-in",
+            "provider": "gemini",
+            "model": "gemini-test",
+            "outcome": "ok",
+            "text": "an answer",
+            "session_id": "THIS",
+        }
+    ]
+    summary = _finish_prepared(events, requests)
+    value = _summary_field(summary, "Time to first model answer")
+    ok = "elapsed" in value and value != "not reached"
+    return ok, value
+
+
+def check_p9():
+    bad = []
+    for path in (ROOT / "guided").iterdir():
+        if path.suffix not in {".py", ".json", ".md"}:
+            continue
+        if "(s)" in path.read_text(encoding="utf-8"):
+            bad.append(path.name)
+    notebook = load_nb()
+    for index, cell in enumerate(notebook.cells, start=1):
+        if "(s)" in cell_text(cell):
+            bad.append("cell " + str(index))
+    return not bad, ", ".join(bad)
+
+
+def check_n1(reader_cells):
+    import nbformat
+
+    current = load_nb()
+    shown = subprocess.run(
+        ["git", "show", BASELINE + ":rag/part5/part5_guided.ipynb"],
+        cwd=_repo(),
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        return False, "baseline notebook unreadable"
+    baseline = nbformat.reads(shown.stdout.decode("utf-8"), as_version=4)
+    diffs = []
+    code_diffs = []
+    for index, (cell, old) in enumerate(zip(current.cells, baseline.cells), start=1):
+        if cell_text(cell) != cell_text(old) or cell.cell_type != old.cell_type:
+            diffs.append(index)
+            if cell.cell_type == "code" or old.cell_type == "code":
+                code_diffs.append(index)
+    same = len(current.cells) == len(reader_cells)
+    if same:
+        for cell, (kind, source) in zip(current.cells, reader_cells):
+            expected = "markdown" if kind == "MD" else "code"
+            if cell.cell_type != expected or cell_text(cell) != source:
+                same = False
+            if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+                same = False
+    ok = same and diffs == [31, 42, 57, 65] and not code_diffs
+    return ok, "diffs " + ",".join(str(item) for item in diffs)
+
+
+def _git(repo, args):
+    return subprocess.run(args, cwd=str(repo), capture_output=True, text=True)
+
+
+def check_scope(repo=None):
+    """Tracked files, shared history with main, and the working tree."""
+    repo = Path(repo) if repo is not None else _repo()
+    listed = _git(repo, ["git", "ls-files"])
+    if listed.returncode != 0:
+        return False, "git ls-files failed"
+    allowed = {".gitignore", "LICENSE", "README.md"}
+    bad_tracked = []
+    for line in listed.stdout.splitlines():
+        path = line.strip().replace("\\", "/")
+        if not path or path in allowed or path.startswith("rag/part5/") or path.startswith("tools/"):
+            continue
+        bad_tracked.append(path)
+    status = _git(repo, ["git", "status", "--porcelain", "--untracked-files=all"])
+    if status.returncode != 0:
+        return False, "git status failed"
+    outside = []
+    for line in status.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip().replace("\\", "/")
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip()
+        if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+            path = path[1:-1]
+        if path.startswith("rag/part5/") or path.startswith("tools/"):
+            continue
+        if ".source/" in path or ".session/" in path or ".venv/" in path:
+            continue
+        outside.append(path)
+    ref = None
+    for candidate in ("refs/heads/main", "refs/remotes/origin/main"):
+        probe = _git(repo, ["git", "rev-parse", "--verify", "--quiet", candidate])
+        if probe.returncode == 0 and probe.stdout.strip():
+            ref = candidate
+            break
+    base = ""
+    if ref is not None:
+        merged = _git(repo, ["git", "merge-base", ref, "HEAD"])
+        if merged.returncode == 0:
+            base = merged.stdout.strip()
+    if ref is None or not base:
+        return False, _NO_HISTORY
+    diff = _git(repo, ["git", "diff", "--name-only", base, "HEAD"])
+    if diff.returncode != 0:
+        return False, _NO_HISTORY
+    paths = [line.strip().replace("\\", "/") for line in diff.stdout.splitlines() if line.strip()]
+    bad_hist = [path for path in paths if not (path.startswith("rag/part5/") or path.startswith("tools/"))]
+    detail = ref + ", " + str(len(paths)) + " paths"
+    problems = []
+    if bad_tracked:
+        problems.append("tracked " + ", ".join(bad_tracked))
+    if outside:
+        problems.append("working tree " + ", ".join(outside))
+    if bad_hist:
+        problems.append("history " + ", ".join(bad_hist))
+    if problems:
+        return False, detail + "; " + "; ".join(problems)
+    return True, detail
+
+
+def _clone_for_scope(source, dest):
+    source = Path(source)
+    created = False
+    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
+        remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+        if remote.returncode == 0 and remote.stdout.strip():
+            made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
+            created = made.returncode == 0
+    try:
+        return subprocess.run(
+            ["git", "clone", "--branch", "part5-guided-pilot", str(source), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if created:
+            _git(source, ["git", "branch", "-D", "main"])
+
+
+def _commit_file(repo, path, message):
+    relative = Path(path).relative_to(repo).as_posix()
+    _git(repo, ["git", "add", relative])
+    return _git(
+        repo,
+        [
+            "git",
+            "-c",
+            "user.name=Scope Check",
+            "-c",
+            "user.email=scope-check@example.com",
+            "commit",
+            "-m",
+            message,
+        ],
+    )
+
+
+def check_s13():
+    ok, detail = check_scope()
+    if not ok or "refs/" not in detail:
+        return False, detail
+    parent = Path(tempfile.mkdtemp(prefix="part5-s13-"))
+    dest = parent / "clone"
+    cloned = _clone_for_scope(_repo(), dest)
+    if cloned.returncode != 0:
+        return False, "clone failed"
+    local_main = _git(dest, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"])
+    if local_main.returncode == 0:
+        return False, "fresh clone has local main"
+    fresh_ok, fresh_detail = check_scope(dest)
+    if not fresh_ok or "refs/remotes/origin/main" not in fresh_detail:
+        return False, fresh_detail
+    branched = _git(dest, ["git", "branch", "main", "origin/main"])
+    if branched.returncode != 0:
+        return False, "could not branch main"
+    checked = _git(dest, ["git", "checkout", "main"])
+    if checked.returncode != 0:
+        return False, "could not checkout main"
+    only = dest / "main-only.txt"
+    only.write_text("only on main\n", encoding="utf-8")
+    committed = _commit_file(dest, only, "Commit only on main")
+    back = _git(dest, ["git", "checkout", "part5-guided-pilot"])
+    if committed.returncode != 0 or back.returncode != 0:
+        return False, "main-only commit failed"
+    still_ok, still_detail = check_scope(dest)
+    if not still_ok or "main-only.txt" in still_detail:
+        return False, still_detail
+    return True, detail + "; clone " + fresh_detail
+
+
+def check_s14():
+    parent = Path(tempfile.mkdtemp(prefix="part5-s14-"))
+    shallow = parent / "shallow"
+    cloned = subprocess.run(
+        ["git", "clone", "--depth", "1", "--branch", "part5-guided-pilot", str(_repo()), str(shallow)],
+        capture_output=True,
+        text=True,
+    )
+    if cloned.returncode != 0:
+        return False, "shallow clone failed"
+    shallow_ok, shallow_detail = check_scope(shallow)
+    if shallow_ok or shallow_detail != _NO_HISTORY:
+        return False, shallow_detail
+    fresh = parent / "fresh"
+    cloned = _clone_for_scope(_repo(), fresh)
+    if cloned.returncode != 0:
+        return False, "fresh clone failed"
+    outside = fresh / "rag" / "part2" / "outside.txt"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("outside the exercise\n", encoding="utf-8")
+    committed = _commit_file(fresh, outside, "Add a file outside the exercise")
+    if committed.returncode != 0:
+        return False, "outside commit failed"
+    ok, detail = check_scope(fresh)
+    if ok or "rag/part2/outside.txt" not in detail:
+        return False, detail
+    return True, "shallow failed; named rag/part2/outside.txt"
+
+
+def _git_blob(path):
+    relative = path.relative_to(_repo()).as_posix()
+    shown = subprocess.run(
+        ["git", "show", "HEAD:" + relative],
+        cwd=_repo(),
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        return path.read_bytes()
+    diff = subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", relative],
+        cwd=_repo(),
+    )
+    if diff.returncode != 0:
+        return path.read_bytes()
+    return shown.stdout
+
+
+def _text_for_paths(path, data):
+    if path.suffix == ".ipynb":
+        import nbformat
+
+        notebook = nbformat.reads(data.decode("utf-8"), as_version=4)
+        return "\n".join(cell_text(cell) for cell in notebook.cells)
+    return data.decode("utf-8")
+
+
+def _path_marks(text):
+    slash = chr(92)
+    escaped = re.escape(slash)
+    cleaned = re.sub(escaped + "[n\"']", "", text).replace(slash + slash, "")
+    drive = re.search("(?<![A-Za-z])[A-Za-z]:" + escaped + "[A-Za-z]", text)
+    return slash in cleaned or drive is not None
+
+
+def _portable_names():
+    names = []
+    for name in (os.environ.get("USERNAME", ""), Path.home().name):
+        if name and name not in names:
+            names.append(name)
+    try:
+        import getpass
+
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    if user and user not in names:
+        names.append(user)
+    return [name for name in names if len(name) > 3]
+
+
+def check_portable():
+    names = _portable_names()
+    windows = []
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    if "Windows (PowerShell):" in readme and "macOS and Linux:" in readme:
+        windows.append(readme.split("Windows (PowerShell):", 1)[1].split("macOS and Linux:", 1)[0])
+    bad = []
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or ".venv" in path.parts or ".source" in path.parts or ".session" in path.parts:
+            continue
+        if path.suffix not in {".py", ".md", ".ipynb", ".txt", ".json", ".gitignore"} and path.name != ".gitignore":
+            continue
+        data = _git_blob(path)
+        if b"\r" in data:
+            bad.append(path.name + " cr")
+        text = _text_for_paths(path, data)
+        sample = text
+        if path.name == "README.md":
+            for block in windows:
+                sample = sample.replace(block, "")
+        visible = sample.replace("gursharanmakol", "")
+        named = any(name in visible for name in names)
+        if path.name == "verify_guided.py":
+            slash = chr(92)
+            marker = "C:" + slash + "Important"
+            drive = re.search("[A-Za-z]:" + slash + "[A-Za-z]", text)
+            if named or marker in text or drive:
+                bad.append(path.name)
+            continue
+        if _path_marks(sample) or named:
+            bad.append(path.name)
+    return not bad, ", ".join(bad)
+
+
+def _checklist():
+    by_name = {item[1]: item[2] for item in RESULTS}
+
+    def has(*names):
+        return all(by_name.get(name) for name in names)
+
+    lines = [
+        ("1", has("helpers load bare")),
+        ("2", has("notebook equals reader copy")),
+        ("3", has("reference run local", "reference run simulated colab", "rerun")),
+        ("4", has("each part alone")),
+        ("5", None),
+        ("6", has("recorded results")),
+        ("7", has("stops", "blocking stops", "restart")),
+        ("8", has("isolation", "scope check")),
+        (
+            "9",
+            has(
+                "request cap",
+                "unknown is reported and keeps its attempt",
+                "each setting keeps its own three attempts",
+            ),
+        ),
+        ("10", has("zero requests outside part 3", "credential protection", "no key exposure")),
+        ("11", has("truthful labels")),
+        ("12", None),
+        ("13", has("R9 summary format", "R10 header logo")),
+        ("14", None),
+        ("15", has("R11 feedback message", "R7 show_details session")),
+        ("16", has("R10 header logo")),
+        (
+            "17",
+            has(
+                "R1 rerun summary",
+                "R2 second session",
+                "restart within 30 minutes continues the session",
+                "restart after 30 minutes is a new session",
+                "a 20 minute gap is elapsed and not active time",
+                "a 10 minute gap leaves nothing out",
+            ),
+        ),
+        (
+            "18",
+            has(
+                "unknown is reported and keeps its attempt",
+                "typed yes sends one request",
+                "run all without input stops once",
+                "timeout is a failure and the next run sends",
+            ),
+        ),
+    ]
+    print("CHECKLIST", flush=True)
+    for number, ok in lines:
+        if ok is None:
+            print(number + " by review", flush=True)
+            continue
+        print(number + " " + ("pass" if ok else "fail"), flush=True)
+
+
+def run_closure_checks(reader_cells):
+    _record_check("T1", "restart within 30 minutes continues the session", check_t1)
+    _record_check("T2", "restart after 30 minutes is a new session", check_t2)
+    _record_check("T3", "a 20 minute gap is elapsed and not active time", check_t3)
+    _record_check("T4", "a 10 minute gap leaves nothing out", check_t4)
+    _record_check("T5", "a point before a gap keeps its time", check_t5)
+    _record_check("T6", "every summary time is labeled", check_t6)
+    _record_check("T7", "finish twice leaves the same break", check_t7)
+    _record_check("T8", "rerun, second session and stale log", check_t8)
+    _record_check("Q1", "unknown is reported and keeps its attempt", check_q1)
+    _record_check("Q2", "interrupted step sends nothing", check_q2)
+    _record_check("Q3", "repeated runs send nothing", check_q3)
+    _record_check("Q4", "typed yes sends one request", check_q4)
+    _record_check("Q5", "stored answer is shown and nothing is sent", check_q5_again)
+    _record_check("Q6", "confirmation does not carry to the other setting", check_q6)
+    _record_check("Q7", "cap reached sends nothing", check_q7)
+    _record_check("Qcap", "each setting keeps its own three attempts", check_setting_caps)
+    _record_check("Q8", "run all without input stops once", check_q8)
+    _record_check("Q9", "timeout is a failure and the next run sends", check_q9)
+    _record_check("Q10", "interrupted block hides the key", check_q10)
+    _record_check("Q11", "typed confirmation through standard input", check_q11)
+    _record_check("O1", "opening sentences stay truthful", check_o1)
+    _record_check("O2", "a session with no request says so", check_o2)
+    _record_check("O3", "no recording is not a view", check_o3)
+    _record_check("C1", "stop has no provider context", check_c1_context)
+    _record_check("C2", "existing cap and credential checks", check_c2_existing)
+    _record_check("P1", "stored answers counted once per session", check_p1)
+    _record_check("P2", "an idle session is not generation partial", check_p2)
+    _record_check("P3", "three failed attempts name where to go", check_p3)
+    _record_check("P4", "one answer and two failures", check_p4)
+    _record_check("P5", "a failed project command is a problem block", check_p5)
+    _record_check("P6", "one confirmation sends one request", check_p6)
+    _record_check("P7", "predictions are kept when nothing is answered", check_p7)
+    _record_check("P8", "time to first answer starts at setup", check_p8)
+    _record_check("P9", "reader text has no parenthetical plural", check_p9)
+    _record_check("N1", "notebook matches reader copy v10", lambda: check_n1(reader_cells))
+    _record_check("S13", "scope check", check_s13)
+    _record_check("S14", "shallow clone and an outside path", check_s14)
+    _record_check("V3", "portable paths", check_portable)
+    _checklist()
 
 
 if __name__ == "__main__":

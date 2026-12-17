@@ -5,11 +5,15 @@ import os
 from datetime import datetime
 
 from guided.setup import (
+    GuidedStop,
+    _in_notebook,
     current_session_id,
     in_colab,
     log_event,
     read_requests,
     require_ready,
+    settle_unknown,
+    show_block,
     show_markdown,
     show_plain,
     stop,
@@ -22,6 +26,24 @@ _KEY = ""
 _PROVIDER = ""
 _TIMEOUT = 60
 _CONFIRMED = False
+_INTERRUPTED = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your six attempts. Nothing has been sent now."
+)
+_CONFIRM_LINE = "Type yes and press Enter to send a new request. Press Enter alone to stop."
+_ONE_LEFT = "This step has one attempt left. Run it again to send it."
+_NO_ANSWER = {
+    "recursive-500-0": (
+        "This step has used its three attempts, and no answer was received. "
+        "There is nothing to label for it. Skip Step 3.4 and continue with Step 3.5. "
+        "To see a recorded run, run show_recorded_run()."
+    ),
+    "fixed-1000-100": (
+        "This step has used its three attempts, and no answer was received. "
+        "There is nothing to label for it. Skip the labels below and go to Part 4. "
+        "To see a recorded run, run show_recorded_run()."
+    ),
+}
 
 
 def _providers():
@@ -79,7 +101,7 @@ def connect_model(provider=None):
             )
     _KEY = key
     _PROVIDER = chosen
-    left = 6 - len(read_requests())
+    left = 6 - len(settle_unknown())
     model = generation.model_name(chosen)
     log_event("connect", provider=chosen, result="ok")
     if chosen == "ollama":
@@ -213,6 +235,75 @@ def _failure_detail(type_name, status):
     return type_name + " status " + str(status)
 
 
+def _step_name(name):
+    return "3.3" if name.startswith("recursive") else "3.6"
+
+
+def _used_line(count):
+    return (
+        "This step has used its three attempts. Answers received: "
+        + str(count)
+        + ". Label the answers you have."
+    )
+
+
+def _begin_turn(text):
+    if _in_notebook():
+        show_block("next", text)
+        return
+    show_plain("Your turn: " + text)
+
+
+def _end_turn(text):
+    show_plain("Nothing was sent.")
+    if _in_notebook():
+        raise GuidedStop("Stopped here. See the message above.")
+    raise GuidedStop(
+        "Your turn: " + text + "\nNothing was sent.\nStopped here. See the message above."
+    )
+
+
+def _reader_confirms(name):
+    """True only for the typed word yes. The typed text is never logged.
+
+    The scripted value is read only while the stand-in address is set. One
+    read authorizes one request and is not remembered for a later call.
+    """
+    test_url = os.environ.get("PART5_GUIDED_TEST_BASE_URL", "").strip()
+    if test_url and "PART5_GUIDED_CONFIRM" in os.environ:
+        show_plain(_CONFIRM_LINE)
+        confirmed = os.environ.get("PART5_GUIDED_CONFIRM", "").strip() == "yes"
+        log_event("interrupted", setting=name, asked=True, confirmed=confirmed)
+        return confirmed
+    try:
+        from IPython import get_ipython
+
+        ipython = get_ipython()
+    except Exception:
+        ipython = None
+    if ipython is None:
+        log_event("interrupted", setting=name, asked=False, confirmed=False)
+        return False
+    show_plain(_CONFIRM_LINE)
+    try:
+        typed = input("")
+    except Exception:
+        log_event("interrupted", setting=name, asked=False, confirmed=False)
+        return False
+    confirmed = str(typed).strip() == "yes"
+    log_event("interrupted", setting=name, asked=True, confirmed=confirmed)
+    return confirmed
+
+
+def _cap_follow_up(name, answers):
+    """What a step with no attempts left still tells the reader. Sends nothing."""
+    count = len(answers)
+    if count == 0:
+        stop("next", _NO_ANSWER[name])
+    if count < 3:
+        show_plain(_used_line(count))
+
+
 def ask_model(qid, setting, expectation, _timeout=None):
     require_ready()
     if not str(expectation).strip():
@@ -226,22 +317,37 @@ def ask_model(qid, setting, expectation, _timeout=None):
             'This step sends only the default setting and ("fixed", 1000, 100), '
             "so your six requests stay comparable.",
         )
+    name = _setting_name(setting)
+    # Stored as soon as the step is past the empty-prediction stop, including
+    # a failure and a run that sends nothing.
+    log_event("prediction", step=_step_name(name), text=str(expectation))
     if not _PROVIDER:
         stop("next", "No model is connected. Run Step 3.1 first, or go to Part 4.")
-    name = _setting_name(setting)
-    had = answers_for(name)
-    already = len(requests_for(name))
-    remaining = max(0, 3 - already)
-    room = max(0, 6 - len(read_requests()))
+    records = settle_unknown()
+    had = [item for item in records if item.get("setting") == name and item.get("outcome") == "ok"]
+    step_records = [item for item in records if item.get("setting") == name]
+    remaining = max(0, 3 - len(step_records))
+    room = max(0, 6 - len(records))
     to_send = min(remaining, room)
+    unknown = any(item.get("outcome") == "unknown" for item in step_records)
     # A stored answer is shown again and is not sent. The cap is the whole file,
-    # so a new session does not get new attempts.
+    # so a new session does not get new attempts. Each setting stops at three.
     if had:
         _show_stored(had)
     if to_send == 0:
         _attempts_line()
-        log_event("prediction", step="3.3" if name.startswith("recursive") else "3.6", text=str(expectation))
+        if len(step_records) >= 3:
+            _cap_follow_up(name, had)
         return
+    confirmed_one = False
+    if unknown:
+        # An unknown outcome is never sent again by itself. A later request
+        # for this step needs its own typed yes, and that yes sends one.
+        _begin_turn(_INTERRUPTED)
+        if not _reader_confirms(name):
+            _end_turn(_INTERRUPTED)
+        to_send = 1
+        confirmed_one = True
     import evidence
     import generation
 
@@ -252,7 +358,8 @@ def ask_model(qid, setting, expectation, _timeout=None):
     kind = "stand-in" if test_url else "live"
     received = []
     got_new = False
-    for offset in range(to_send):
+    failed = None
+    for _offset in range(to_send):
         number = len(read_requests()) + 1
         record = {
             "setting": name,
@@ -264,12 +371,15 @@ def ask_model(qid, setting, expectation, _timeout=None):
             "outcome": "pending",
             "session_id": current_session_id(),
         }
-        records = read_requests()
-        records.append(record)
-        write_requests(records)
+        stored = read_requests()
+        stored.append(record)
+        write_requests(stored)
         try:
             text = _send(messages, test_url, _timeout)
         except Exception as exc:
+            # Classify here, but raise the stop only after this handler ends.
+            # Raised inside it, the stop would keep the provider exception,
+            # and the words in its body, as context.
             try:
                 phrase, type_name, status = _classify(exc)
             except Exception:
@@ -278,10 +388,10 @@ def ask_model(qid, setting, expectation, _timeout=None):
             record["error_type"] = type_name
             if status is not None:
                 record["status"] = status
-            records = read_requests()
-            if records:
-                records[-1] = record
-                write_requests(records)
+            stored = read_requests()
+            if stored:
+                stored[-1] = record
+                write_requests(stored)
             log_event(
                 "request",
                 setting=name,
@@ -291,35 +401,45 @@ def ask_model(qid, setting, expectation, _timeout=None):
                 error_type=type_name,
                 status=status,
             )
-            if received:
-                _show_answers(received)
-            if got_new:
-                _confirm_once()
-            _attempts_line()
-            stop(
-                "problem",
-                "Attempt "
-                + str(number)
-                + " did not get an answer: "
-                + phrase
-                + ". It counts as one of your six. Check the key and your connection. "
-                "Then run this step again to send the attempts this setting has left, "
-                "or run show_recorded_run() and go to Part 4.",
-                detail=_failure_detail(type_name, status),
-            )
+            failed = (phrase, type_name, status, number)
+            break
         record["outcome"] = "ok"
         record["text"] = text
-        records = read_requests()
-        records[-1] = record
-        write_requests(records)
+        stored = read_requests()
+        stored[-1] = record
+        write_requests(stored)
         log_event("request", setting=name, number=number, mode=kind, outcome="ok")
         received.append(record)
         got_new = True
+    if failed is not None:
+        phrase, type_name, status, number = failed
+        if received:
+            _show_answers(received)
+        if got_new:
+            _confirm_once()
+        _attempts_line()
+        stop(
+            "problem",
+            "Attempt "
+            + str(number)
+            + " did not get an answer: "
+            + phrase
+            + ". It counts as one of your six. Check the key and your connection. "
+            "Then run this step again to send the attempts this setting has left, "
+            "or run show_recorded_run() and go to Part 4.",
+            detail=_failure_detail(type_name, status),
+        )
     _show_answers(received)
     if got_new:
         _confirm_once()
     _attempts_line()
-    log_event("prediction", step="3.3" if name.startswith("recursive") else "3.6", text=str(expectation))
+    step_now = requests_for(name)
+    answers_now = [item for item in step_now if item.get("outcome") == "ok"]
+    left = max(0, 3 - len(step_now))
+    if confirmed_one and got_new and left == 1:
+        show_plain(_ONE_LEFT)
+    if len(step_now) >= 3 and 1 <= len(answers_now) <= 2:
+        show_plain(_used_line(len(answers_now)))
 
 
 def _send(messages, test_url, timeout):
@@ -344,9 +464,10 @@ def _send(messages, test_url, timeout):
 
 
 def _attempts_line():
-    records = read_requests()
+    records = settle_unknown()
     answers = sum(1 for item in records if item.get("outcome") == "ok")
     failed = sum(1 for item in records if item.get("outcome") == "error")
+    unknown = sum(1 for item in records if item.get("outcome") == "unknown")
     show_plain(
         "Attempts used: "
         + str(len(records))
@@ -354,6 +475,8 @@ def _attempts_line():
         + str(answers)
         + ". Failed: "
         + str(failed)
+        + ". Unknown: "
+        + str(unknown)
         + "."
     )
 
@@ -423,7 +546,6 @@ def show_recorded_run():
         import json
 
         data = json.loads(path.read_text(encoding="utf-8"))
-    log_event("recorded_run_viewed")
     if data.get("status") != "RECORDED":
         show_plain("No recorded run is available yet. Continue with Part 4. It needs no key.")
         return
@@ -444,3 +566,4 @@ def show_recorded_run():
                 + text
             )
     show_plain("This is a recording. No request was sent from this notebook. Continue with Part 4.")
+    log_event("recorded_run_viewed")

@@ -3,10 +3,11 @@
 
 import json
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 from guided.setup import (
-    current_session_id,
+    in_this_session,
     log_event,
     project_dir,
     read_events,
@@ -14,6 +15,7 @@ from guided.setup import (
     require_ready,
     session_dir,
     session_events,
+    settle_unknown,
     show_markdown,
     show_plain,
     stop,
@@ -33,6 +35,16 @@ NOT_IN_CONTEXT = (
     "not enough information",
     "isn't in the",
 )
+_BREAK_SECONDS = 15 * 60
+_NO_LABEL = {
+    "recursive-500-0": (
+        "This setting has no answers to label, and its three attempts are used. "
+        "Continue with Step 3.5."
+    ),
+    "fixed-1000-100": (
+        "This setting has no answers to label, and its three attempts are used. Go to Part 4."
+    ),
+}
 
 
 def checkpoint(n, sentence):
@@ -195,11 +207,22 @@ def run_project(setting):
     )
     if result.returncode != 0:
         # The program's own text stays off the screen and out of the log.
-        log_event("project_run", result="fail", exit_code=result.returncode)
-        raise RuntimeError("part5_rag.py failed")
+        stop(
+            "problem",
+            "The project's command did not finish. It loads the embedding model, "
+            "so check your internet connection. Then run this step again.",
+            detail="Exit code: " + str(result.returncode),
+        )
     output = result.stdout
     if "Generator:" not in output or "disabled" not in output.split("Generator:", 1)[1].splitlines()[0]:
-        raise RuntimeError("Generator was not disabled")
+        stop(
+            "problem",
+            "The project's command ran with a model provider turned on, and this step is search only. "
+            "Its output is not shown. Remove the file .env from "
+            + str(work_part5)
+            + ", then run this step again.",
+            detail="Exit code: " + str(result.returncode),
+        )
     name = setting[0] + "-" + str(setting[1]) + "-" + str(setting[2])
     show_markdown("**" + name + "**")
     generator = [
@@ -368,8 +391,11 @@ def compare_labels(setting, labels):
     from guided import live as live_mod
 
     name = setting[0] + "-" + str(setting[1]) + "-" + str(setting[2])
+    settle_unknown()
     answers = live_mod.answers_for(name)
     if not answers:
+        if len(live_mod.requests_for(name)) >= 3 and name in _NO_LABEL:
+            stop("next", _NO_LABEL[name])
         stop(
             "next",
             "There are no answers to label for this setting yet. Run the cell above first.",
@@ -432,15 +458,143 @@ def _clock(value):
     return value.replace("T", " ")
 
 
-def _span(start, end):
-    if not start or not end:
-        return "not reached"
-    from datetime import datetime
+def _parse(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
 
-    first = datetime.fromisoformat(start)
-    second = datetime.fromisoformat(end)
-    seconds = max(0, int((second - first).total_seconds()))
-    return str(seconds // 60) + ":" + f"{seconds % 60:02d}"
+
+def _hm(seconds):
+    """Whole hours and minutes. Seconds are not shown; 20 minutes is 0:20."""
+    minutes = max(0, int(seconds) // 60)
+    hours, mins = divmod(minutes, 60)
+    return str(hours) + ":" + f"{mins:02d}"
+
+
+def _breaks(events, start, end):
+    """How many gaps longer than 15 minutes fall between start and end, and their total."""
+    if start is None or end is None or end < start:
+        return 0, 0
+    moments = []
+    for event in events:
+        when = _parse(event.get("time"))
+        if when is not None and start <= when <= end:
+            moments.append(when)
+    moments = sorted(set(moments))
+    if not moments or end > moments[-1]:
+        moments.append(end)
+    if not moments or start < moments[0]:
+        moments.insert(0, start)
+    count = 0
+    total = 0
+    for earlier, later in zip(moments, moments[1:]):
+        gap = (later - earlier).total_seconds()
+        if gap > _BREAK_SECONDS:
+            count += 1
+            total += gap
+    return count, total
+
+
+def _time_value(start, end, events):
+    if start is None or end is None:
+        return "not reached"
+    seconds = max(0, (end - start).total_seconds())
+    count, left_out = _breaks(events, start, end)
+    text = _hm(seconds) + " elapsed"
+    if count:
+        active = max(0, seconds - left_out)
+        text += ", estimated active " + _hm(active)
+    return text
+
+
+def _active_value(start, end, events):
+    if start is None or end is None:
+        return "not reached"
+    seconds = max(0, (end - start).total_seconds())
+    count, left_out = _breaks(events, start, end)
+    active = max(0, seconds - left_out)
+    if count == 0:
+        return _hm(active) + " (no break left out)"
+    noun = "break" if count == 1 else "breaks"
+    return (
+        _hm(active)
+        + " ("
+        + str(count)
+        + " "
+        + noun
+        + " of "
+        + _hm(left_out)
+        + " in total left out)"
+    )
+
+
+def _shown_once(events):
+    """Each stored answer once per session, however often its cell is run."""
+    seen = set()
+    unlabeled = 0
+    for event in events:
+        if event.get("event") != "shown_again":
+            continue
+        setting = str(event.get("setting") or "")
+        number = event.get("number")
+        if not setting or number is None:
+            unlabeled += 1
+            continue
+        seen.add((setting, number))
+    return len(seen) + unlabeled
+
+
+def _stored_sentence(count):
+    if count == 1:
+        return "1 stored answer was shown again."
+    return str(count) + " stored answers were shown again."
+
+
+def _opening(live_n, sent_n, shown_n, stand_n, viewed, any_sent):
+    """One sentence for what this session did with a model.
+
+    A request that was sent is never described as no call.
+    """
+    if live_n >= 1:
+        noun = "live answer" if live_n == 1 else "live answers"
+        line = "You received " + str(live_n) + " " + noun + " in this session."
+        other = sent_n - live_n
+        if other >= 1:
+            noun = "other request" if other == 1 else "other requests"
+            line += " For " + str(other) + " " + noun + ", no answer was received."
+        return line
+    if sent_n >= 1:
+        noun = "request" if sent_n == 1 else "requests"
+        line = (
+            "You sent "
+            + str(sent_n)
+            + " "
+            + noun
+            + " to a model in this session, and no answer was received."
+        )
+        if shown_n >= 1:
+            line += " " + _stored_sentence(shown_n)
+        return line
+    if stand_n >= 1:
+        noun = "stand-in answer" if stand_n == 1 else "stand-in answers"
+        return "You saw " + str(stand_n) + " " + noun + ". No live model call was made."
+    if shown_n >= 1 and not any_sent:
+        return "No model call was made in this session. " + _stored_sentence(shown_n)
+    if viewed and not any_sent:
+        return "You viewed a recorded run. No model call was made from this notebook."
+    if any_sent:
+        noun = "request" if any_sent == 1 else "requests"
+        return (
+            "You sent "
+            + str(any_sent)
+            + " "
+            + noun
+            + " to a model in this session, and no answer was received."
+        )
+    return "You did not call a model. The search ran on this machine."
 
 
 def _first(events, kind, **match):
@@ -469,19 +623,17 @@ _SUMMARY_STEPS = (
 def finish(what_failed, what_changed, how_you_know):
     # Live answers and the labels on them persist, so the level counts them
     # from every session. The search, the comparisons and the Q5 check are
-    # steps of this session only.
+    # steps of this session only. Generation partial also needs this session
+    # to have received an answer, shown one again, or recorded labels.
     events = session_events()
     all_events = read_events()
-    requests = read_requests()
-    sid = current_session_id()
+    requests = settle_unknown()
     live = [item for item in requests if item.get("kind") == "live" and item.get("outcome") == "ok"]
-    live_now = [item for item in live if item.get("session_id") == sid]
+    this_requests = [item for item in requests if in_this_session(item)]
+    live_now = [item for item in live if in_this_session(item)]
+    live_sent = [item for item in this_requests if item.get("kind") == "live"]
     stand_in_now = [
-        item
-        for item in requests
-        if item.get("session_id") == sid
-        and item.get("kind") == "stand-in"
-        and item.get("outcome") == "ok"
+        item for item in this_requests if item.get("kind") == "stand-in" and item.get("outcome") == "ok"
     ]
     latest_labels = {}
     for event in all_events:
@@ -503,34 +655,28 @@ def finish(what_failed, what_changed, how_you_know):
         (("recursive", 1000, 0), ("fixed", 1000, 0)),
         (("fixed", 1000, 0), ("fixed", 1000, 100)),
     }
+    shown_n = _shown_once(events)
+    labels_now = any(event["event"] == "labels" for event in events)
+    received_now = any(item.get("outcome") == "ok" for item in this_requests)
     if len(live) == 6 and labeled_count >= 6 and q5_passed:
         level = "Complete"
-    elif labeled_count >= 1:
+    elif labeled_count >= 1 and (received_now or shown_n or labels_now):
         level = "Generation partial"
     elif first_search and guided <= comparisons and q5_passed:
         level = "Search complete"
     else:
         level = "Not yet at Search complete"
     viewed_record = any(event["event"] == "recorded_run_viewed" for event in events)
-    shown_again = [event for event in events if event["event"] == "shown_again"]
-    if live_now:
-        opening = "You received " + str(len(live_now)) + " live answer(s) in this session."
-    elif shown_again:
-        opening = (
-            "No model call was made in this session. "
-            + str(len(shown_again))
-            + " stored answer(s) were shown again."
-        )
-    elif stand_in_now:
-        opening = (
-            "You saw " + str(len(stand_in_now)) + " stand-in answer(s). No live model call was made."
-        )
-    elif viewed_record:
-        opening = "You viewed a recorded run. No model call was made from this notebook."
-    else:
-        opening = "You did not call a model. The search ran on this machine."
+    opening = _opening(
+        len(live_now),
+        len(live_sent),
+        shown_n,
+        len(stand_in_now),
+        viewed_record,
+        len(this_requests),
+    )
     setups = [event for event in events if event["event"] == "setup"]
-    start = setups[0]["time"] if setups else ""
+    start = _parse(setups[0]["time"]) if setups else None
     ready = _first(events, "ready")
     stop1 = _first(events, "stop_point", number=1)
     stop2 = _first(events, "stop_point", number=2)
@@ -538,7 +684,12 @@ def finish(what_failed, what_changed, how_you_know):
         (event for event in events if event["event"] == "connect" and event.get("result") == "ok"),
         None,
     )
-    first_live = live_now[0] if live_now else None
+    first_answer = None
+    for item in this_requests:
+        if item.get("outcome") != "ok":
+            continue
+        if first_answer is None or str(item.get("time") or "") < str(first_answer.get("time") or ""):
+            first_answer = item
     q5_added = _first(events, "q5_added")
     review = _first(events, "review")
     filled = sum(
@@ -548,20 +699,29 @@ def finish(what_failed, what_changed, how_you_know):
     )
     answers = sum(1 for item in requests if item.get("outcome") == "ok")
     failed = sum(1 for item in requests if item.get("outcome") == "error")
+    unknown = sum(1 for item in requests if item.get("outcome") == "unknown")
+    now_text = datetime_now()
+    now = _parse(now_text)
     lines = [
         "This session",
         "  Execution level: " + level,
         "  Recorded run viewed: " + ("yes" if viewed_record else "no"),
-        "  Started: " + _clock(start) + "   Finished: " + _clock(datetime_now()),
-        "  Time to Ready: " + _span(start, ready["time"] if ready else ""),
-        "  Time to first search: " + _span(start, first_search["time"] if first_search else ""),
-        "  Time to stop point 1: " + _span(start, stop1["time"] if stop1 else ""),
-        "  Time to stop point 2: " + _span(start, stop2["time"] if stop2 else ""),
-        "  Key setup time: " + _span(stop2["time"] if stop2 else "", connect["time"] if connect else ""),
+        "  Started: " + _clock(setups[0]["time"] if setups else "") + "   Finished: " + _clock(now_text),
+        "  Time to Ready: " + _time_value(start, _parse(ready["time"]) if ready else None, events),
+        "  Time to first search: "
+        + _time_value(start, _parse(first_search["time"]) if first_search else None, events),
+        "  Time to stop point 1: " + _time_value(start, _parse(stop1["time"]) if stop1 else None, events),
+        "  Time to stop point 2: " + _time_value(start, _parse(stop2["time"]) if stop2 else None, events),
+        "  Key setup time: "
+        + _time_value(
+            _parse(stop2["time"]) if stop2 else None,
+            _parse(connect["time"]) if connect else None,
+            events,
+        ),
         "  Time to first model answer: "
-        + _span(stop2["time"] if stop2 else "", first_live["time"] if first_live else ""),
+        + _time_value(start, _parse(first_answer["time"]) if first_answer else None, events),
         "  Live answers received in this session: " + str(len(live_now)),
-        "  Stored answers shown again: " + str(len(shown_again)),
+        "  Stored answers shown again: " + str(shown_n),
         "  Q5: key added "
         + ("yes" if q5_added else "no")
         + ", check passed "
@@ -569,10 +729,12 @@ def finish(what_failed, what_changed, how_you_know):
         + ", review recorded "
         + ("yes" if review else "no"),
         "  Explain-back lines filled: " + str(filled) + " of 3",
+        "  Estimated active learning time: " + _active_value(start, now, events),
         "All sessions (the cap does not reset)",
         "  Attempts used: " + str(len(requests)) + " of 6",
         "  Answers received: " + str(answers),
         "  Attempts failed: " + str(failed),
+        "  Outcome unknown: " + str(unknown),
         "  Live answers labeled: " + str(labeled_count) + " of 6",
         "Your predictions and answers",
     ]
