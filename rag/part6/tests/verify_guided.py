@@ -1872,11 +1872,26 @@ def check_feedback(run_text):
     )
 
 
-def _readable(path):
+def _git_blob(path):
+    """Bytes stored in Git for this file. The working copy is not the source of truth."""
+    relative = path.relative_to(ROOT.parents[1]).as_posix()
+    result = subprocess.run(
+        ["git", "show", "HEAD:" + relative],
+        cwd=ROOT.parents[1],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return path.read_bytes()
+    return result.stdout
+
+
+def _text_for_paths(path, data):
     if path.suffix == ".ipynb":
-        notebook = load_nb(path)
+        import nbformat
+
+        notebook = nbformat.reads(data.decode("utf-8"), as_version=4)
         return "\n".join(cell_text(cell) for cell in notebook.cells)
-    return path.read_text(encoding="utf-8")
+    return data.decode("utf-8")
 
 
 def _path_marks(text):
@@ -1900,11 +1915,12 @@ def check_portable():
             continue
         if path.suffix not in {".py", ".md", ".ipynb", ".txt", ".json", ".gitignore"} and path.name != ".gitignore":
             continue
-        data = path.read_bytes()
+        # Line endings are judged in Git. A Windows checkout may rewrite LF as CRLF.
+        data = _git_blob(path)
         if b"\r" in data:
             bad.append(str(path.name) + " cr")
         # Notebook JSON escapes newlines. Judge the cell text, where a path would be visible.
-        text = _readable(path) if path.suffix == ".ipynb" else data.decode("utf-8")
+        text = _text_for_paths(path, data)
         sample = text
         if path.name == "README.md":
             for block in windows:
