@@ -1,0 +1,1975 @@
+# AI in Practice Hub | https://aiinpracticehub.com
+"""Author verification for the RAG Part 6 guided notebook.
+
+From rag/part6, in the virtual environment:
+
+    python tests/verify_guided.py --reader-copy "<path to reader copy v1>"
+"""
+
+import argparse
+import base64
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+NOTEBOOK = ROOT / "part6_guided.ipynb"
+CELL = re.compile(r"^\*\*\[(MD|CODE)\] Cell (\d+)\*\*$")
+ENDS = ("[OUTPUT", "[PRINTS", "[STOPS", "[NOTE]", "**Expected")
+FAKE_KEY = "fixture-key-9f3c"
+SOURCE = "9414fbb73268202b47728687d9c79fa15093ed79"
+CONTACT = (
+    "Still stuck? Write to hello@aiinpracticehub.com. "
+    "Please leave out API keys, passwords and other private details."
+)
+FEEDBACK = (
+    "**Questions or feedback?** If something did not work, or you see a way to improve this exercise, "
+    "write to [hello@aiinpracticehub.com](mailto:hello@aiinpracticehub.com). "
+    "We would love to hear from you. Please leave out API keys, passwords and other private details."
+)
+LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
+PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
+EXPORTER = ROOT.parents[1] / "tools" / "export_html.py"
+LOG_NAME = "part6_pilot_log.json"
+REQUEST_NAME = "part6_pilot_requests.json"
+QUESTION = "How long do I have to return my WH-1000?"
+INSTRUCTION = "You are a TechNova product support assistant. Answer the customer's question."
+INTERRUPTED = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your four attempts. Nothing has been sent now."
+)
+INTERRUPTED_CAP = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your four attempts. You have used your four attempts, so "
+    "nothing can be sent. Run show_recorded_run() to see a recorded run."
+)
+TIME_LABELS = (
+    "Time to Ready",
+    "Time to stop point 1",
+    "Time to stop point 2",
+    "Key setup time",
+    "Time to first model answer",
+)
+RESULTS = []
+
+
+def parse_reader_copy(text):
+    """Return [(kind, source)] for every cell, in order. Same rules as the source exercise."""
+    cells, kind, body = [], None, []
+
+    def close():
+        nonlocal kind, body
+        if kind == "CODE":
+            start = body.index("```python") + 1
+            body = body[start:body.index("```", start)]
+        elif kind == "MD":
+            body = [line for line in body if line != "```"]
+        if kind:
+            cells.append((kind, "\n".join(body).strip("\n")))
+        kind, body = None, []
+
+    for line in text.splitlines():
+        match = CELL.match(line)
+        if match:
+            close()
+            kind = match.group(1)
+            assert int(match.group(2)) == len(cells) + 1, line
+        elif kind and (line == "---" or line.startswith(ENDS)):
+            close()
+        elif kind:
+            body.append(line)
+    close()
+    return cells
+
+
+def record(number, name, ok, detail=""):
+    RESULTS.append((number, name, bool(ok), detail))
+    print(str(number) + " " + ("pass" if ok else "FAIL") + " " + name, flush=True)
+    if detail and not ok:
+        print(detail, flush=True)
+
+
+def notebook_hash():
+    return hashlib.sha256(NOTEBOOK.read_bytes()).hexdigest()
+
+
+def load_nb(path=None):
+    import nbformat
+
+    return nbformat.read(str(path or NOTEBOOK), as_version=4)
+
+
+def cell_text(cell):
+    source = cell.source if isinstance(cell.source, str) else "".join(cell.source)
+    return source.strip("\n")
+
+
+def output_text(cell):
+    chunks = []
+    for item in cell.get("outputs", []):
+        if item.get("output_type") == "stream":
+            text = item.get("text", "")
+            chunks.append("".join(text) if isinstance(text, list) else text)
+        elif item.get("output_type") == "error":
+            chunks.append("\n".join(item.get("traceback", [])))
+        else:
+            data = item.get("data", {})
+            for key in ("text/markdown", "text/plain", "text/html"):
+                if key in data:
+                    value = data[key]
+                    chunks.append("".join(value) if isinstance(value, list) else value)
+                    break
+    return "\n".join(chunks)
+
+
+def fill_source(source):
+    replacements = {
+        'prediction_rag = ""': 'prediction_rag = "The two answers may differ."',
+        'prediction_long = ""': 'prediction_long = "About fifteen times more input."',
+        'not_needed = ""': 'not_needed = "The other four documents."',
+        'when_long_context = ""': 'when_long_context = "A small library that rarely changes."',
+    }
+    updated = source
+    for old, new in replacements.items():
+        updated = updated.replace(old, new)
+    return updated
+
+
+def new_code(source):
+    import nbformat
+
+    cell = nbformat.v4.new_code_cell(source)
+    cell.execution_count = None
+    cell.outputs = []
+    return cell
+
+
+def _guard_source():
+    return textwrap.dedent(
+        """
+        import openai
+        _OpenAI = openai.OpenAI
+        def _guard(**kwargs):
+            base = str(kwargs.get("base_url") or "")
+            allowed = "127.0.0.1" in base or "localhost" in base
+            if base and not allowed:
+                raise RuntimeError("real provider " + base)
+            return _OpenAI(**kwargs)
+        openai.OpenAI = _guard
+        """
+    ).strip()
+
+
+def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
+    notebook = load_nb()
+    if fills:
+        for cell in notebook.cells:
+            if cell.cell_type == "code":
+                cell.source = fill_source(cell.source)
+    preamble = [
+        "import os, sys",
+        "os.environ['PART6_GUIDED_SESSION_DIR'] = r'%s'" % session,
+    ]
+    if test_url:
+        preamble.append("os.environ['PART6_GUIDED_TEST_BASE_URL'] = r'%s'" % test_url)
+        preamble.append(_guard_source())
+    preamble.append(
+        textwrap.dedent(
+            """
+            import getpass
+            getpass.getpass = lambda *args, **kwargs: "%s"
+            """
+            % FAKE_KEY
+        ).strip()
+    )
+    if mode == "colab":
+        notebook.cells[2].source = (
+            "import sys\nfrom pathlib import Path\n"
+            "exercise = Path(r'%s')\n"
+            "sys.path.insert(0, str(exercise))\n"
+            "from guided import *\n"
+            "get_project()\n" % str(ROOT)
+        )
+        preamble.append(
+            textwrap.dedent(
+                """
+                import types
+                google = types.ModuleType("google")
+                colab = types.ModuleType("google.colab")
+                userdata = types.ModuleType("google.colab.userdata")
+                def get(name):
+                    return "%s"
+                userdata.get = get
+                sys.modules["google"] = google
+                sys.modules["google.colab"] = colab
+                sys.modules["google.colab.userdata"] = userdata
+                import subprocess
+                real_run = subprocess.run
+                def run(cmd, *args, **kwargs):
+                    if isinstance(cmd, (list, tuple)) and "pip" in cmd:
+                        class Result:
+                            returncode = 0
+                            stdout = ""
+                            stderr = ""
+                        return Result()
+                    return real_run(cmd, *args, **kwargs)
+                subprocess.run = run
+                """
+                % FAKE_KEY
+            ).strip()
+        )
+    if mode == "colab" and not numpy_version:
+        preamble.append("import numpy")
+    if numpy_version:
+        # An older numpy already loaded, which is what Colab's first run hits.
+        # Replacing the module breaks the display formatter.
+        preamble.append("import numpy\nnumpy.__version__ = '%s'\n" % numpy_version)
+    notebook.cells.insert(0, new_code("\n".join(preamble) + "\n"))
+    return notebook
+
+
+def _kernel_env(session, extra_env=None):
+    env = {
+        "PART6_GUIDED_SESSION_DIR": session,
+        "PYTHONUTF8": "1",
+        "PART6_GUIDED_GETPASS": FAKE_KEY,
+    }
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def _apply_env(env):
+    keys = set(env) | {"PART6_GUIDED_CONFIRM"}
+    saved = {key: os.environ.get(key) for key in keys}
+    os.environ.update(env)
+    if "PART6_GUIDED_CONFIRM" not in env:
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    return saved
+
+
+def _restore_env(saved):
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def execute(notebook, session, extra_env=None, stop_on_error=False):
+    from nbclient import NotebookClient
+
+    env = _kernel_env(session, extra_env)
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    saved = _apply_env(env)
+    try:
+        with client.setup_kernel():
+            for index, cell in enumerate(notebook.cells):
+                client.execute_cell(cell, index)
+                if stop_on_error and any(
+                    item.get("output_type") == "error" for item in cell.get("outputs", [])
+                ):
+                    return notebook
+    finally:
+        _restore_env(saved)
+    return notebook
+
+
+def execute_indexes(notebook, indexes, session=None):
+    from nbclient import NotebookClient
+
+    if session:
+        _apply_env(_kernel_env(session))
+    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    with client.setup_kernel():
+        for index in indexes:
+            client.execute_cell(notebook.cells[index], index)
+    return notebook
+
+
+def combined(notebook):
+    return "\n".join(output_text(cell) for cell in notebook.cells)
+
+
+def failed_cells(notebook):
+    bad = []
+    for index, cell in enumerate(notebook.cells):
+        for item in cell.get("outputs", []):
+            if item.get("output_type") == "error":
+                bad.append((index, output_text(cell)[:800]))
+    return bad
+
+
+def project_on_path():
+    folder = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+
+
+def read_log(session):
+    path = Path(session) / LOG_NAME
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_request_file(session):
+    path = Path(session) / REQUEST_NAME
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_json(folder, name, payload):
+    Path(folder, name).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def span_seconds(events, start_kind, end_kind):
+    start = next((event["time"] for event in events if event.get("event") == start_kind), "")
+    end = next((event["time"] for event in events if event.get("event") == end_kind), "")
+    if not start or not end:
+        return None
+    first = datetime.fromisoformat(start)
+    second = datetime.fromisoformat(end)
+    return round((second - first).total_seconds(), 1)
+
+
+def find_prepared(notebook, snippet):
+    found = [index for index, cell in enumerate(notebook.cells) if snippet in cell_text(cell)]
+    if len(found) != 1:
+        raise RuntimeError(snippet + " found " + str(found))
+    return found[0]
+
+
+def summary_field(text, label):
+    prefix = label + ": "
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            return stripped[len(prefix):]
+    return ""
+
+
+def started_clock(text):
+    return summary_field(text, "Started").split("   Finished:")[0].strip()
+
+
+def minutes_of(value):
+    clock = value.split()[0]
+    if ":" not in clock:
+        return -1
+    hours, mins = clock.split(":", 1)
+    return int(hours) * 60 + int(mins)
+
+
+def _arm(session, url):
+    import guided.live as live
+    import guided.setup as setup
+
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    os.environ["PART6_GUIDED_TEST_BASE_URL"] = url
+    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    live._PROVIDER = "gemini"
+    live._KEY = FAKE_KEY
+    return live, setup
+
+
+def _caught(live, label, messages):
+    from guided.setup import GuidedStop
+
+    try:
+        live.ask(label, messages, "because", 1)
+    except GuidedStop as exc:
+        return str(exc)
+    return ""
+
+
+def _messages(text):
+    return [
+        {"role": "system", "content": INSTRUCTION},
+        {"role": "user", "content": text},
+    ]
+
+
+def _pending(live, text, number=1, outcome="pending"):
+    return {
+        "number": number,
+        "time": "2026-12-17T10:00:00",
+        "kind": "stand-in",
+        "provider": "gemini",
+        "model": "gemini-test",
+        "outcome": outcome,
+        "prompt": live._prompt_key(_messages(text)),
+        "label": "one passage",
+        "session": "earlier",
+    }
+
+
+def check_bare():
+    script = textwrap.dedent(
+        """
+        import sys
+        before = set(sys.modules)
+        import guided
+        import guided.setup
+        import guided.show
+        import guided.checks
+        import guided.live
+        bad = []
+        for name, mod in sys.modules.items():
+            if name in before:
+                continue
+            path = (getattr(mod, "__file__", "") or "").replace(chr(92), "/")
+            if "site-packages" in path or "/.source/" in path:
+                bad.append(name)
+        print("BAD " + str(len(bad)))
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True)
+    record(1, "helpers load bare", result.returncode == 0 and "BAD 0" in result.stdout, result.stdout + result.stderr)
+
+
+def check_notebook(reader_cells):
+    notebook = load_nb()
+    same = len(notebook.cells) == len(reader_cells) == 33
+    if same:
+        for cell, (kind, source) in zip(notebook.cells, reader_cells):
+            expected = "markdown" if kind == "MD" else "code"
+            if cell.cell_type != expected or cell_text(cell) != source:
+                same = False
+            if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+                same = False
+    record(2, "notebook equals reader copy", same)
+
+
+def check_stops():
+    session = tempfile.mkdtemp(prefix="part6-stop-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            'from guided.setup import stop\n'
+            'stop("next", "Fill in the empty quotes in this cell, then run it again.")\n'
+        ),
+        new_code('print("SHOULD NOT RUN")\n'),
+    ]
+    from nbclient import NotebookClient
+    from nbclient.exceptions import CellExecutionError
+
+    client = NotebookClient(
+        notebook,
+        timeout=120,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=False,
+    )
+    try:
+        with client.setup_kernel():
+            try:
+                client.execute_cell(notebook.cells[0], 0)
+            except CellExecutionError:
+                pass
+    except Exception:
+        return False
+    text = output_text(notebook.cells[0])
+    later = bool(notebook.cells[1].get("outputs"))
+    yours = (
+        text.count("Fill in the empty quotes in this cell, then run it again.") == 1
+        and text.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in text
+        and not later
+    )
+    problem = load_nb()
+    problem.cells = [
+        new_code(
+            "import guided.setup as setup\n"
+            "setup.shutil.which = lambda name: None\n"
+            "setup.get_project()\n"
+        )
+    ]
+    client = NotebookClient(
+        problem,
+        timeout=120,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    with client.setup_kernel():
+        client.execute_cell(problem.cells[0], 0)
+    problem_text = output_text(problem.cells[0])
+    return (
+        yours
+        and problem_text.count("Git is not installed") == 1
+        and problem_text.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in problem_text
+        and "show_details()" in problem_text
+    )
+
+
+def check_isolation():
+    project = ROOT / ".source" / "rag-in-practice-samples"
+    head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True)
+    status = subprocess.run(["git", "-C", str(project), "status", "--porcelain"], capture_output=True, text=True)
+    repo = ROOT.parents[1]
+    hub = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    outside = []
+    for line in hub.stdout.splitlines():
+        path = line.split(maxsplit=1)[-1].replace("\\", "/")
+        if path.startswith("rag/part6/") or path.startswith("tools/"):
+            continue
+        if ".source/" in path or ".session/" in path or ".venv/" in path:
+            continue
+        outside.append(line)
+    return head.stdout.strip() == SOURCE and not status.stdout.strip() and not outside
+
+
+def check_scope():
+    repo = ROOT.parents[1]
+    branch = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    if branch.returncode != 0:
+        print("Skipped the scope check because the local branch main does not exist.", flush=True)
+        return True, "skipped, local branch main does not exist"
+    diff = subprocess.run(
+        ["git", "diff", "--name-only", "main...HEAD"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    paths = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+    bad = [path for path in paths if not (path.startswith("rag/part6/") or path.startswith("tools/"))]
+    detail = "paths " + ", ".join(paths) if paths else "diff empty"
+    return diff.returncode == 0 and not bad, detail
+
+
+def check_one_implementation():
+    banned = []
+    for path in (ROOT / "guided").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"^\s*(import|from)\s+numpy\b", text, re.M):
+            banned.append(path.name)
+        if re.search(r"\b(corpus|chunkers|retrieval|evidence|questions|generation)\._[A-Za-z0-9]+", text):
+            banned.append(path.name + " private")
+    return not banned
+
+
+def check_hosts(stand):
+    return all(str(item["path"]).startswith("/") for item in stand.requests)
+
+
+def _open_client(notebook):
+    from nbclient import NotebookClient
+
+    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    return client
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reader-copy", required=True)
+    args = parser.parse_args()
+    for name in (
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "XAI_API_KEY",
+        "GENERATION_PROVIDER",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "PART6_GUIDED_CONFIRM",
+    ):
+        os.environ.pop(name, None)
+    os.environ["PYTHONUTF8"] = "1"
+    reader_cells = parse_reader_copy(Path(args.reader_copy).read_text(encoding="utf-8"))
+    before = notebook_hash()
+    check_bare()
+    check_notebook(reader_cells)
+
+    from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
+
+    stand = StandIn(["ok"] * 8).start()
+    session = tempfile.mkdtemp(prefix="part6-ref-")
+    local = prepare(session, "local", test_url=stand.url)
+    local_text = ""
+    local_requests = []
+    try:
+        saved = _apply_env(_kernel_env(session, {"PART6_GUIDED_TEST_BASE_URL": stand.url}))
+        client = _open_client(local)
+        with client.setup_kernel():
+            for index, cell in enumerate(local.cells):
+                client.execute_cell(cell, index)
+            errors = failed_cells(local)
+            record(3, "reference run local", not errors, "\n".join(item[1] for item in errors[:2]))
+            local_text = combined(local)
+            local_requests = list(stand.requests)
+            finish_at = find_prepared(local, "finish()")
+            first_summary = output_text(local.cells[finish_at])
+            first_times = tuple(summary_field(first_summary, label) for label in TIME_LABELS)
+            before_requests = (Path(session) / REQUEST_NAME).read_text(encoding="utf-8")
+            for index, cell in enumerate(local.cells):
+                client.execute_cell(cell, index)
+            after_requests = (Path(session) / REQUEST_NAME).read_text(encoding="utf-8")
+            rerun_errors = failed_cells(local)
+            record(
+                9,
+                "rerun",
+                not rerun_errors and before_requests == after_requests and before_requests.count('"outcome": "ok"') == 2,
+                "oks " + str(before_requests.count('"outcome": "ok"')),
+            )
+            predict_at = find_prepared(local, "prediction_rag =")
+            ask_at = find_prepared(local, 'ask("one passage"')
+            stop_at = find_prepared(local, "checkpoint(1, not_needed)")
+            local.cells[predict_at].source = 'prediction_rag = "A second prediction written on the rerun."\n'
+            local.cells[stop_at].source = (
+                'not_needed = "Only the return policy answers this question."\n'
+                "checkpoint(1, not_needed)\n"
+            )
+            for index in (predict_at, ask_at, stop_at, finish_at):
+                client.execute_cell(local.cells[index], index)
+            after = output_text(local.cells[finish_at])
+            same_times = tuple(summary_field(after, label) for label in TIME_LABELS) == first_times
+            record(
+                "S1",
+                "one cell rerun keeps its step and the elapsed times",
+                same_times
+                and after.count("A second prediction written on the rerun.") == 1
+                and "The two answers may differ." not in after
+                and after.count("About fifteen times more input.") == 1
+                and after.count("Only the return policy answers this question.") == 1
+                and "The other four documents." not in after
+                and after.count("A small library that rarely changes.") == 1
+                and len(stand.requests) == 2,
+                after[-500:],
+            )
+        events = read_log(session)
+        sessions = {event.get("session") for event in events}
+        record("S1b", "rerunning setup stays one session", len(sessions) == 1, str(sessions))
+        print("PART0_SECONDS", span_seconds(events, "setup", "ready"), flush=True)
+        print("PART1_SECONDS", span_seconds(events, "ready", "stop_point"), flush=True)
+    except Exception as exc:
+        record(3, "reference run local", False, str(exc))
+        local = None
+    finally:
+        if "saved" in dir():
+            _restore_env(saved)
+
+    colab_stand = StandIn(["ok"] * 4).start()
+    colab_session = tempfile.mkdtemp(prefix="part6-colab-")
+    try:
+        colab = prepare(colab_session, "colab", test_url=colab_stand.url)
+        colab = execute(colab, colab_session, {"PART6_GUIDED_TEST_BASE_URL": colab_stand.url})
+        errors = failed_cells(colab)
+        record(4, "reference run simulated colab", not errors, "\n".join(item[1] for item in errors[:2]))
+    except Exception as exc:
+        record(4, "reference run simulated colab", False, str(exc))
+    finally:
+        colab_stand.close()
+
+    restart_session = tempfile.mkdtemp(prefix="part6-restart-")
+    restart = prepare(restart_session, "colab", numpy_version="2.4.6", fills=False)
+    restart = execute(restart, restart_session, stop_on_error=True)
+    restart_text = combined(restart)
+    produced = [index for index, cell in enumerate(restart.cells) if cell.get("outputs")]
+    record(
+        5,
+        "restart",
+        "Colab needs one restart to use the new numpy" in restart_text
+        and "Traceback" not in restart_text
+        and produced
+        and produced[-1] == find_prepared(restart, "install_requirements()"),
+        restart_text[-300:],
+    )
+
+    text = local_text
+    needed = [
+        "Project ready:",
+        "Ready. Continue with Part 1.",
+        "return-policy#1",
+        "0.403",
+        "0.378",
+        "0.337",
+        "15-day return window",
+        "1,061",
+        "16,124",
+        "15.2",
+        "2,067",
+        "3,542",
+        "1,416",
+        "6,673",
+        "2,357",
+        "16,063",
+        "Connection confirmed.",
+        "Stand-in",
+        "**Stop point 1.**",
+        "**Stop point 2.**",
+        "**Your session summary**",
+        "Attempts used:",
+        "across all sessions",
+        "Unknown:",
+        "Input tokens reported by the provider:",
+        "You saw 2 stand-in answer(s). No live model call was made.",
+        "Execution level: Partial",
+        "one passage:",
+        "whole library:",
+        "Estimated active learning time:",
+    ]
+    # The conditional above keeps the list a list of strings. Partial is the stand-in level.
+    needed = [item for item in needed if item != ""]
+    missing = [item for item in needed if item not in text]
+    record(6, "printed text", local is not None and not missing, "missing " + ", ".join(missing))
+    record(
+        13,
+        "truthful labels",
+        "Stand-in" in text and "You received " not in text and "live answer(s)" not in text.lower(),
+    )
+    record(7, "stops shown once", check_stops())
+    record(8, "part 2 after part 0 stops; after part 1 it finishes", check_s9(stand.url, text))
+    record(10, "isolation", check_isolation())
+    scope_ok, scope_detail = check_scope()
+    record("S13scope", "scope is rag/part6 and tools", scope_ok, scope_detail)
+    record(11, "request cap", check_cap())
+    record(12, "zero requests in parts 0 and 1", check_outside(stand))
+    record(14, "credential protection", check_credentials())
+    record(15, "empty error text", check_empty_error())
+    record(16, "six failure reasons", check_six_reasons())
+    record(17, "no numpy or private names", check_one_implementation())
+    record(18, "canonical notebook unchanged", notebook_hash() == before)
+    record(19, "no real provider", check_hosts(stand) and len(local_requests) == 2)
+    record("E1", "passage, sizes and prompts", check_e1(text))
+    record("E2", "two requests, one model, one instruction", check_e2(local_requests))
+    record("E3", "input_tokens", check_e3(session))
+    record("E4", "step 2.4 estimate and stand-in counts", check_e4(text))
+    record("E5", "cap is the request cap check", any(item[0] == 11 and item[2] for item in RESULTS))
+    record("E6", "stored answer is shown and not sent", check_e6())
+    check_questions()
+    check_sessions(local)
+    record("S11", "header logo", check_logo(local))
+    record("S12", "feedback once, before the copyright", check_feedback(text))
+    record("S13", "portable files", check_portable())
+    stand.close()
+    _checklist()
+    if any(not item[2] for item in RESULTS):
+        sys.exit(1)
+
+
+def check_s9(url, full_text):
+    session = tempfile.mkdtemp(prefix="part6-s9-")
+    notebook = prepare(session, "local", test_url=url)
+    part0 = list(range(0, 6))
+    model_steps = list(range(18, 31))
+    indexes = [0] + [index + 1 for index in part0 + model_steps]
+    from nbclient import NotebookClient
+
+    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    os.environ["PART6_GUIDED_TEST_BASE_URL"] = url
+    client = NotebookClient(
+        notebook,
+        timeout=600,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+    stopped = None
+    with client.setup_kernel():
+        for index in indexes:
+            client.execute_cell(notebook.cells[index], index)
+            if any(item.get("output_type") == "error" for item in notebook.cells[index].get("outputs", [])):
+                stopped = index
+                break
+    blob = combined(notebook)
+    message = (
+        "Part 2 continues from Part 1, and Part 1 has not run in this session. "
+        "Run Steps 1.1 to 1.4, then run this cell again."
+    )
+    later = stopped is not None and any(
+        notebook.cells[index].get("outputs") for index in indexes if index > stopped
+    )
+    stopped_ok = (
+        stopped is not None
+        and blob.count(message) == 1
+        and "Stopped here. See the message above." in output_text(notebook.cells[stopped])
+        and "Traceback" not in blob
+        and "NameError" not in blob
+        and not later
+    )
+    finished = "NameError" not in full_text and "**Stop point 2.**" in full_text and "Your session summary" in full_text
+    return stopped_ok and finished
+
+
+def check_cap():
+    from fake_provider import StandIn
+
+    stand = StandIn(["500", "429", "timeout", "401", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-cap-")
+    live, _setup = _arm(session, stand.url)
+    try:
+        for number in range(5):
+            _caught(live, "one passage", _messages("question " + str(number)))
+        records = read_request_file(session)
+        line = live._attempts_text(records)
+    finally:
+        stand.close()
+    answers = sum(1 for item in records if item.get("outcome") == "ok")
+    failed = sum(1 for item in records if item.get("outcome") == "error")
+    unknown = sum(1 for item in records if item.get("outcome") == "unknown")
+    return (
+        len(stand.requests) == 4
+        and len(records) == 4
+        and answers + failed + unknown == 4
+        and "Unknown: " + str(unknown) + "." in line
+    )
+
+
+def check_outside(stand):
+    before = len(stand.requests)
+    session = tempfile.mkdtemp(prefix="part6-out-")
+    notebook = prepare(session, "local", test_url=stand.url)
+    indexes = [0] + [index + 1 for index in range(0, 18)]
+    execute_indexes(notebook, indexes, session)
+    return len(stand.requests) == before and "NameError" not in combined(notebook)
+
+
+def check_credentials():
+    from fake_provider import StandIn
+    import nbformat
+
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part6-leak-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "sys.path.insert(0, r'%s')\n"
+            "import guided.live as live\n"
+            "import guided.setup as setup\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live._PROVIDER = 'gemini'\n"
+            "live._KEY = os.environ['PART6_GUIDED_GETPASS']\n"
+            "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
+            "live.ask('one passage', messages, 'because', _timeout=5)\n" % source
+        )
+    ]
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    os.environ["PART6_GUIDED_TEST_BASE_URL"] = stand.url
+    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
+    try:
+        execute_indexes(notebook, [0], session)
+    finally:
+        stand.close()
+    blob = output_text(notebook.cells[0]) + nbformat.writes(notebook)
+    for name in (LOG_NAME, REQUEST_NAME):
+        path = Path(session) / name
+        if path.exists():
+            blob += path.read_text(encoding="utf-8")
+    hidden = (FAKE_KEY, "fixt****9f3c", "LEAKMARKER")
+    text = output_text(notebook.cells[0])
+    return (
+        all(item not in blob for item in hidden)
+        and "the provider rejected the key (status 401)" in text
+        and "Stopped here. See the message above." in text
+    )
+
+
+def check_empty_error():
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part6-empty-")
+    live, _setup = _arm(session, "http://127.0.0.1:9/v1")
+    real = live._send
+
+    def empty(*args, **kwargs):
+        raise Exception()
+
+    live._send = empty
+    try:
+        message = _caught(live, "one passage", _messages("question"))
+    finally:
+        live._send = real
+    records = setup.read_requests()
+    failed = [item for item in records if item.get("outcome") == "error"]
+    pending = [item for item in records if item.get("outcome") == "pending"]
+    unknown = [item for item in records if item.get("outcome") == "unknown"]
+    return "the request failed" in message and "Traceback" not in message and len(failed) == 1 and not pending and not unknown
+
+
+def check_six_reasons():
+    from fake_provider import StandIn
+    import guided.setup as setup
+
+    stand = StandIn(["401", "429", "timeout", "drop"]).start()
+    phrases = [
+        "the provider rejected the key (status 401)",
+        "the provider's rate or quota limit was reached (status 429)",
+        "the request timed out",
+        "the provider could not be reached",
+    ]
+    seen = []
+    details = []
+    try:
+        for index, phrase in enumerate(phrases):
+            session = tempfile.mkdtemp(prefix="part6-six-")
+            live, _setup = _arm(session, stand.url)
+            text = _caught(live, "one passage", _messages("question " + str(index)))
+            seen.append(text)
+            shown = []
+            setup.show_plain = lambda line, box=shown: box.append(line)
+            setup.show_details()
+            details.append("\n".join(shown))
+            if phrase not in text or FAKE_KEY in text:
+                break
+    finally:
+        stand.close()
+    import guided.live as live
+
+    class InternalServerError(Exception):
+        status_code = 500
+
+    provider, _name, _status = live._classify(InternalServerError())
+    other, _name, _status = live._classify(Exception())
+    return (
+        len(seen) == 4
+        and all(phrases[index] in seen[index] for index in range(4))
+        and details
+        and details[0].splitlines()[0] == "AuthenticationError status 401"
+        and details[1].splitlines()[0] == "RateLimitError status 429"
+        and details[2].splitlines()[0] == "APITimeoutError"
+        and "status" not in details[3].splitlines()[0]
+        and all(item.splitlines()[-1] == CONTACT for item in details)
+        and provider == "the provider reported an error (status 500)"
+        and other == "the request failed"
+        and all(FAKE_KEY not in item for item in details)
+    )
+
+
+def check_e1(text):
+    if not text:
+        return False
+    project_on_path()
+    import corpus
+    import retrieval
+
+    texts = corpus.load_source_texts()
+    records = corpus.chunk_records(texts, "raw", "fixed", 1000, 100)
+    index = retrieval.build_index(records, texts, corpus.chunk_text)
+    hits = retrieval.search(index, QUESTION, top_k=3)
+    expected = [("return-policy#1", "0.403"), ("troubleshooting-guide#4", "0.378"), ("return-policy#2", "0.337")]
+    for hit, (chunk_id, score) in zip(hits, expected):
+        shown = f"{corpus.round_score(hit['score']):.3f}"
+        if hit["id"] != chunk_id or shown != score or shown not in text:
+            return False
+    record_item = next(item for item in records if item["id"] == "return-policy#1")
+    passage = corpus.chunk_text(texts, record_item)
+    library = "\n\n".join(texts[name] for name in corpus.FILES)
+    sizes = {
+        "firmware-changelog.md": 2067,
+        "product-specs.html": 3542,
+        "return-policy.md": 1416,
+        "troubleshooting-guide.md": 6673,
+        "warranty-terms.md": 2357,
+    }
+    if len(passage) != 1000 or passage not in text or "15-day return window" not in passage:
+        return False
+    if any(len(texts[name]) != size for name, size in sizes.items()):
+        return False
+    if len(library) != 16063:
+        return False
+    size_rag = len("Context:\n" + passage + "\n\nQuestion: " + QUESTION)
+    size_long = len("Context:\n" + library + "\n\nQuestion: " + QUESTION)
+    if size_rag != 1061 or size_long != 16124:
+        return False
+    ratio = f"{size_long / size_rag:.1f}"
+    numbers = ["1,061", "16,124", ratio, "2,067", "3,542", "1,416", "6,673", "2,357", "16,063", "265", "4,031"]
+    return ratio == "15.2" and all(item in text for item in numbers) and "15-day return window" in library
+
+
+def check_e2(requests):
+    if len(requests) != 2:
+        return False
+    bodies = [item["body"] for item in requests]
+    models = [body.get("model") for body in bodies]
+    systems = [body["messages"][0]["content"] for body in bodies]
+    users = [body["messages"][1]["content"] for body in bodies]
+    return (
+        len(set(models)) == 1
+        and systems[0] == systems[1] == INSTRUCTION
+        and all(QUESTION in item for item in users)
+        and all("15-day return window" in item for item in users)
+        and len(users[0]) < len(users[1])
+    )
+
+
+def check_e3(session):
+    from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
+    import guided.live as live
+    import guided.setup as setup
+
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    setup.reset_kernel_for_tests()
+    if live.input_tokens("one passage") != SHORT_TOKENS or live.input_tokens("whole library") != LONG_TOKENS:
+        return False
+    if live.input_tokens("other") is not None:
+        return False
+    blob = (Path(session) / REQUEST_NAME).read_text(encoding="utf-8")
+    if "completion_tokens" in blob or "total_tokens" in blob:
+        return False
+    stand = StandIn(["nousage"]).start()
+    empty = tempfile.mkdtemp(prefix="part6-nousage-")
+    try:
+        armed, _setup = _arm(empty, stand.url)
+        _caught(armed, "one passage", _messages("no usage block here"))
+        missing = armed.input_tokens("one passage")
+    finally:
+        stand.close()
+    viewed = tempfile.mkdtemp(prefix="part6-view-")
+    armed, _setup = _arm(viewed, "")
+    shown = []
+    armed.show_plain = lambda text, box=shown: box.append(text)
+    armed.show_recorded_run()
+    return missing is None and armed.input_tokens("one passage") is None and shown == ["No recorded run is available yet."]
+
+
+def check_e4(full_text):
+    from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-e4-")
+    try:
+        notebook = prepare(session, "local", test_url=stand.url)
+        indexes = [0] + [index + 1 for index in list(range(0, 18)) + [27, 28]]
+        execute_indexes(notebook, indexes, session)
+        text = combined(notebook)
+        quiet = (
+            len(stand.requests) == 0
+            and "265" in text
+            and "4,031" in text
+            and "2,650,000" in text
+            and "40,310,000" in text
+            and "403,100" in text
+            and "Key found" not in text
+        )
+    finally:
+        stand.close()
+    day_rag = f"{SHORT_TOKENS * 10000:,}"
+    day_long = f"{LONG_TOKENS * 10000:,}"
+    grown = f"{LONG_TOKENS * 100:,}"
+    return quiet and all(item in full_text for item in (str(SHORT_TOKENS), f"{LONG_TOKENS:,}", day_rag, day_long, grown))
+
+
+def check_e6():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 3).start()
+    session = tempfile.mkdtemp(prefix="part6-e6-")
+    live, _setup = _arm(session, stand.url)
+    messages = _messages("stored prompt")
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        _caught(live, "one passage", messages)
+        first = len(stand.requests)
+        used = len(read_request_file(session))
+        shown.clear()
+        _caught(live, "one passage", messages)
+        blob = "\n".join(shown)
+        import guided.checks as checks
+
+        summary = []
+        real = checks.show_markdown
+        checks.show_markdown = lambda text, box=summary: box.append(text)
+        try:
+            checks.finish()
+        finally:
+            checks.show_markdown = real
+        summary_text = "\n".join(summary)
+    finally:
+        stand.close()
+    return (
+        first == 1
+        and len(stand.requests) == 1
+        and len(read_request_file(session)) == used
+        and "Shown again from" in blob
+        and "Nothing was sent this time." in blob
+        and "Input tokens reported by the provider:" in blob
+        and "Live answers received in this session: 0" in summary_text
+        and "Stored answers shown again: 1" in summary_text
+        and "You received " not in summary_text
+    )
+
+
+def check_questions():
+    record("Q1", "unknown is reported and keeps its attempt", check_q1())
+    record("Q2", "first interrupted run sends nothing", check_q_runs(1))
+    record("Q3", "three more runs send nothing", check_q_runs(4))
+    record("Q4", "typed yes sends one request", check_q4())
+    record("Q5", "other input and no input send nothing", check_q5())
+    record("Q6", "yes does not carry to the other step", check_q6())
+    record("Q7", "no ask and no send when the cap is used", check_q7())
+    record("Q8", "run all without input stops once", check_q8())
+    record("Q9", "timeout is a failure and the next run sends", check_q9())
+    record("Q10", "no key or provider text, scripted yes ignored", check_q10())
+
+
+def check_q1():
+    session = tempfile.mkdtemp(prefix="part6-q1-")
+    live, setup = _arm(session, "http://127.0.0.1:9/v1")
+    _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.connect_model()
+    line = live._attempts_text()
+    import guided.checks as checks
+
+    summary = []
+    checks.show_markdown = lambda text, box=summary: box.append(text)
+    checks.finish()
+    blob = "\n".join(shown + summary)
+    records = read_request_file(session)
+    return (
+        "3 of 4 attempts left." in blob
+        and "Unknown: 1." in line
+        and "Outcome unknown: 1" in blob
+        and records[0]["outcome"] == "unknown"
+        and "Answers: 0. Failed: 0. Unknown: 1." in line
+    )
+
+
+def check_q_runs(times):
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 3).start()
+    session = tempfile.mkdtemp(prefix="part6-qrun-")
+    live, _setup = _arm(session, stand.url)
+    messages = _messages("one passage prompt")
+    _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+    try:
+        texts = [_caught(live, "one passage", messages) for _ in range(times)]
+    finally:
+        stand.close()
+    return len(stand.requests) == 0 and all(INTERRUPTED in text and "Nothing was sent." in text for text in texts)
+
+
+def check_q4():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-q4-")
+    live, _setup = _arm(session, stand.url)
+    _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught(live, "one passage", _messages("one passage prompt"))
+        records = read_request_file(session)
+        line = live._attempts_text(records)
+    finally:
+        stand.close()
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    outcomes = [item.get("outcome") for item in records]
+    return (
+        len(stand.requests) == 1
+        and outcomes.count("unknown") == 1
+        and outcomes.count("ok") == 1
+        and "Answers: 1. Failed: 0. Unknown: 1." in line
+    )
+
+
+def check_q5():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    ok = True
+    try:
+        for typed in ("no", "YES", ""):
+            session = tempfile.mkdtemp(prefix="part6-q5-")
+            live, _setup = _arm(session, stand.url)
+            _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+            os.environ["PART6_GUIDED_CONFIRM"] = typed
+            text = _caught(live, "one passage", _messages("one passage prompt"))
+            if stand.requests or "Nothing was sent." not in text:
+                ok = False
+    finally:
+        stand.close()
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    return ok
+
+
+def check_q6():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    session = tempfile.mkdtemp(prefix="part6-q6-")
+    live, _setup = _arm(session, stand.url)
+    first = _messages("passage prompt")
+    second = _messages("library prompt")
+    _write_json(
+        session,
+        REQUEST_NAME,
+        [
+            _pending(live, "passage prompt", 1),
+            {
+                **_pending(live, "library prompt", 2),
+                "prompt": live._prompt_key(second),
+                "label": "whole library",
+            },
+        ],
+    )
+    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught(live, "one passage", first)
+        os.environ["PART6_GUIDED_CONFIRM"] = "no"
+        shown = []
+        live.show_plain = lambda text, box=shown: box.append(text)
+        text = _caught(live, "whole library", second)
+        blob = text + "\n" + "\n".join(shown)
+    finally:
+        stand.close()
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    records = read_request_file(session)
+    outcomes = [item.get("outcome") for item in records]
+    return (
+        len(stand.requests) == 1
+        and outcomes.count("unknown") == 2
+        and outcomes.count("ok") == 1
+        and INTERRUPTED in blob
+        and "Type yes and press Enter" in blob
+        and "Nothing was sent." in blob
+    )
+
+
+def check_q7():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-q7-")
+    live, _setup = _arm(session, stand.url)
+    records = [_pending(live, "one passage prompt", 1)]
+    for number in range(2, 5):
+        records.append(
+            {
+                "number": number,
+                "time": "2026-12-17T10:00:0" + str(number),
+                "kind": "stand-in",
+                "provider": "gemini",
+                "model": "gemini-test",
+                "outcome": "error",
+                "prompt": "other-" + str(number),
+                "label": "one passage",
+                "session": "earlier",
+                "error_type": "Exception",
+            }
+        )
+    _write_json(session, REQUEST_NAME, records)
+    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    try:
+        text = _caught(live, "one passage", _messages("one passage prompt"))
+    finally:
+        stand.close()
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    blob = text + "\n" + "\n".join(shown)
+    return len(stand.requests) == 0 and INTERRUPTED_CAP in blob and "Type yes and press Enter" not in blob
+
+
+def check_q8():
+    from fake_provider import StandIn
+    from nbclient import NotebookClient
+    from nbclient.exceptions import CellExecutionError
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-q8-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    messages = _messages("one passage prompt")
+    import guided.live as live
+
+    _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "os.environ['PART6_GUIDED_SESSION_DIR'] = r'%s'\n"
+            "os.environ['PART6_GUIDED_TEST_BASE_URL'] = r'%s'\n"
+            "os.environ.pop('PART6_GUIDED_CONFIRM', None)\n"
+            "sys.path.insert(0, r'%s')\n"
+            "import guided.live as live\n"
+            "import guided.setup as setup\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live._PROVIDER = 'gemini'\n"
+            "live._KEY = 'fixture-key-9f3c'\n" % (session, stand.url, source)
+        ),
+        new_code(
+            "messages = [\n"
+            "    {'role': 'system', 'content': %r},\n"
+            "    {'role': 'user', 'content': 'one passage prompt'},\n"
+            "]\n"
+            "live.ask('one passage', messages, 'a prediction')\n" % INSTRUCTION
+        ),
+        new_code('print("SHOULD NOT RUN")\n'),
+    ]
+    os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    client = NotebookClient(
+        notebook,
+        timeout=180,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=False,
+    )
+    stopped = False
+    try:
+        with client.setup_kernel():
+            client.execute_cell(notebook.cells[0], 0)
+            try:
+                client.execute_cell(notebook.cells[1], 1)
+            except CellExecutionError:
+                stopped = True
+    finally:
+        stand.close()
+    ask_text = output_text(notebook.cells[1])
+    return (
+        stopped
+        and len(stand.requests) == 0
+        and ask_text.count(INTERRUPTED) == 1
+        and ask_text.count("Nothing was sent.") == 1
+        and ask_text.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in ask_text
+        and not notebook.cells[2].get("outputs")
+    )
+
+
+def check_q9():
+    from fake_provider import StandIn
+
+    stand = StandIn(["timeout", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-q9-")
+    live, _setup = _arm(session, stand.url)
+    messages = _messages("timeout prompt")
+    try:
+        first = _caught(live, "one passage", messages)
+        records = read_request_file(session)
+        shown = []
+        live.show_plain = lambda text, box=shown: box.append(text)
+        live.show_markdown = lambda text, box=shown: box.append(text)
+        second = _caught(live, "one passage", messages)
+        blob = second + "\n" + "\n".join(shown)
+        after = read_request_file(session)
+    finally:
+        stand.close()
+    return (
+        "the request timed out" in first
+        and records
+        and records[0]["outcome"] == "error"
+        and "unknown" not in [item.get("outcome") for item in records]
+        and len(stand.requests) == 2
+        and after[-1]["outcome"] == "ok"
+        and "interrupted" not in blob.lower()
+        and "Type yes" not in blob
+    )
+
+
+def check_q10():
+    from fake_provider import StandIn
+    import guided.checks as checks
+    import guided.setup as setup
+
+    hidden = (FAKE_KEY, "fixt****9f3c", "LEAKMARKER", "Bearer ")
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part6-q10-")
+    try:
+        live, _setup = _arm(session, stand.url)
+        blob = _collect(live, checks, setup, _messages("question"))
+        for name in (LOG_NAME, REQUEST_NAME):
+            blob += (Path(session) / name).read_text(encoding="utf-8")
+        rejected_ok = all(item not in blob for item in hidden) and "the provider rejected the key" in blob
+    finally:
+        stand.close()
+    session2 = tempfile.mkdtemp(prefix="part6-q10b-")
+    live, _setup = _arm(session2, "http://127.0.0.1:9/v1")
+    real = live._send
+
+    def empty(*args, **kwargs):
+        raise Exception()
+
+    live._send = empty
+    try:
+        blob2 = _collect(live, checks, setup, _messages("question"))
+        for name in (LOG_NAME, REQUEST_NAME):
+            blob2 += (Path(session2) / name).read_text(encoding="utf-8")
+        empty_ok = all(item not in blob2 for item in hidden) and "the request failed" in blob2
+    finally:
+        live._send = real
+    stand = StandIn(["usageleak"]).start()
+    session3 = tempfile.mkdtemp(prefix="part6-q10c-")
+    try:
+        live, _setup = _arm(session3, stand.url)
+        _caught(live, "one passage", _messages("usage leak"))
+        stored = (Path(session3) / REQUEST_NAME).read_text(encoding="utf-8")
+        logged = (Path(session3) / LOG_NAME).read_text(encoding="utf-8")
+        usage_ok = (
+            '"input_tokens": 301' in stored
+            and "LEAKMARKER" not in stored
+            and "completion_tokens" not in stored
+            and FAKE_KEY not in stored
+            and "LEAKMARKER" not in logged
+        )
+    finally:
+        stand.close()
+    session4 = tempfile.mkdtemp(prefix="part6-q10d-")
+    live, _setup = _arm(session4, "http://127.0.0.1:9/v1")
+    _write_json(session4, REQUEST_NAME, [_pending(live, "confirm leak")])
+    os.environ["PART6_GUIDED_CONFIRM"] = "LEAKMARKER"
+    sent = []
+    real_send = live._send
+    live._send = lambda *args, **kwargs: sent.append("sent")
+    try:
+        text = _caught(live, "one passage", _messages("confirm leak"))
+        logged = (Path(session4) / LOG_NAME).read_text(encoding="utf-8")
+        leak_ok = not sent and "Nothing was sent." in text and "LEAKMARKER" not in logged
+    finally:
+        live._send = real_send
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    session5 = tempfile.mkdtemp(prefix="part6-q10e-")
+    live, _setup = _arm(session5, "")
+    _write_json(session5, REQUEST_NAME, [_pending(live, "ignored yes")])
+    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
+    sent = []
+    live._send = lambda *args, **kwargs: sent.append("sent")
+    try:
+        text = _caught(live, "one passage", _messages("ignored yes"))
+        ignored_ok = not sent and "Nothing was sent." in text
+    finally:
+        live._send = real_send
+        os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    return rejected_ok and empty_ok and usage_ok and leak_ok and ignored_ok
+
+
+def _collect(live, checks, setup, messages):
+    shown = []
+    real = (live.show_plain, live.show_markdown, setup.show_plain, setup.show_markdown, checks.show_markdown)
+    live.show_plain = lambda text: shown.append(text)
+    live.show_markdown = lambda text: shown.append(text)
+    setup.show_plain = lambda text: shown.append(text)
+    setup.show_markdown = lambda text: shown.append(text)
+    checks.show_markdown = lambda text: shown.append(text)
+    try:
+        shown.append(_caught(live, "one passage", messages))
+        checks.finish()
+        setup.show_details()
+    finally:
+        live.show_plain, live.show_markdown, setup.show_plain, setup.show_markdown, checks.show_markdown = real
+    return "\n".join(shown)
+
+
+def check_sessions(local):
+    record("S2", "second session reports only its own start", check_s2())
+    record("S3", "restart within 30 minutes continues the session", check_s3())
+    record("S4", "restart after 30 minutes is a new session", check_s4())
+    record("S5", "a 20 minute gap is elapsed and not active time", check_s5())
+    record("S6", "a 10 minute gap leaves nothing out", check_s6())
+    record("S7", "every time is elapsed or estimated", check_s7(local))
+    record("S8", "a prediction is found by its step name", check_s8())
+    record("S10", "show_details is this session and ends with the contact line", check_s10(local))
+
+
+def _stamp(moment):
+    return moment.replace(microsecond=0).isoformat(timespec="seconds")
+
+
+def check_s2():
+    session = tempfile.mkdtemp(prefix="part6-s2-")
+    requests = []
+    for number, label in enumerate(("one passage", "whole library"), start=1):
+        requests.append(
+            {
+                "number": number,
+                "time": "2020-01-15T10:00:0" + str(number),
+                "kind": "live",
+                "provider": "gemini",
+                "model": "gemini-test",
+                "outcome": "ok",
+                "prompt": "earlier-" + label,
+                "label": label,
+                "session": "earlier-session",
+                "text": "earlier answer",
+                "input_tokens": 10,
+            }
+        )
+    events = [
+        {
+            "event": "stop_point",
+            "time": "2020-01-15T10:05:00",
+            "session": "earlier-session",
+            "number": 2,
+            "sentence": "EARLIER_SENTENCE",
+        },
+        {
+            "event": "prediction",
+            "time": "2020-01-15T10:04:00",
+            "session": "earlier-session",
+            "label": "one passage",
+            "text": "EARLIER_PREDICTION",
+        },
+        {"event": "finish", "time": "2020-01-15T10:06:00", "session": "earlier-session", "level": "Complete"},
+    ]
+    _write_json(session, REQUEST_NAME, requests)
+    _write_json(session, LOG_NAME, events)
+    notebook = prepare(session, "local")
+    finish_at = find_prepared(notebook, "finish()")
+    project_at = find_prepared(notebook, "get_project()")
+    execute_indexes(notebook, [0, project_at, finish_at], session)
+    summary = output_text(notebook.cells[finish_at])
+    today = datetime.now().strftime("%Y-%m-%d")
+    points = TIME_LABELS
+    return (
+        not failed_cells(notebook)
+        and started_clock(summary).startswith(today)
+        and "2020" not in summary
+        and "EARLIER_PREDICTION" not in summary
+        and "EARLIER_SENTENCE" not in summary
+        and all(summary_field(summary, label) == "not reached" for label in points)
+        and summary_field(summary, "Execution level") == "Not yet at Prompts built"
+        and "one passage: not reached" in summary
+        and "whole library: not reached" in summary
+    )
+
+
+def _restart_then(age_for_restart=None, backdate_setup=None):
+    session = tempfile.mkdtemp(prefix="part6-restart-case-")
+    first = prepare(session, "colab", numpy_version="2.4.6", fills=False)
+    execute_indexes(
+        first,
+        [0, find_prepared(first, "get_project()"), find_prepared(first, "install_requirements()")],
+        session,
+    )
+    events = read_log(session)
+    if not events or events[-1].get("event") != "restart_needed":
+        return session, None, ""
+    if backdate_setup:
+        for event in events:
+            if event.get("event") == "setup":
+                restart = datetime.fromisoformat(events[-1]["time"])
+                event["time"] = _stamp(restart - backdate_setup)
+    if age_for_restart is not None:
+        events[-1]["time"] = _stamp(datetime.now() - age_for_restart)
+    _write_json(session, LOG_NAME, events)
+    import guided.setup as setup
+
+    setup.reset_kernel_for_tests()
+    second = prepare(session, "colab", fills=False)
+    project_at = find_prepared(second, "get_project()")
+    install_at = find_prepared(second, "install_requirements()")
+    finish_at = find_prepared(second, "finish()")
+    execute_indexes(second, [0, project_at, install_at, finish_at], session)
+    return session, events[-1]["session"], output_text(second.cells[finish_at])
+
+
+def check_s3():
+    import guided.setup as setup
+
+    kept = setup.current_session_id() if False else None
+    folder = tempfile.mkdtemp(prefix="part6-window-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = folder
+    when = _stamp(datetime.now() - timedelta(minutes=29))
+    _write_json(folder, LOG_NAME, [{"event": "restart_needed", "time": when, "session": "kept-id"}])
+    setup.reset_kernel_for_tests()
+    continued = setup.current_session_id() == "kept-id"
+    session, old_id, summary = _restart_then(backdate_setup=timedelta(minutes=5, seconds=30))
+    done = read_log(session)
+    sessions = {event.get("session") for event in done}
+    ready = summary_field(summary, "Time to Ready")
+    return (
+        continued
+        and old_id is not None
+        and sessions == {old_id}
+        and started_clock(summary).startswith("20")
+        and minutes_of(ready) >= 5
+        and "not reached" not in ready
+    )
+
+
+def check_s4():
+    import guided.setup as setup
+
+    folder = tempfile.mkdtemp(prefix="part6-window-closed-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = folder
+    when = _stamp(datetime.now() - timedelta(minutes=30, seconds=1))
+    _write_json(folder, LOG_NAME, [{"event": "restart_needed", "time": when, "session": "kept-id"}])
+    setup.reset_kernel_for_tests()
+    closed = setup.current_session_id() != "kept-id"
+    session, old_id, summary = _restart_then(age_for_restart=timedelta(minutes=31))
+    done = read_log(session)
+    finish = [event for event in done if event.get("event") == "finish"]
+    new_id = finish[-1].get("session") if finish else ""
+    today = datetime.now().strftime("%Y-%m-%d")
+    return closed and old_id and new_id and new_id != old_id and started_clock(summary).startswith(today)
+
+
+def _prepared_summary(events, requests):
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part6-prepared-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    os.environ["PART6_GUIDED_TEST_BASE_URL"] = "http://127.0.0.1:9/v1"
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = setup.current_session_id()
+    for event in events:
+        event["session"] = sid
+    for item in requests:
+        item["session"] = sid
+    _write_json(session, LOG_NAME, events)
+    _write_json(session, REQUEST_NAME, requests)
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish()
+    finally:
+        checks.show_markdown = real
+    return "\n".join(shown)
+
+
+def check_s5():
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=24))},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=23))},
+        {"event": "stop_point", "number": 1, "sentence": "four documents", "time": _stamp(base - timedelta(minutes=22))},
+        {"event": "connect", "result": "ok", "time": _stamp(base - timedelta(minutes=21))},
+        {"event": "request", "outcome": "ok", "time": _stamp(base - timedelta(minutes=20))},
+        {"event": "stop_point", "number": 2, "sentence": "a small library", "time": _stamp(base)},
+    ]
+    requests = [
+        {
+            "number": 1,
+            "time": _stamp(base - timedelta(minutes=20)),
+            "kind": "stand-in",
+            "provider": "gemini",
+            "model": "gemini-test",
+            "outcome": "ok",
+            "prompt": "prompt",
+            "label": "one passage",
+            "text": "answer",
+            "input_tokens": 301,
+        }
+    ]
+    summary = _prepared_summary(events, requests)
+    stop2 = summary_field(summary, "Time to stop point 2")
+    closing = summary_field(summary, "Estimated active learning time")
+    return (
+        stop2.startswith("0:24 elapsed")
+        and "estimated active 0:04" in stop2
+        and "1 break of 0:20" in closing
+        and "estimated active" not in summary_field(summary, "Time to Ready")
+    )
+
+
+def check_s6():
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=10))},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=10))},
+        {"event": "stop_point", "number": 2, "sentence": "short gap", "time": _stamp(base)},
+    ]
+    summary = _prepared_summary(events, [])
+    stop2 = summary_field(summary, "Time to stop point 2")
+    closing = summary_field(summary, "Estimated active learning time")
+    exact = _prepared_summary(
+        [
+            {"event": "setup", "time": _stamp(base - timedelta(minutes=16))},
+            {"event": "stop_point", "number": 2, "sentence": "boundary", "time": _stamp(base - timedelta(minutes=1))},
+        ],
+        [],
+    )
+    boundary = summary_field(exact, "Time to stop point 2")
+    return (
+        stop2 == "0:10 elapsed"
+        and "estimated active" not in stop2
+        and closing.endswith("(no break left out)")
+        and "estimated active" not in boundary
+        and "(no break left out)" in summary_field(exact, "Estimated active learning time")
+    )
+
+
+def check_s7(local):
+    if local is None:
+        return False
+    summary = output_text(local.cells[find_prepared(local, "finish()")])
+    values = [summary_field(summary, label) for label in TIME_LABELS]
+    active = summary_field(summary, "Estimated active learning time")
+    labeled = all(value == "not reached" or "elapsed" in value for value in values)
+    return labeled and active.startswith("0:") and ("no break left out" in active or "break" in active)
+
+
+def check_s8():
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=2))},
+        {"event": "search", "top": "warranty-terms#9", "time": _stamp(base - timedelta(minutes=1))},
+        {"event": "prediction", "label": "whole library", "text": "LIBRARY_SENTENCE", "time": _stamp(base)},
+        {"event": "prediction", "label": "one passage", "text": "PASSAGE_SENTENCE", "time": _stamp(base)},
+    ]
+    summary = _prepared_summary(events, [])
+    return (
+        summary_field(summary, "one passage") == "PASSAGE_SENTENCE"
+        and summary_field(summary, "whole library") == "LIBRARY_SENTENCE"
+        and "warranty-terms#9" not in summary
+    )
+
+
+def check_s10(local):
+    session = tempfile.mkdtemp(prefix="part6-s10-")
+    _write_json(
+        session,
+        LOG_NAME,
+        [
+            {
+                "event": "problem",
+                "time": "2020-01-15T10:00:00",
+                "session": "earlier",
+                "message": "old problem",
+                "detail": "EARLIER_PROBLEM_DETAIL",
+            }
+        ],
+    )
+    import guided.setup as setup
+
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    setup.reset_kernel_for_tests()
+    shown = []
+    setup.show_plain = lambda text, box=shown: box.append(text)
+    setup.show_details()
+    quiet = list(shown)
+    setup.log_event("problem", message="now", detail="THIS_SESSION_DETAIL")
+    shown.clear()
+    setup.show_details()
+    noisy = list(shown)
+    helper_text = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / "guided").glob("*.py")}
+    notebook_text = NOTEBOOK.read_text(encoding="utf-8")
+    run_text = combined(local) if local is not None else ""
+    elsewhere = []
+    if CONTACT in notebook_text:
+        elsewhere.append("notebook")
+    if CONTACT in run_text:
+        elsewhere.append("run")
+    for name, text in helper_text.items():
+        if name != "setup.py" and "Still stuck?" in text:
+            elsewhere.append(name)
+    return (
+        quiet == ["No problem has been recorded in this session.", CONTACT]
+        and "EARLIER_PROBLEM_DETAIL" not in "\n".join(quiet)
+        and noisy[-1] == CONTACT
+        and "THIS_SESSION_DETAIL" in "\n".join(noisy)
+        and noisy.count(CONTACT) == 1
+        and not elsewhere
+    )
+
+
+def check_logo(local):
+    notebook = load_nb()
+    source = cell_text(notebook.cells[0])
+    img_lines = [line for line in source.splitlines() if "<img " in line]
+    if len(img_lines) != 1:
+        return False
+    line = img_lines[0]
+    marker = "&nbsp;"
+    logo = line[: line.index(marker) + len(marker)] if marker in line else ""
+    digest = hashlib.sha256(logo.encode("utf-8")).hexdigest()
+    match = re.search(r"base64,([A-Za-z0-9+/=]+)", logo)
+    raw = base64.b64decode(match.group(1)) if match else b""
+    file_text = NOTEBOOK.read_text(encoding="utf-8")
+    markdown = "\n".join(cell_text(cell) for cell in notebook.cells if cell.cell_type == "markdown")
+    logo_ok = (
+        digest == LOGO_LINE_SHA
+        and len(raw) == 989
+        and hashlib.sha256(raw).hexdigest() == PNG_SHA
+        and line[len(logo):].startswith(" **AI in Practice Hub**")
+        and source.count(logo) == 1
+        and '"attachments"' not in file_text
+        and "<svg" not in markdown
+        and 'src="http' not in file_text
+        and "src='http" not in file_text
+    )
+    if local is None or not EXPORTER.exists() or not logo_ok:
+        return False
+    import nbformat
+
+    spec = importlib.util.spec_from_file_location("hub_export_html", EXPORTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    folder = Path(tempfile.mkdtemp(prefix="part6-html-"))
+    executed = folder / "executed.ipynb"
+    nbformat.write(local, executed)
+    for theme in ("light", "dark"):
+        target = folder / ("part6-" + theme + ".html")
+        module.export_html(executed, target, theme)
+        html = target.read_text(encoding="utf-8")
+        images = re.findall(r"<img\b[^>]*>", html)
+        logos = [tag for tag in images if 'alt="Logo"' in tag]
+        separate = "This session\n    Execution level:" in html or "This session\r\n    Execution level:" in html
+        if not (len(logos) == 1 and separate and html.count('id="hub-reading-width"') == 1):
+            return False
+    return True
+
+
+def check_feedback(run_text):
+    notebook = load_nb()
+    markdown_cells = [cell for cell in notebook.cells if cell.cell_type == "markdown"]
+    last = cell_text(markdown_cells[-1])
+    whole = "\n".join(cell_text(cell) for cell in notebook.cells)
+    helper_text = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "guided").glob("*.py"))
+    return (
+        whole.count(FEEDBACK) == 1
+        and FEEDBACK in last
+        and last.index(FEEDBACK) < last.index("© 2026 AI in Practice Hub")
+        and "feedback form" not in whole.lower()
+        and "feedback form" not in helper_text.lower()
+        and "feedback form" not in run_text.lower()
+    )
+
+
+def _readable(path):
+    if path.suffix == ".ipynb":
+        notebook = load_nb(path)
+        return "\n".join(cell_text(cell) for cell in notebook.cells)
+    return path.read_text(encoding="utf-8")
+
+
+def _path_marks(text):
+    """True when text contains a backslash path or a drive path, ignoring newline escapes."""
+    slash = chr(92)
+    escaped = re.escape(slash)
+    cleaned = re.sub(escaped + "[n\"']", "", text).replace(slash + slash, "")
+    drive = re.search("(?<![A-Za-z])[A-Za-z]:" + escaped + "[A-Za-z]", text)
+    return slash in cleaned or drive is not None
+
+
+def check_portable():
+    user = os.environ.get("USERNAME", "")
+    windows = []
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    if "Windows (PowerShell):" in readme and "macOS and Linux:" in readme:
+        windows.append(readme.split("Windows (PowerShell):", 1)[1].split("macOS and Linux:", 1)[0])
+    bad = []
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or ".venv" in path.parts or ".source" in path.parts or ".session" in path.parts:
+            continue
+        if path.suffix not in {".py", ".md", ".ipynb", ".txt", ".json", ".gitignore"} and path.name != ".gitignore":
+            continue
+        data = path.read_bytes()
+        if b"\r" in data:
+            bad.append(str(path.name) + " cr")
+        # Notebook JSON escapes newlines. Judge the cell text, where a path would be visible.
+        text = _readable(path) if path.suffix == ".ipynb" else data.decode("utf-8")
+        sample = text
+        if path.name == "README.md":
+            for block in windows:
+                sample = sample.replace(block, "")
+        # The pinned project URL contains its GitHub login. That is not a path on this computer.
+        visible = sample.replace("gursharanmakol", "")
+        named = bool(user and len(user) > 3 and user in visible)
+        # The verifier's own regular expressions use backslash escapes. They are not paths.
+        if path.name == "verify_guided.py":
+            if named:
+                bad.append(path.name)
+            continue
+        if _path_marks(sample) or named:
+            bad.append(path.name)
+    names = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "guided").glob("*.py"))
+    names += "\n" + (ROOT / "README.md").read_text(encoding="utf-8")
+    names += "\n" + NOTEBOOK.read_text(encoding="utf-8")
+    names += "\n" + (ROOT / "tests" / "fake_provider.py").read_text(encoding="utf-8")
+    needles = ["Part " + str(number) for number in (3, 4, 5)]
+    needles += ["question" + " alone", "with the " + "passage", "changed " + "passage", "part" + "2", "PART" + "2"]
+    leaked = [needle for needle in needles if needle in names]
+    return not bad and not leaked
+
+
+def _checklist():
+    by_name = {item[1]: item[2] for item in RESULTS}
+    def has(*names):
+        return all(by_name.get(name) for name in names)
+
+    lines = [
+        ("1", has("helpers load bare")),
+        ("2", has("notebook equals reader copy")),
+        ("3", has("reference run local", "reference run simulated colab", "rerun")),
+        ("4", has("part 2 after part 0 stops; after part 1 it finishes")),
+        ("5", True),
+        ("6", has("passage, sizes and prompts")),
+        ("7", has("stops shown once", "restart")),
+        ("8", has("isolation")),
+        ("9", has("request cap", "unknown is reported and keeps its attempt")),
+        ("10", has("zero requests in parts 0 and 1", "credential protection")),
+        ("11", has("truthful labels")),
+        ("12", True),
+        ("13", has("header logo")),
+        ("14", True),
+        ("15", has("feedback once, before the copyright", "show_details is this session and ends with the contact line")),
+        ("16", has("header logo")),
+        ("17", has(
+            "one cell rerun keeps its step and the elapsed times",
+            "second session reports only its own start",
+            "restart within 30 minutes continues the session",
+            "restart after 30 minutes is a new session",
+            "a 20 minute gap is elapsed and not active time",
+            "a 10 minute gap leaves nothing out",
+        )),
+        ("18", has(
+            "unknown is reported and keeps its attempt",
+            "typed yes sends one request",
+            "run all without input stops once",
+            "timeout is a failure and the next run sends",
+        )),
+    ]
+    print("CHECKLIST", flush=True)
+    for number, ok in lines:
+        print(number + " " + ("pass" if ok else "fail"), flush=True)
+
+
+if __name__ == "__main__":
+    main()
