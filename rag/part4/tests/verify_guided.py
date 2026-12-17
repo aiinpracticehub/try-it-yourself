@@ -1634,18 +1634,103 @@ def committed_blob(rel):
     return result.stdout
 
 
-def history_root():
-    """The first commit in this branch. No other branch name is required."""
-    result = subprocess.run(
-        ["git", "rev-list", "--max-parents=0", "HEAD"],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
-    roots = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if result.returncode != 0 or len(roots) != 1:
+def _git(args, text=True):
+    return subprocess.run(args, cwd=REPO, capture_output=True, text=text)
+
+
+def list_tracked_outside(part):
+    """Tracked paths need no history. Root license files are part of every exercise."""
+    listed = _git(["git", "ls-files", "-z"], text=False)
+    if listed.returncode != 0:
         return None
-    return roots[0]
+    prefix = "rag/part%d/" % part
+    allowed = {".gitignore", "LICENSE", "README.md"}
+    bad = []
+    for item in listed.stdout.split(b"\0"):
+        if not item:
+            continue
+        name = item.decode("utf-8").replace(chr(92), "/")
+        if name.startswith(prefix) or name.startswith("tools/") or name in allowed:
+            continue
+        bad.append(name)
+    return bad
+
+
+def list_history(part):
+    """Use local main when this checkout has it, otherwise origin/main.
+
+    A fresh clone of the pilot branch has no local main. No shared history
+    is a failed check, not a skip: a depth-1 clone would otherwise pass.
+    """
+    ref = None
+    for candidate in ("refs/heads/main", "refs/remotes/origin/main"):
+        found = _git(["git", "show-ref", "--verify", "--quiet", candidate])
+        if found.returncode == 0:
+            ref = candidate
+            break
+    if ref is None:
+        return None, None, None
+    base = _git(["git", "merge-base", ref, "HEAD"])
+    if base.returncode != 0 or not base.stdout.strip():
+        return None, None, None
+    diff = _git(["git", "diff", "--name-only", base.stdout.strip(), "HEAD"])
+    if diff.returncode != 0:
+        return ref, None, None
+    prefix = "rag/part%d/" % part
+    changed = []
+    bad = []
+    for line in diff.stdout.splitlines():
+        name = line.strip().replace(chr(92), "/")
+        if not name:
+            continue
+        changed.append(name)
+        if name.startswith(prefix) or name.startswith("tools/"):
+            continue
+        bad.append(name)
+    return ref, changed, bad
+
+
+def list_worktree_outside(part):
+    """Uncommitted and untracked paths. Ignored folders stay out of this list."""
+    state = _git(["git", "status", "--porcelain", "--untracked-files=all"])
+    if state.returncode != 0:
+        return None
+    prefix = "rag/part%d/" % part
+    bad = []
+    for line in state.stdout.splitlines():
+        if not line.strip():
+            continue
+        path = line.split(maxsplit=1)[-1].replace(chr(92), "/")
+        if path.startswith(prefix) or path.startswith("tools/"):
+            continue
+        bad.append(path)
+    return bad
+
+
+def scope_report(part):
+    missing = (
+        "No main reference with shared history. Use a full clone "
+        "made with git clone --branch part%d-guided-pilot." % part
+    )
+    tracked = list_tracked_outside(part)
+    if tracked is None:
+        return False, "could not list tracked files"
+    ref, changed, history_bad = list_history(part)
+    if ref is None:
+        return False, missing
+    if changed is None:
+        return False, "could not list changes from the merge base"
+    work = list_worktree_outside(part)
+    if work is None:
+        return False, "could not read the working tree"
+    bad = []
+    for name in tracked + history_bad + work:
+        if name not in bad:
+            bad.append(name)
+    detail = "%s %d paths" % (ref, len(changed))
+    if bad:
+        detail = detail + "\n" + "\n".join(bad)
+    return not bad, detail
 
 
 def check_scope(before_hash):
@@ -1658,39 +1743,18 @@ def check_scope(before_hash):
         head.stdout.strip() == SOURCE and not status.stdout.strip(),
         (head.stdout + status.stdout + head.stderr).strip(),
     )
-    base = history_root()
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", base or "HEAD", "HEAD"],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    ) if base else None
-    state = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
-    bad = []
-    if base is None or diff is None or diff.returncode != 0:
-        bad.append("history root unavailable")
-    else:
-        for path in diff.stdout.splitlines():
-            name = path.replace(chr(92), "/")
-            if name.startswith("rag/part4/") or name.startswith("tools/"):
-                continue
-            bad.append(name)
-    for line in state.stdout.splitlines():
-        path = line.split(maxsplit=1)[-1].replace(chr(92), "/")
-        if path.startswith("rag/part4/") or path.startswith("tools/"):
-            continue
-        bad.append(line)
-    record(
+    scope_ok, detail = scope_report(4)
+    hash_ok = notebook_hash() == before_hash
+    if scope_ok and not hash_ok:
+        detail = detail + "\nnotebook hash changed"
+    passed = record(
         25,
         "scope is rag/part4 and tools",
-        not bad and notebook_hash() == before_hash,
-        "\n".join(bad),
+        scope_ok and hash_ok,
+        "" if scope_ok and hash_ok else detail,
     )
+    if passed:
+        print(detail, flush=True)
     banned = []
     for path in (ROOT / "guided").glob("*.py"):
         text = path.read_text(encoding="utf-8")
