@@ -1,0 +1,1656 @@
+# AI in Practice Hub | https://aiinpracticehub.com
+"""Author verification for the RAG Part 7 guided notebook.
+
+From rag/part7, in the virtual environment:
+
+    python tests/verify_guided.py --reader-copy "<path to the reader copy>"
+"""
+
+import argparse
+import ast
+import base64
+import copy
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+REPO = ROOT.parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+NOTEBOOK = ROOT / "part7_guided.ipynb"
+KERNEL = "part7verify"
+CELL = re.compile(r"^\*\*\[(MD|CODE)\] Cell (\d+)\*\*$")
+ENDS = ("[OUTPUT", "[PRINTS", "[STOPS", "[NOTE]", "**Expected")
+SOURCE = "9414fbb73268202b47728687d9c79fa15093ed79"
+EXPORT = ROOT / ".source" / "rag-in-practice-samples" / "part5" / "experiment" / "part5_chunking.json"
+RULES = ROOT / ".source" / "rag-in-practice-samples" / "part5" / "evidence_rules.json"
+LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
+LOGO_PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
+EXPORTER = REPO / "tools" / "export_html.py"
+PHRASE = "feedback form"
+CONTACT = (
+    "Still stuck? Write to hello@aiinpracticehub.com. "
+    "Please leave out API keys, passwords and other private details."
+)
+FEEDBACK = (
+    "**Questions or feedback?** If something did not work, or you see a way to improve "
+    "this exercise, write to [hello@aiinpracticehub.com](mailto:hello@aiinpracticehub.com). "
+    "We would love to hear from you. Please leave out API keys, passwords and other private details."
+)
+PART1_STOP = (
+    "Part 2 continues from Part 1, and Part 1 has not run in this session. "
+    "Run Steps 1.1 to 1.4, then run this cell again."
+)
+PREDICTION_STOP = (
+    "Write your prediction in the cell above and run that cell. Then run this cell again."
+)
+EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
+PART0_STOP = (
+    "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, then run this cell again."
+)
+STOP_LINE = "Stopped here. See the message above."
+WHAT_13 = "The chunk with the full answer exists, so nothing is missing"
+WHAT_21 = "The chunk for Q1 rose from 25th to 15th"
+WHAT_22 = "Every question has a complete chunk again"
+FILLS = (
+    ('prediction_1 = ""', 'prediction_1 = "Lower than the top 10."'),
+    (
+        'prediction_2 = ""',
+        'prediction_2 = "No. A different cut can drop facts out of every chunk."',
+    ),
+    ('hidden = ""', 'hidden = "It hides Q1. The chunk is ranked outside the top 10."'),
+    (
+        'per_question = ""',
+        'per_question = "The average hides which question missed and why."',
+    ),
+)
+EXPECTED_RANKS = "25,1,3,1 15,none,none,1 1,1,3,1"
+EXPECTED_NUMS = "0.75 0.75 0.59 0.25 0.25 0.27 1.00 1.00 0.83"
+BUILDS = (
+    ("recursive-500-0-raw", 45, (25, 1, 3, 1)),
+    ("fixed-500-100-raw", 41, (15, None, None, 1)),
+    ("fixed-1000-100-raw", 20, (1, 1, 3, 1)),
+)
+PRINTS = []
+RESULTS = []
+
+
+def parse_reader_copy(text):
+    """Return [(kind, source)] for every cell, in order."""
+    cells, kind, body = [], None, []
+
+    def close():
+        nonlocal kind, body
+        if kind == "CODE":
+            start = body.index("```python") + 1
+            body = body[start : body.index("```", start)]
+        elif kind == "MD":
+            body = [line for line in body if line != "```"]
+        if kind:
+            cells.append((kind, "\n".join(body).strip("\n")))
+        kind, body = None, []
+
+    for line in text.splitlines():
+        match = CELL.match(line)
+        if match:
+            close()
+            kind = match.group(1)
+            assert int(match.group(2)) == len(cells) + 1, line
+        elif kind and (line == "---" or line.startswith(ENDS)):
+            close()
+        elif kind:
+            body.append(line)
+    close()
+    return cells
+
+
+def record(name, ok, detail=""):
+    RESULTS.append((name, bool(ok), detail))
+    print(("PASS " if ok else "FAIL ") + name, flush=True)
+    if detail and not ok:
+        print(detail, flush=True)
+    return bool(ok)
+
+
+def notebook_hash():
+    return hashlib.sha256(NOTEBOOK.read_bytes()).hexdigest()
+
+
+def load_nb(path=None):
+    import nbformat
+
+    return nbformat.read(str(path or NOTEBOOK), as_version=4)
+
+
+def cell_text(cell):
+    source = cell.source if isinstance(cell.source, str) else "".join(cell.source)
+    return source.strip("\n")
+
+
+def output_text(cell):
+    chunks = []
+    for item in cell.get("outputs", []):
+        if item.get("output_type") == "stream":
+            text = item.get("text", "")
+            chunks.append("".join(text) if isinstance(text, list) else text)
+        elif item.get("output_type") == "error":
+            chunks.append("\n".join(item.get("traceback", [])))
+        else:
+            data = item.get("data", {})
+            for key in ("text/markdown", "text/plain"):
+                if key in data:
+                    value = data[key]
+                    chunks.append("".join(value) if isinstance(value, list) else value)
+                    break
+    return "\n".join(chunks)
+
+
+def new_code(source):
+    import nbformat
+
+    cell = nbformat.v4.new_code_cell(source)
+    cell.execution_count = None
+    cell.outputs = []
+    return cell
+
+
+def part_ranges():
+    """Original notebook indexes, before the test preamble."""
+    return {0: range(1, 6), 1: range(6, 20), 2: range(20, 31)}
+
+
+def fill_source(source, skip=()):
+    updated = source
+    for old, new in FILLS:
+        if old in skip:
+            continue
+        updated = updated.replace(old, new)
+    return updated
+
+
+def prepare(session, mode, numpy_version=None, fills=True, skip=()):
+    notebook = load_nb()
+    if fills:
+        for cell in notebook.cells:
+            if cell.cell_type == "code":
+                cell.source = fill_source(cell.source, skip)
+    preamble = [
+        "import os, sys",
+        "os.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'" % session,
+        textwrap.dedent(
+            """
+            import socket
+            _hosts = set()
+            _orig_getaddrinfo = socket.getaddrinfo
+            def _getaddrinfo(host, *args, **kwargs):
+                _hosts.add(str(host))
+                return _orig_getaddrinfo(host, *args, **kwargs)
+            socket.getaddrinfo = _getaddrinfo
+            """
+        ).strip(),
+    ]
+    if mode == "colab":
+        notebook.cells[2].source = (
+            "import sys\nfrom pathlib import Path\n"
+            "exercise = Path(r'%s')\n"
+            "sys.path.insert(0, str(exercise))\n"
+            "from guided import *\n"
+            "get_project()\n" % str(ROOT)
+        )
+        preamble.append(
+            textwrap.dedent(
+                """
+                import types
+                google = types.ModuleType("google")
+                colab = types.ModuleType("google.colab")
+                sys.modules["google"] = google
+                sys.modules["google.colab"] = colab
+                import subprocess
+                real_run = subprocess.run
+                def run(cmd, *args, **kwargs):
+                    if isinstance(cmd, (list, tuple)) and "pip" in cmd:
+                        class Result:
+                            returncode = 0
+                            stdout = ""
+                            stderr = ""
+                        return Result()
+                    return real_run(cmd, *args, **kwargs)
+                subprocess.run = run
+                """
+            ).strip()
+        )
+    if numpy_version:
+        preamble.append("import numpy\nnumpy.__version__ = '%s'\n" % numpy_version)
+    elif mode == "colab":
+        preamble.append("import numpy")
+    notebook.cells.insert(0, new_code("\n".join(preamble) + "\n"))
+    return notebook
+
+
+def shift(indexes):
+    return [index + 1 for index in indexes]
+
+
+def kernel_client(notebook):
+    from nbclient import NotebookClient
+
+    os.environ["PYTHONUTF8"] = "1"
+    return NotebookClient(
+        notebook,
+        timeout=1200,
+        kernel_name=KERNEL,
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=True,
+    )
+
+
+def execute(notebook, session, repeats=1, stop_on_error=False):
+    env_key = "PART7_GUIDED_SESSION_DIR"
+    os.environ[env_key] = session
+    os.environ["PYTHONUTF8"] = "1"
+    client = kernel_client(notebook)
+    try:
+        with client.setup_kernel():
+            for _ in range(repeats):
+                for index, cell in enumerate(notebook.cells):
+                    client.execute_cell(cell, index)
+                    if stop_on_error and any(
+                        item.get("output_type") == "error" for item in cell.get("outputs", [])
+                    ):
+                        return notebook
+    finally:
+        os.environ.pop(env_key, None)
+    return notebook
+
+
+def execute_indexes(notebook, session, indexes):
+    os.environ["PART7_GUIDED_SESSION_DIR"] = session
+    os.environ["PYTHONUTF8"] = "1"
+    client = kernel_client(notebook)
+    with client.setup_kernel():
+        for index in indexes:
+            client.execute_cell(notebook.cells[index], index)
+    return notebook
+
+
+def run_until_stop(notebook, session):
+    from nbclient import NotebookClient
+    from nbclient.exceptions import CellExecutionError
+
+    os.environ["PART7_GUIDED_SESSION_DIR"] = session
+    os.environ["PYTHONUTF8"] = "1"
+    client = NotebookClient(
+        notebook,
+        timeout=1200,
+        kernel_name=KERNEL,
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=False,
+    )
+    stopped = None
+    with client.setup_kernel():
+        for index, cell in enumerate(notebook.cells):
+            try:
+                client.execute_cell(cell, index)
+            except CellExecutionError:
+                stopped = index
+                break
+    return notebook, stopped
+
+
+def run_source(session, source):
+    """Run one code string in a fresh kernel against a prepared log."""
+    os.environ["PART7_GUIDED_SESSION_DIR"] = session
+    notebook = load_nb()
+    notebook.cells = [new_code(source)]
+    notebook = execute(notebook, session)
+    return output_text(notebook.cells[0])
+
+
+def combined(notebook):
+    return "\n".join(output_text(cell) for cell in notebook.cells)
+
+
+def failed_cells(notebook):
+    bad = []
+    for index, cell in enumerate(notebook.cells):
+        for item in cell.get("outputs", []):
+            if item.get("output_type") == "error":
+                bad.append((index, output_text(cell)[:800]))
+    return bad
+
+
+def find_source(notebook, snippet):
+    for index, cell in enumerate(notebook.cells):
+        if snippet in cell_text(cell):
+            return index
+    raise KeyError(snippet)
+
+
+def stop_problems(text, message, kind):
+    color = {"next": "#7F77DD", "problem": "#E8593C"}[kind]
+    label = {"next": "Your turn:", "problem": "Problem:"}[kind]
+    problems = []
+    if text.count(message) != 1:
+        problems.append("message count " + str(text.count(message)))
+    if text.count(STOP_LINE) != 1:
+        problems.append("stop line count " + str(text.count(STOP_LINE)))
+    if "Traceback" in text or "NameError" in text:
+        problems.append("traceback or NameError")
+    if color not in text or label not in text:
+        problems.append("missing block")
+    if kind == "problem" and text.count("show_details()") != 1:
+        problems.append("details hint")
+    return problems
+
+
+def line_value(text, label):
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(label):
+            return stripped
+    return ""
+
+
+def durations_labeled(summary):
+    problems = []
+    for line in summary.splitlines():
+        stripped = line.strip()
+        watched = stripped.startswith("Time to ") or stripped.startswith(
+            "Estimated active learning time:"
+        )
+        if not watched:
+            continue
+        if stripped.endswith("not reached"):
+            continue
+        if "elapsed" not in stripped and "estimated" not in stripped.lower():
+            problems.append(stripped)
+    return problems
+
+
+def hmm(start, end):
+    seconds = int((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds())
+    minutes = max(0, seconds) // 60
+    hours, mins = divmod(minutes, 60)
+    return "%d:%02d" % (hours, mins)
+
+
+def check_bare():
+    script = textwrap.dedent(
+        """
+        import sys
+        before = set(sys.modules)
+        import guided
+        import guided.setup
+        import guided.show
+        import guided.checks
+        bad = []
+        for name, mod in sys.modules.items():
+            if name in before:
+                continue
+            path = (getattr(mod, "__file__", "") or "").replace("\\\\", "/")
+            if "site-packages" in path or "/.source/" in path:
+                bad.append(name)
+        print("BAD " + str(len(bad)))
+        print("ALL " + ",".join(guided.__all__))
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    expected = "get_project,checkpoint,finish,show_details,needs_part"
+    ok = result.returncode == 0 and "BAD 0" in result.stdout and "ALL " + expected in result.stdout
+    record("1 helpers load with nothing but Python", ok, result.stdout + result.stderr)
+
+
+def check_notebook(reader_cells):
+    notebook = load_nb()
+    markdown = sum(1 for cell in notebook.cells if cell.cell_type == "markdown")
+    code = sum(1 for cell in notebook.cells if cell.cell_type == "code")
+    same = len(notebook.cells) == len(reader_cells) == 31 and markdown == 14 and code == 17
+    detail = []
+    if not same:
+        detail.append(
+            "counts nb %s reader %s md %s code %s" % (len(notebook.cells), len(reader_cells), markdown, code)
+        )
+    if same:
+        for index, (cell, (kind, source)) in enumerate(zip(notebook.cells, reader_cells)):
+            expected = "markdown" if kind == "MD" else "code"
+            if cell.cell_type != expected or cell_text(cell) != source:
+                same = False
+                detail.append("cell " + str(index + 1))
+                break
+            if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+                same = False
+                detail.append("outputs in cell " + str(index + 1))
+                break
+    needs = cell_text(notebook.cells[22]).startswith("needs_part(1)")
+    record("2 notebook equals reader copy, 31 cells, no outputs", same and needs, " ".join(detail))
+
+
+def probe_source():
+    return textwrap.dedent(
+        """
+        try:
+            from retrieval import search
+            from evidence import label_text
+            from guided.show import hit_texts, show_question
+
+            def fmt(ranks):
+                return ",".join("none" if rank is None else str(rank) for rank in ranks)
+
+            def nums(result):
+                return "%s %s %.2f %.2f %.2f" % (fmt(result[0]), "", result[1], result[2], result[3])
+
+            print("COUNTS", len(records), len(records_b), len(records_c))
+            print("RANKS", fmt(result_start[0]), fmt(result_b[0]), fmt(result_c[0]))
+            print(
+                "NUMS",
+                "%.2f" % result_start[1],
+                "%.2f" % result_start[2],
+                "%.2f" % result_start[3],
+                "%.2f" % result_b[1],
+                "%.2f" % result_b[2],
+                "%.2f" % result_b[3],
+                "%.2f" % result_c[1],
+                "%.2f" % result_c[2],
+                "%.2f" % result_c[3],
+            )
+            print(
+                "SAME",
+                evaluate(index, texts) == result_start,
+                evaluate(index_b, texts) == result_b,
+                evaluate(index_c, texts) == result_c,
+            )
+            _chunk = hit_texts(index, texts, search(index, questions[0]["text"], top_k=25))[-1]
+            print("CHUNK", "15-day return window" in _chunk, "date of delivery" in _chunk)
+            show_question(questions[3])
+            for _name, _index in (("recursive", index), ("fixed500", index_b), ("fixed1000", index_c)):
+                for _question in questions:
+                    _hits = search(_index, _question["text"], top_k=len(_index["records"]))
+                    _found = hit_texts(_index, texts, _hits)
+                    for _hit, _text in zip(_hits, _found):
+                        print(
+                            "RANKING",
+                            _name,
+                            _question["id"],
+                            _hit["rank"],
+                            "%.3f" % _hit["score"],
+                            label_text(_text, _question["accepted_sets"]),
+                            _hit["id"],
+                        )
+            print("HOSTS", "|".join(sorted(_hosts)))
+            import sys as _sys
+            print(
+                "SENT_NOTHING",
+                "generation" not in _sys.modules
+                and "openai" not in _sys.modules
+                and "dotenv" not in _sys.modules,
+            )
+            print("PROBE_OK")
+        except Exception as exc:
+            print("PROBE_FAIL", type(exc).__name__, exc)
+        """
+    ).strip()
+
+
+def run_reference(session):
+    """One kernel, two full passes, then the rerun and quiet-rank probes."""
+    notebook = prepare(session, "local")
+    os.environ["PART7_GUIDED_SESSION_DIR"] = session
+    os.environ["PYTHONUTF8"] = "1"
+    client = kernel_client(notebook)
+    ranges = part_ranges()
+    groups = [shift(list(ranges[0])), shift(list(ranges[1])), shift(list(ranges[2]))]
+    probe = new_code(probe_source() + "\n")
+    times = []
+    with client.setup_kernel():
+        client.execute_cell(notebook.cells[0], 0)
+        for indexes in groups:
+            started = time.perf_counter()
+            for index in indexes:
+                client.execute_cell(notebook.cells[index], index)
+            times.append(time.perf_counter() - started)
+        client.execute_cell(probe, 0)
+        first = output_text(probe)
+        for index, cell in enumerate(notebook.cells):
+            client.execute_cell(cell, index)
+        client.execute_cell(probe, 0)
+        second = output_text(probe)
+        finish_at = find_source(notebook, "finish()")
+        baseline = output_text(notebook.cells[finish_at])
+        saved = [
+            (cell.source, copy.deepcopy(cell.get("outputs")), cell.get("execution_count"))
+            for cell in notebook.cells
+        ]
+        try:
+            probes = session_probes(client, notebook)
+        except Exception as exc:
+            probes = exc
+        finally:
+            for cell, (source, outputs, count) in zip(notebook.cells, saved):
+                cell.source = source
+                cell["outputs"] = list(outputs or [])
+                cell["execution_count"] = count
+    probes = probes if isinstance(probes, dict) else {"error": probes}
+    probes["baseline"] = baseline
+    return notebook, first, second, probes, times
+
+
+def session_probes(client, notebook):
+    prediction = find_source(notebook, "prediction_1 = ")
+    notebook.cells[prediction].source = notebook.cells[prediction].source.replace(
+        "Lower than the top 10.",
+        "Counted again under Step 1.3.",
+    )
+    client.execute_cell(notebook.cells[prediction], prediction)
+    rank_cell = find_source(notebook, 'step="1.3"')
+    client.execute_cell(notebook.cells[rank_cell], rank_cell)
+    finish_at = find_source(notebook, "finish()")
+    client.execute_cell(notebook.cells[finish_at], finish_at)
+    after = output_text(notebook.cells[finish_at])
+    other = new_code(
+        "from guided.show import show_rank, show_evaluation\n"
+        'show_rank(questions[0], 99, "A different rank.", step="1.3")\n'
+        "show_evaluation('other', ([4, 1, 1, 1], 0.75, 0.75, 0.50), result_start, 'other ranks', step='2.1')\n"
+        "show_evaluation('no step', ([1, 1, 3, 1], 1.0, 1.0, 0.83), result_start)\n"
+    )
+    client.execute_cell(other, 0)
+    empty_rank = new_code(
+        "from guided.show import show_rank\n"
+        'show_rank(questions[0], 25, "   ", step="1.3")\n'
+    )
+    client.execute_cell(empty_rank, 0)
+    empty_eval = new_code(
+        "from guided.show import show_evaluation\n"
+        "show_evaluation('fixed 500, overlap 100', result_b, result_start, '  ', step='2.1')\n"
+    )
+    client.execute_cell(empty_eval, 0)
+    step = new_code(
+        "from guided.show import show_rank\n"
+        "from guided.checks import finish\n"
+        'show_rank(questions[0], 4, "Found by the step name.", step="1.3")\n'
+        "finish()\n"
+    )
+    client.execute_cell(step, 0)
+    return {
+        "after": after,
+        "other": output_text(other),
+        "empty_rank": output_text(empty_rank),
+        "empty_eval": output_text(empty_eval),
+        "step": output_text(step),
+    }
+
+
+def host_allowed(host):
+    name = host.lower().strip().rstrip(".")
+    if not name:
+        return True
+    allowed = (
+        "github.com",
+        "githubusercontent.com",
+        "huggingface.co",
+        "hf.co",
+        "pypi.org",
+        "pythonhosted.org",
+        "pypi.python.org",
+    )
+    return any(name == item or name.endswith("." + item) for item in allowed)
+
+
+def key_scan():
+    patterns = [
+        "API" + "_KEY",
+        "OPENAI" + "_API" + "_KEY",
+        "get" + "pass",
+        "load_" + "dotenv",
+        r"import\s+openai\b",
+        r"from\s+openai\b",
+        r"import\s+generation\b",
+        r"from\s+generation\b",
+        r"import\s+dotenv\b",
+        r"from\s+dotenv\b",
+        r"openai\.OpenAI",
+    ]
+    skip = {".source", ".venv", ".session", "__pycache__"}
+    bad = []
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or any(part in skip for part in path.parts):
+            continue
+        if path.suffix not in {".py", ".md", ".ipynb", ".txt"}:
+            continue
+        text = path.read_text(encoding="utf-8")
+        for pattern in patterns:
+            if re.search(pattern, text):
+                bad.append(str(path.relative_to(ROOT)) + " " + pattern)
+    return bad
+
+
+def ranking_text(probe):
+    return "\n".join(line for line in probe.splitlines() if line.startswith("RANKING"))
+
+
+def check_reference(notebook, first, second, probes):
+    errors = failed_cells(notebook)
+    record("3 local run, twice in one kernel", not errors and "PROBE_OK" in first and "PROBE_OK" in second, "\n".join(item[1] for item in errors[:3]))
+    if errors or "PROBE_OK" not in first:
+        return False
+    text = combined(notebook)
+    ranks = line_value(first, "RANKS")
+    nums = line_value(first, "NUMS")
+    ranks_ok = ranks == "RANKS " + EXPECTED_RANKS
+    if not ranks_ok:
+        print("STOP AND REPORT: a measured rank differs. Full ranking follows.", flush=True)
+        print(ranking_text(first), flush=True)
+    record("E2 ranks", ranks_ok, "" if ranks_ok else ranks + "\n" + ranking_text(first))
+    record("E3 recall and MRR", nums == "NUMS " + EXPECTED_NUMS, nums)
+    record("E1 chunk counts", "COUNTS 45 41 20" in first and "45 chunks indexed" in text and "41 chunks indexed" in text and "20 chunks indexed" in text, line_value(first, "COUNTS"))
+    record("E4 evaluate is stable", "SAME True True True" in first and "SAME True True True" in second, line_value(first, "SAME"))
+    record("E9 rank-25 chunk holds both facts", "CHUNK True True" in first, line_value(first, "CHUNK"))
+    cell_13 = output_text(notebook.cells[find_source(notebook, 'step="1.3"')])
+    cell_14 = output_text(notebook.cells[find_source(notebook, 'show_evaluation("recursive 500"')])
+    cell_21 = output_text(notebook.cells[find_source(notebook, 'step="2.1"')])
+    cell_22 = output_text(notebook.cells[find_source(notebook, 'step="2.2"')])
+    happened = (
+        WHAT_13 in cell_13
+        and WHAT_13 not in cell_14
+        and "What happened" not in cell_14
+        and WHAT_21 in cell_21
+        and WHAT_21 not in cell_22
+        and WHAT_22 in cell_22
+        and WHAT_22 not in cell_21
+    )
+    record("E7 what happened only for its recorded ranks", happened)
+    lines_ok = (
+        "Full answer in one chunk: 4 of 4 questions" in cell_14
+        and ", was" not in cell_14
+        and "Full answer in one chunk: 2 of 4 questions, was 4 of 4" in cell_21
+        and "Full answer in one chunk: 4 of 4 questions, was 4 of 4" in cell_22
+        and "| no single chunk |" in cell_21
+        and "None" not in cell_21
+        and "was 25, now 15" in cell_21
+        and "was 1, now no single chunk" in cell_21
+        and "Recall at 3: 75%" in cell_14
+        and "Recall at 10: 75%" in cell_14
+        and "MRR: 0.59" in cell_14
+        and "Recall at 3: 25%, was 75%, change -50 percentage points." in cell_21
+        and "MRR: 0.27, was 0.59, change -0.32." in cell_21
+        and "Recall at 3: 100%, was 75%, change +25 percentage points." in cell_22
+        and "MRR: 0.83, was 0.59, change +0.24." in cell_22
+        and "Rank: 25" in cell_13
+        and "In the top 3: no" in cell_13
+        and "In the top 10: no" in cell_13
+    )
+    record("E9 coverage line and table", lines_ok)
+    question = output_text(notebook.cells[find_source(notebook, "show_question(questions[0])")])
+    record(
+        "question one shows its fields and facts",
+        "Q1" in question
+        and "How long do I have to return my WH-1000?" in question
+        and "15-day return window" in question
+        and "date of delivery" in question,
+    )
+    record(
+        "question four keeps two accepted sets apart",
+        "\nor\n" in first and "The WH-500 has a rated battery life of approximately 8 hours." in first,
+    )
+    missing = [item for item in PRINTS if item not in text]
+    record("printed text equals the reader copy", not missing, " | ".join(missing[:4]))
+    needed = [
+        "Project ready:",
+        "9414fbb",
+        "Ready. Continue with Part 1.",
+        "**Stop point 1.**",
+        "**Stop point 2.**",
+        "**Your session summary**",
+        "Execution level: Complete",
+        "Lower than the top 10.",
+        "No. A different cut can drop facts out of every chunk.",
+        "It hides Q1. The chunk is ranked outside the top 10.",
+        "The average hides which question missed and why.",
+        "4 questions",
+    ]
+    absent = [item for item in needed if item not in text]
+    record("reference run shows the session and the stop points", not absent, " | ".join(absent))
+    hosts = line_value(first, "HOSTS").split(" ", 1)[-1]
+    bad_hosts = [host for host in hosts.split("|") if host and not host_allowed(host)]
+    record("no host other than GitHub, Hugging Face, and the package index", not bad_hosts, hosts)
+    keys = key_scan()
+    record(
+        "E6 no key read and no model import",
+        not keys and "SENT_NOTHING True" in first,
+        " ".join(keys),
+    )
+    second_ok = line_value(second, "RANKS") == ranks and "PROBE_OK" in second
+    record("rerun keeps the same measurement", second_ok, line_value(second, "RANKS"))
+    return not errors and ranks_ok
+
+
+def recorded_agreement():
+    if not EXPORT.exists():
+        return ["export missing"]
+    document = json.loads(EXPORT.read_text(encoding="utf-8"))
+    by_id = {item["build_id"]: item for item in document["builds"]}
+    problems = []
+    for build_id, total, ranks in BUILDS:
+        build = by_id.get(build_id)
+        if build is None:
+            problems.append("missing " + build_id)
+            continue
+        if build["chunk_counts"]["total"] != total:
+            problems.append(build_id + " total " + str(build["chunk_counts"]["total"]))
+        for question_id, rank in zip(("Q1", "Q2", "Q3", "Q4"), ranks):
+            top = build["results"][question_id]["top"]
+            recorded = next((row["rank"] for row in top if row.get("label") == "all"), None)
+            if recorded is not None:
+                if rank != recorded:
+                    problems.append(build_id + " " + question_id + " recorded " + str(recorded))
+            elif not (rank is None or rank > 3):
+                problems.append(build_id + " " + question_id + " notebook " + str(rank))
+    return problems
+
+
+def check_colab():
+    session = tempfile.mkdtemp(prefix="part7-colab-")
+    notebook = prepare(session, "colab")
+    try:
+        notebook = execute(notebook, session)
+        errors = failed_cells(notebook)
+        text = combined(notebook)
+        ok = not errors and "Ready. Continue with Part 1." in text and "Execution level: Complete" in text
+        record("15 simulated Colab run", ok, "\n".join(item[1] for item in errors[:2]))
+    except Exception as exc:
+        record("15 simulated Colab run", False, str(exc))
+
+
+def check_restart():
+    session = tempfile.mkdtemp(prefix="part7-restart-")
+    notebook = prepare(session, "colab", numpy_version="2.4.6", fills=False)
+    notebook = execute(notebook, session, stop_on_error=True)
+    index = find_source(notebook, "install_requirements")
+    text = output_text(notebook.cells[index])
+    later = any(cell.get("outputs") for cell in notebook.cells[index + 1 :])
+    problems = stop_problems(
+        text,
+        "Colab needs one restart to use the new numpy. Do Step 0.3. "
+        "This is expected, and you only do it once.",
+        "next",
+    )
+    record("16 restart stop", not problems and not later, " ".join(problems))
+
+
+def check_parts():
+    session = tempfile.mkdtemp(prefix="part7-stop1-")
+    notebook = prepare(session, "local", skip=('hidden = ""',))
+    notebook, stopped = run_until_stop(notebook, session)
+    stop_index = find_source(notebook, "checkpoint(1, hidden)")
+    text = output_text(notebook.cells[stop_index])
+    later = any(cell.get("outputs") for cell in notebook.cells[stop_index + 1 :])
+    record(
+        "17 empty stop point 1 stops",
+        stopped == stop_index and not later and not stop_problems(text, EMPTY_SENTENCE, "next"),
+        " ".join(stop_problems(text, EMPTY_SENTENCE, "next")),
+    )
+
+    session = tempfile.mkdtemp(prefix="part7-skip-")
+    notebook = prepare(session, "local")
+    drop = set(shift(list(part_ranges()[1])))
+    notebook.cells = [cell for index, cell in enumerate(notebook.cells) if index not in drop]
+    marker = 'records_b = chunk_records(texts, "raw", "fixed", 500, 100)'
+    search = find_source(notebook, marker)
+    notebook.cells.insert(
+        search,
+        new_code(
+            "from IPython import get_ipython\n"
+            "from guided.setup import GuidedStop\n"
+            "namespace = get_ipython().user_ns\n"
+            "before = set(namespace)\n"
+            "try:\n"
+            "    needs_part(1)\n"
+            "except GuidedStop:\n"
+            "    pass\n"
+            "print('NS_SAME', set(namespace) - before <= {'before'})\n"
+        ),
+    )
+    notebook, stopped = run_until_stop(notebook, session)
+    search = find_source(notebook, marker)
+    body = output_text(notebook.cells[search])
+    probe = output_text(notebook.cells[search - 1])
+    later = any(cell.get("outputs") for cell in notebook.cells[search + 1 :])
+    whole = combined(notebook)
+    ok = (
+        stopped == search
+        and not stop_problems(body, PART1_STOP, "next")
+        and not later
+        and "NameError" not in whole
+        and "NS_SAME True" in probe
+    )
+    record("S9 part 2 after part 0 alone stops at cell 23", ok, body[-500:] if not ok else "")
+
+    session = tempfile.mkdtemp(prefix="part7-pred1-")
+    notebook = prepare(session, "local", skip=('prediction_1 = ""',))
+    notebook, stopped = run_until_stop(notebook, session)
+    search = find_source(notebook, 'step="1.3"')
+    body = output_text(notebook.cells[search])
+    later = any(cell.get("outputs") for cell in notebook.cells[search + 1 :])
+    record(
+        "E7 empty prediction stops at step 1.3",
+        stopped == search
+        and not later
+        and not stop_problems(body, PREDICTION_STOP, "next")
+        and "Rank:" not in body
+        and WHAT_13 not in body,
+        body[-400:],
+    )
+
+    session = tempfile.mkdtemp(prefix="part7-pred2-")
+    notebook = prepare(session, "local", skip=('prediction_2 = ""',))
+    notebook, stopped = run_until_stop(notebook, session)
+    search = find_source(notebook, 'step="2.1"')
+    body = output_text(notebook.cells[search])
+    later = any(cell.get("outputs") for cell in notebook.cells[search + 1 :])
+    record(
+        "E7 empty prediction stops at step 2.1",
+        stopped == search
+        and not later
+        and not stop_problems(body, PREDICTION_STOP, "next")
+        and "Full answer in one chunk" not in body
+        and WHAT_21 not in body,
+        body[-400:],
+    )
+
+    session = tempfile.mkdtemp(prefix="part7-stop2-")
+    notebook = prepare(session, "local", skip=('per_question = ""',))
+    notebook, stopped = run_until_stop(notebook, session)
+    index = find_source(notebook, "checkpoint(2, per_question)")
+    body = output_text(notebook.cells[index])
+    later = any(cell.get("outputs") for cell in notebook.cells[index + 1 :])
+    record(
+        "21 empty stop point 2 stops",
+        stopped == index and not later and not stop_problems(body, EMPTY_SENTENCE, "next"),
+        body[-400:],
+    )
+
+
+def tiny(source, session):
+    notebook = load_nb()
+    notebook.cells = [
+        new_code("import os\nos.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'\n" % session),
+        new_code(source),
+        new_code('print("SHOULD NOT RUN")\n'),
+    ]
+    notebook, stopped = run_until_stop(notebook, session)
+    return notebook, stopped, output_text(notebook.cells[1])
+
+
+def check_fast_stops():
+    notes = []
+    cases = [
+        (
+            "git missing",
+            "import guided.setup as setup\n"
+            "setup.shutil.which = lambda name: None\n"
+            "setup.get_project()\n",
+            "Git is not installed, and it is needed to fetch the project. "
+            "Install Git from git-scm.com. Then run Step 0.1 again.",
+            "problem",
+        ),
+        (
+            "old python",
+            "import guided.setup as setup\n"
+            "setup.sys.version_info = (3, 11, 0)\n"
+            "setup.get_project()\n",
+            "This exercise needs Python 3.12 or newer, and this is Python 3.11.0.",
+            "problem",
+        ),
+        (
+            "fetch failed",
+            "import guided.setup as setup\n"
+            "from pathlib import Path\n"
+            "setup.project_dir = lambda: Path(r'%s')\n"
+            "def fake(args, cwd=None):\n"
+            "    class Result:\n"
+            "        returncode = 1\n"
+            "        stdout = ''\n"
+            "        stderr = 'clone failed'\n"
+            "    return Result()\n"
+            "setup._run = fake\n"
+            "setup.get_project()\n" % str(Path(tempfile.mkdtemp()) / "missing"),
+            "The project could not be fetched from GitHub. "
+            "Check your internet connection. Then run Step 0.1 again.",
+            "problem",
+        ),
+        (
+            "not a venv",
+            "import guided.setup as setup\n"
+            "setup.in_colab = lambda: False\n"
+            "setup.sys.prefix = setup.sys.base_prefix\n"
+            "setup.install_requirements()\n",
+            "Create and activate a virtual environment first. The steps are in rag/part7/README.md.",
+            "next",
+        ),
+        (
+            "part 0",
+            "from guided.show import show_question, show_rank, show_evaluation\n"
+            "show_question({'id': 'Q1', 'text': 'x', 'accepted_sets': [['a']]})\n",
+            PART0_STOP,
+            "next",
+        ),
+        (
+            "install failed",
+            "import guided.setup as setup\n"
+            "def fake(cmd, *args, **kwargs):\n"
+            "    class Result:\n"
+            "        returncode = 1\n"
+            "        stdout = ''\n"
+            "        stderr = 'pip failed'\n"
+            "    return Result()\n"
+            "setup.subprocess.run = fake\n"
+            "setup.install_requirements()\n",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            "problem",
+        ),
+    ]
+    for name, source, message, kind in cases:
+        session = tempfile.mkdtemp(prefix="part7-fast-")
+        _notebook, stopped, text = tiny(source, session)
+        problems = stop_problems(text, message, kind)
+        ran_later = bool(_notebook.cells[2].get("outputs"))
+        if problems or stopped != 1 or ran_later:
+            notes.append(name + ": " + " ".join(problems) + " stopped " + str(stopped))
+    session = tempfile.mkdtemp(prefix="part7-tok-")
+    source = (
+        "import guided.setup as setup\n"
+        "def fake(cmd, *args, **kwargs):\n"
+        "    class Result:\n"
+        "        returncode = 0\n"
+        "        stdout = ''\n"
+        "        stderr = ''\n"
+        "    joined = ' '.join(str(part) for part in cmd) if isinstance(cmd, (list, tuple)) else str(cmd)\n"
+        "    if 'tokenizers' in joined:\n"
+        "        Result.returncode = 1\n"
+        "        Result.stderr = 'tokenizers install failed'\n"
+        "    return Result()\n"
+        "setup.subprocess.run = fake\n"
+        "setup.install_requirements()\n"
+    )
+    notebook = load_nb()
+    notebook.cells = [
+        new_code("import os\nos.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'\n" % session),
+        new_code(source),
+        new_code("from guided import show_details\nshow_details()\n"),
+    ]
+    notebook = execute(notebook, session)
+    text = output_text(notebook.cells[1])
+    shown = output_text(notebook.cells[2])
+    problems = stop_problems(
+        text,
+        "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+        "problem",
+    )
+    if problems or "tokenizers install failed" not in shown or not shown.rstrip().endswith(CONTACT):
+        notes.append("tokenizers detail")
+    clean = tempfile.mkdtemp(prefix="part7-details-")
+    detail = load_nb()
+    detail.cells = [
+        new_code("import os\nos.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'\n" % clean),
+        new_code("from guided import show_details\nshow_details()\n"),
+    ]
+    detail = execute(detail, clean)
+    shown = output_text(detail.cells[0] if False else detail.cells[1]).rstrip("\n")
+    lines = shown.splitlines()
+    if not lines or lines[0] != "No problem has been recorded in this session." or lines[-1] != CONTACT:
+        notes.append("show_details default")
+    record("22 every stop and problem", not notes, " | ".join(notes))
+
+
+def project_status():
+    project = ROOT / ".source" / "rag-in-practice-samples"
+    head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True)
+    status = subprocess.run(
+        ["git", "-C", str(project), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    return head.stdout.strip(), status.stdout.strip()
+
+
+def check_isolation(before_hash, rules_hash):
+    head, status = project_status()
+    rules_now = hashlib.sha256(RULES.read_bytes()).hexdigest() if RULES.exists() else ""
+    hub = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    stray = []
+    for line in hub.stdout.splitlines():
+        path = line[3:].strip().replace("\\", "/")
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        if path.startswith("rag/part7/") or path.startswith("tools/"):
+            continue
+        stray.append(path)
+    same_hash = notebook_hash() == before_hash
+    ok = head == SOURCE and not status and rules_now == rules_hash and not stray and same_hash
+    record(
+        "E5 fetched project unchanged at the pinned commit",
+        ok,
+        "head %s status %s rules %s stray %s" % (head, status, rules_now == rules_hash, stray),
+    )
+    banned = []
+    for path in (ROOT / "guided").glob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if re.search(r"^\s*(import|from)\s+numpy\b", text, re.M):
+            banned.append(path.name + " numpy")
+        if re.search(r"\b(corpus|chunkers|retrieval|evidence|questions|generation)\._[A-Za-z0-9_]+", text):
+            banned.append(path.name + " private")
+        if "label_text" in text or re.search(r"\bsearch\s*\(", text):
+            banned.append(path.name + " search or label")
+        for name in ("html_to_text", "chunk_records", "build_index", "embed_texts", "recursive_chunks"):
+            called = re.search(r"\b" + name + r"\s*\(", text)
+            imported = re.search(r"\b(import|from)\s+" + name + r"\b", text)
+            if called or imported:
+                banned.append(path.name + " " + name)
+    record("24 no numpy and no teaching calls in guided", not banned, " ".join(banned))
+
+
+def check_messages():
+    notebook = load_nb()
+    raw = NOTEBOOK.read_text(encoding="utf-8")
+    markdown = [cell_text(cell) for cell in notebook.cells if cell.cell_type == "markdown"]
+    last = markdown[-1]
+    feedback_ok = (
+        sum(text.count(FEEDBACK) for text in markdown) == 1
+        and FEEDBACK in last
+        and last.find(FEEDBACK) < last.find("© 2026 AI in Practice Hub")
+    )
+    contact_cells = sum(CONTACT in cell_text(cell) for cell in notebook.cells)
+    record("S12 feedback message once, before the copyright", feedback_ok and contact_cells == 0)
+    logo_lines = [line for line in notebook.cells[0].source.splitlines() if "&nbsp; **AI in Practice Hub**" in line]
+    logo = ""
+    if len(logo_lines) == 1:
+        logo = logo_lines[0].split("&nbsp; **AI in Practice Hub**", 1)[0] + "&nbsp;"
+    logo_hash = hashlib.sha256(logo.encode("utf-8")).hexdigest() if logo else ""
+    png = b""
+    match = re.search(r"base64,([A-Za-z0-9+/=]+)", logo)
+    if match:
+        png = base64.b64decode(match.group(1))
+    png_hash = hashlib.sha256(png).hexdigest() if png else ""
+    images = []
+    for cell in notebook.cells:
+        if cell.cell_type != "markdown":
+            continue
+        if "<svg" in cell.source.lower():
+            images.append("svg")
+        for src in re.findall(r'<img[^>]+src="([^"]+)"', cell.source):
+            if src.startswith("http"):
+                images.append(src[:40])
+        if re.search(r"!\[[^\]]*\]\(http", cell.source):
+            images.append("markdown image")
+    logo_ok = (
+        len(logo_lines) == 1
+        and logo_hash == LOGO_LINE_SHA
+        and len(png) == 989
+        and png_hash == LOGO_PNG_SHA
+        and '"attachments"' not in raw
+        and not images
+        and "hub-reading-width" not in raw
+    )
+    record("S11 header logo", logo_ok, "line %s png %s %s" % (logo_hash, len(png), png_hash))
+    phrase_hits = []
+    for path in [NOTEBOOK, *sorted((ROOT / "guided").glob("*.py")), ROOT / "README.md"]:
+        if PHRASE in path.read_text(encoding="utf-8").lower():
+            phrase_hits.append(path.name)
+    record("feedback form appears nowhere", not phrase_hits, " ".join(phrase_hits))
+
+
+def write_log(session, events):
+    folder = Path(session)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "part7_pilot_log.json").write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
+
+
+def read_log(session):
+    return json.loads((Path(session) / "part7_pilot_log.json").read_text(encoding="utf-8"))
+
+
+def event(kind, when, session_id, **fields):
+    item = {"event": kind, "time": when.isoformat(timespec="seconds"), "session_id": session_id}
+    item.update(fields)
+    return item
+
+
+def summary_fields(text):
+    labels = (
+        "Execution level:",
+        "Started:",
+        "Time to Ready:",
+        "Time to stop point 1:",
+        "Time to stop point 2:",
+        "Estimated active learning time:",
+        "Step 1.3 prediction:",
+        "Step 2.1 prediction:",
+        "Stop point 1:",
+        "Stop point 2:",
+    )
+    found = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        for label in labels:
+            if stripped.startswith(label):
+                found[label] = stripped
+    return found
+
+
+def check_s1(probes):
+    if not isinstance(probes, dict) or "after" not in probes:
+        return record("S1 rerun replaces one prediction and keeps the times", False, str(probes))
+    before = summary_fields(probes["baseline"])
+    after = summary_fields(probes["after"])
+    labels = ("Time to Ready:", "Time to stop point 1:", "Time to stop point 2:")
+    ok = (
+        after.get("Step 1.3 prediction:") == "Step 1.3 prediction: Counted again under Step 1.3."
+        and probes["after"].count("Counted again under Step 1.3.") == 1
+        and "Lower than the top 10." not in probes["after"]
+        and after.get("Step 2.1 prediction:") == before.get("Step 2.1 prediction:")
+        and all(before.get(label) == after.get(label) and before.get(label) for label in labels)
+        and before.get("Started:", "").split("   Finished:")[0] == after.get("Started:", "").split("   Finished:")[0]
+    )
+    record("S1 rerun replaces one prediction and keeps the times", ok, probes["after"][:800] if not ok else "")
+
+
+def check_quiet(probes):
+    if not isinstance(probes, dict):
+        record("E7 other ranks stay quiet", False, str(probes))
+        record("S8 prediction follows the step name", False, str(probes))
+        return
+    other = probes.get("other", "")
+    empty_rank = probes.get("empty_rank", "")
+    empty_eval = probes.get("empty_eval", "")
+    step = probes.get("step", "")
+    quiet = (
+        "Rank: 99" in other
+        and WHAT_13 not in other
+        and WHAT_21 not in other
+        and WHAT_22 not in other
+        and "What happened" not in other
+        and "Full answer in one chunk" in other
+        and not stop_problems(empty_rank, PREDICTION_STOP, "next")
+        and "Rank:" not in empty_rank
+        and WHAT_13 not in empty_rank
+        and not stop_problems(empty_eval, PREDICTION_STOP, "next")
+        and "Full answer in one chunk" not in empty_eval
+    )
+    record("E7 other ranks and a blank prediction", quiet, other[:400] if not quiet else "")
+    found = summary_fields(step)
+    step_ok = (
+        "Rank: 4" in step
+        and WHAT_13 not in step
+        and found.get("Step 1.3 prediction:") == "Step 1.3 prediction: Found by the step name."
+        and "What happened" not in step
+    )
+    record("S8 prediction is found by its step name", step_ok, step[:600] if not step_ok else "")
+
+
+def finish_source():
+    return (
+        "import os\n"
+        "os.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'\n"
+        "from guided.checks import finish\n"
+        "finish()\n"
+    )
+
+
+def part0_source():
+    return (
+        "import os\n"
+        "os.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'\n"
+        "from guided.setup import get_project, install_requirements\n"
+        "from guided.checks import finish\n"
+        "get_project()\n"
+        "install_requirements()\n"
+        "finish()\n"
+    )
+
+
+def check_prepared():
+    # S5. A 20-minute gap before stop point 2, adopted by a fresh kernel.
+    base = datetime.now().replace(microsecond=0)
+    session_id = "prepared-gap"
+    session = tempfile.mkdtemp(prefix="part7-s5-")
+    write_log(
+        session,
+        [
+            event("setup", base - timedelta(minutes=22), session_id),
+            event("ready", base - timedelta(minutes=21), session_id),
+            event("stop_point", base - timedelta(minutes=21), session_id, number=1, sentence="one"),
+            event("stop_point", base - timedelta(minutes=1), session_id, number=2, sentence="two"),
+            event("restart_needed", base - timedelta(seconds=20), session_id),
+        ],
+    )
+    summary = run_source(session, finish_source() % session)
+    fields = summary_fields(summary)
+    s5 = (
+        fields.get("Time to stop point 2:") == "Time to stop point 2: 0:21 elapsed, estimated active 0:01"
+        and "1 break of 0:20" in summary
+        and "in total left out" in summary
+    )
+    record("S5 a 20-minute gap is elapsed time and one break", s5, summary if not s5 else "")
+
+    session = tempfile.mkdtemp(prefix="part7-s6-")
+    write_log(
+        session,
+        [
+            event("setup", base - timedelta(minutes=12), session_id),
+            event("ready", base - timedelta(minutes=11), session_id),
+            event("stop_point", base - timedelta(minutes=11), session_id, number=1, sentence="one"),
+            event("stop_point", base - timedelta(minutes=1), session_id, number=2, sentence="two"),
+            event("restart_needed", base - timedelta(seconds=20), session_id),
+        ],
+    )
+    summary = run_source(session, finish_source() % session)
+    fields = summary_fields(summary)
+    s6 = (
+        fields.get("Time to stop point 2:") == "Time to stop point 2: 0:11 elapsed"
+        and "estimated active" not in fields.get("Time to stop point 2:", "")
+        and "(no break left out)" in summary
+    )
+    record("S6 a 10-minute gap is not a break", s6, summary if not s6 else "")
+    record("S7 times are labeled elapsed or estimated", not durations_labeled(summary), " ".join(durations_labeled(summary)))
+
+    # Boundary: under 30 minutes continues, 30 minutes starts a new session.
+    def adopted(age_seconds):
+        folder = tempfile.mkdtemp(prefix="part7-age-")
+        when = datetime.now() - timedelta(seconds=age_seconds)
+        write_log(folder, [event("restart_needed", when, "keep-me")])
+        text = run_source(
+            folder,
+            "import os\n"
+            "os.environ['PART7_GUIDED_SESSION_DIR'] = r'%s'\n"
+            "import guided.setup as setup\n"
+            "print('SESSION ' + setup.current_session_id())\n" % folder,
+        )
+        line = line_value(text, "SESSION")
+        return line == "SESSION keep-me", line
+
+    under, under_line = adopted(29 * 60)
+    over, over_line = adopted(30 * 60)
+    record("restart under 30 minutes keeps the session", under, under_line)
+    record("restart at 30 minutes starts a session", not over, over_line)
+
+    # S3. Five minutes before the restart, then a new kernel reaches Ready.
+    session = tempfile.mkdtemp(prefix="part7-s3-")
+    write_log(
+        session,
+        [
+            event("setup", base - timedelta(minutes=5), "same-session"),
+            event("restart_needed", base - timedelta(minutes=4), "same-session"),
+        ],
+    )
+    summary = run_source(session, part0_source() % session)
+    events = read_log(session)
+    setups = [item for item in events if item["event"] == "setup"]
+    ready = next(item for item in events if item["event"] == "ready")
+    fields = summary_fields(summary)
+    one_session = len({item["session_id"] for item in events}) == 1
+    shown = fields.get("Time to Ready:", "")
+    expected = "Time to Ready: " + hmm(setups[0]["time"], ready["time"]) + " elapsed"
+    later = "Time to Ready: " + hmm(setups[-1]["time"], ready["time"]) + " elapsed"
+    s3 = (
+        one_session
+        and len(setups) >= 2
+        and shown == expected
+        and expected != later
+        and fields.get("Started:", "").startswith("Started: " + setups[0]["time"].replace("T", " "))
+        and not durations_labeled(summary)
+    )
+    record("S3 restart five minutes later keeps the setup", s3, summary if not s3 else "")
+
+    # S4. A restart 31 minutes ago is a new session.
+    session = tempfile.mkdtemp(prefix="part7-s4-")
+    write_log(
+        session,
+        [
+            event("setup", base - timedelta(minutes=40), "old-session"),
+            event("stop_point", base - timedelta(minutes=39), "old-session", number=2, sentence="OLD_SENTENCE"),
+            event("restart_needed", base - timedelta(minutes=31), "old-session"),
+        ],
+    )
+    summary = run_source(session, part0_source() % session)
+    events = read_log(session)
+    setups = [item for item in events if item["event"] == "setup"]
+    fields = summary_fields(summary)
+    s4 = (
+        setups[-1]["session_id"] != "old-session"
+        and "OLD_SENTENCE" not in summary
+        and fields.get("Execution level:") == "Execution level: Not yet at Measured"
+        and fields.get("Started:", "").startswith("Started: " + setups[-1]["time"].replace("T", " "))
+        and fields.get("Time to stop point 2:") == "Time to stop point 2: not reached"
+    )
+    record("S4 restart 31 minutes later is a new session", s4, summary if not s4 else "")
+
+    # S2. A second session over a finished log.
+    session = tempfile.mkdtemp(prefix="part7-s2-")
+    old = "earlier-session"
+    morning = datetime(2020, 1, 2, 8, 0, 0)
+    write_log(
+        session,
+        [
+            event("setup", morning, old),
+            event("ready", morning + timedelta(minutes=1), old),
+            event("rank", morning + timedelta(minutes=2), old, step="1.3", prediction="OLD_PREDICTION_ONE"),
+            event("evaluation", morning + timedelta(minutes=3), old, step="2.1", prediction="OLD_PREDICTION_TWO"),
+            event("stop_point", morning + timedelta(minutes=4), old, number=1, sentence="OLD_SENTENCE_ONE"),
+            event("stop_point", morning + timedelta(minutes=5), old, number=2, sentence="OLD_SENTENCE_TWO"),
+            event("problem", morning + timedelta(minutes=6), old, message="old", detail="OLD_PROBLEM_DETAIL"),
+            event("finish", morning + timedelta(minutes=7), old, level="Complete"),
+        ],
+    )
+    notebook = prepare(session, "local", fills=False)
+    finish_at = find_source(notebook, "finish()")
+    notebook.cells.append(new_code("from guided import show_details\nshow_details()\n"))
+    details_at = len(notebook.cells) - 1
+    indexes = [0] + shift(list(part_ranges()[0])) + [finish_at, details_at]
+    notebook = execute_indexes(notebook, session, indexes)
+    summary = output_text(notebook.cells[finish_at])
+    shown = output_text(notebook.cells[details_at]).rstrip("\n")
+    fields = summary_fields(summary)
+    today = datetime.now().strftime("%Y-%m-%d")
+    log_text = (Path(session) / "part7_pilot_log.json").read_text(encoding="utf-8")
+    fresh = (
+        fields.get("Execution level:") == "Execution level: Not yet at Measured"
+        and fields.get("Started:", "").startswith("Started: " + today)
+        and "2020-01-02" not in summary
+        and fields.get("Time to stop point 1:") == "Time to stop point 1: not reached"
+        and fields.get("Time to stop point 2:") == "Time to stop point 2: not reached"
+        and fields.get("Step 1.3 prediction:") == "Step 1.3 prediction: not reached"
+        and fields.get("Step 2.1 prediction:") == "Step 2.1 prediction: not reached"
+        and fields.get("Stop point 1:") == "Stop point 1: not reached"
+        and fields.get("Stop point 2:") == "Stop point 2: not reached"
+        and "OLD_PREDICTION_ONE" not in summary
+        and "OLD_PREDICTION_ONE" in log_text
+        and not fields.get("Time to Ready:", "").endswith("not reached")
+        and not durations_labeled(summary)
+    )
+    detail_lines = shown.splitlines()
+    details_ok = (
+        bool(detail_lines)
+        and detail_lines[0] == "No problem has been recorded in this session."
+        and detail_lines[-1] == CONTACT
+        and "OLD_PROBLEM_DETAIL" not in shown
+    )
+    record("S2 second session reports only its own part 0", fresh, "" if fresh else summary)
+    record("S10 show_details ignores an earlier session", details_ok, shown)
+
+
+def check_live_restart():
+    """The notebook's own restart_needed event continues the session."""
+    session = tempfile.mkdtemp(prefix="part7-live-restart-")
+    first = prepare(session, "colab", numpy_version="2.4.6", fills=False)
+    execute(first, session, stop_on_error=True)
+    events = read_log(session)
+    if not events or events[-1].get("event") != "restart_needed":
+        record("restart request continues the same session", False, "last event was not restart_needed")
+        return
+    session_id = events[-1]["session_id"]
+    setup_time = next(item["time"] for item in events if item["event"] == "setup")
+    summary = run_source(session, part0_source() % session)
+    events = read_log(session)
+    fields = summary_fields(summary)
+    ok = (
+        all(item.get("session_id") == session_id for item in events)
+        and fields.get("Started:", "").startswith("Started: " + setup_time.replace("T", " "))
+        and not fields.get("Time to Ready:", "").endswith("not reached")
+    )
+    record("restart request continues the same session", ok, summary if not ok else "")
+
+
+def stored_bytes(rel):
+    committed = subprocess.run(["git", "cat-file", "-e", "HEAD:" + rel], cwd=REPO, capture_output=True)
+    if committed.returncode == 0:
+        return subprocess.check_output(["git", "cat-file", "blob", "HEAD:" + rel], cwd=REPO)
+    return (REPO / rel).read_bytes()
+
+
+def check_portability():
+    problems = []
+    user = Path.home().name
+    paths = []
+    for path in (ROOT).rglob("*"):
+        if not path.is_file():
+            continue
+        if any(part in {".source", ".venv", ".session", "__pycache__"} for part in path.parts):
+            continue
+        if path.suffix not in {".py", ".md", ".ipynb", ".txt", ".gitignore"} and path.name != ".gitignore":
+            continue
+        rel = path.relative_to(REPO).as_posix()
+        paths.append(rel)
+    for rel in paths:
+        data = stored_bytes(rel)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeError:
+            problems.append(rel + " is not utf-8")
+            continue
+        if b"\r" in data:
+            problems.append(rel + " is not LF in git")
+        # A URL is not a drive letter, and the pinned project account is not a local path.
+        if re.search(r"(^|[\\/])" + re.escape(user) + r"([\\/]|$)", text, re.I):
+            problems.append(rel + " names the user")
+        if re.search(r"(?<![A-Za-z])[A-Za-z]:[\\/]", text):
+            problems.append(rel + " has a drive letter")
+        # String and regex escapes are not paths. A path keeps a backslash between names.
+        cleaned = re.sub(r"\\u[0-9a-fA-F]{4}", "", text)
+        cleaned = re.sub(r"\\[^A-Za-z0-9]", "", cleaned)
+        cleaned = re.sub(r"\\[nrtbfv]", "", cleaned)
+        if rel != "rag/part7/README.md" and re.search(
+            r"[A-Za-z0-9_.-]{2,}\\[A-Za-z0-9_.-]{2,}", cleaned
+        ):
+            problems.append(rel + " has a backslash path")
+    record("S13 portable files, UTF-8, LF in git", not problems, " | ".join(problems))
+
+
+def check_scope():
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    bad = []
+    for line in status.stdout.splitlines():
+        path = line[3:].strip().replace("\\", "/")
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        if path.startswith("rag/part7/") or path.startswith("tools/"):
+            continue
+        bad.append(path)
+    main_ref = subprocess.run(["git", "rev-parse", "--verify", "main"], cwd=REPO, capture_output=True, text=True)
+    three = ""
+    if main_ref.returncode == 0:
+        diff = subprocess.run(
+            ["git", "diff", "--name-only", "main...HEAD"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+        )
+        three = diff.stdout.strip()
+        for path in diff.stdout.splitlines():
+            if path and not (path.startswith("rag/part7/") or path.startswith("tools/")):
+                bad.append("history " + path)
+    else:
+        three = "skipped: local main is absent"
+    record("scope is rag/part7 and tools", not bad, (three + " " + " ".join(bad)).strip())
+
+
+def export_themes(notebook):
+    import importlib.util
+    import nbformat
+
+    folder = Path(tempfile.mkdtemp(prefix="part7-html-"))
+    path = folder / "executed.ipynb"
+    nbformat.write(notebook, str(path))
+    spec = importlib.util.spec_from_file_location("hub_export_html", EXPORTER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    pages = {}
+    for theme in ("light", "dark"):
+        html_path = module.export_html(path, folder / (theme + ".html"), theme)
+        pages[theme] = html_path.read_text(encoding="utf-8")
+    print("HTML_DIR", folder, flush=True)
+    return pages
+
+
+def check_export(notebook):
+    if notebook is None or failed_cells(notebook):
+        record("13 light and dark HTML previews", False, "no clean executed notebook")
+        return
+    try:
+        pages = export_themes(notebook)
+    except Exception as exc:
+        record("13 light and dark HTML previews", False, str(exc))
+        return
+    problems = []
+    for theme, html in pages.items():
+        if html.count('id="hub-reading-width"') != 1:
+            problems.append(theme + " style")
+        if 'alt="Logo"' not in html or html.count('alt="Logo"') != 1:
+            problems.append(theme + " logo " + str(html.count('alt="Logo"')))
+        if "Your session summary" not in html:
+            problems.append(theme + " summary")
+        if PHRASE in html.lower():
+            problems.append(theme + " phrase")
+    record("13 light and dark HTML previews", not problems, " ".join(problems))
+
+
+def outside_notebook_guard():
+    import guided.setup as setup
+    from guided.checks import needs_part
+    from guided.setup import GuidedStop
+
+    session = tempfile.mkdtemp(prefix="part7-guard-")
+    os.environ["PART7_GUIDED_SESSION_DIR"] = session
+    setup._session_id = None
+    setup.mark_for_tests(fetched=False, ready=False)
+    try:
+        try:
+            needs_part(1)
+            return False
+        except GuidedStop as exc:
+            if PART0_STOP not in str(exc):
+                return False
+        setup._session_id = None
+        setup.mark_for_tests(fetched=True, ready=True)
+        try:
+            needs_part(1)
+            needs_part(99)
+            return True
+        finally:
+            setup.mark_for_tests(fetched=False, ready=False)
+    finally:
+        setup._session_id = None
+        os.environ.pop("PART7_GUIDED_SESSION_DIR", None)
+
+
+def dash_scan():
+    bad = []
+    for path in [ROOT / "README.md", *sorted((ROOT / "guided").glob("*.py"))]:
+        text = path.read_text(encoding="utf-8")
+        if "\u2014" in text or "\u2013" in text:
+            bad.append(path.name)
+    return bad
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reader-copy", required=True)
+    args = parser.parse_args()
+    reader_text = Path(args.reader_copy).read_text(encoding="utf-8")
+    reader_cells = parse_reader_copy(reader_text)
+    PRINTS[:] = []
+    for line in reader_text.splitlines():
+        if not line.startswith("[PRINTS] "):
+            continue
+        text = line[len("[PRINTS] ") :]
+        if len(text) >= 2 and text.startswith("`") and text.endswith("`") and text.count("`") == 2:
+            text = text[1:-1]
+        PRINTS.append(text)
+    before = notebook_hash()
+    rules_before = hashlib.sha256(RULES.read_bytes()).hexdigest() if RULES.exists() else ""
+    check_bare()
+    check_notebook(reader_cells)
+    check_messages()
+    if not RESULTS[0][1] or not RESULTS[1][1]:
+        sys.exit(1)
+
+    session = tempfile.mkdtemp(prefix="part7-ref-")
+    local = None
+    probes = None
+    try:
+        local, first, second, probes, times = run_reference(session)
+    except Exception as exc:
+        record("3 local run, twice in one kernel", False, str(exc))
+        first = second = ""
+        times = []
+    else:
+        print(
+            "PART_SECONDS %.3f %.3f %.3f" % (times[0], times[1], times[2]),
+            flush=True,
+        )
+        check_reference(local, first, second, probes)
+        problems = recorded_agreement()
+        record("E8 agrees with the recorded top three", not problems, " ".join(problems))
+        check_s1(probes)
+        check_quiet(probes)
+        if PHRASE in combined(local).lower():
+            record("feedback form stays out of the run", False)
+        else:
+            record("feedback form stays out of the run", True)
+        record(
+            "S9 after parts 0 and 1 the notebook finishes",
+            not failed_cells(local) and "Execution level: Complete" in combined(local),
+        )
+
+    rules_hash = hashlib.sha256(RULES.read_bytes()).hexdigest() if RULES.exists() else rules_before
+    check_colab()
+    check_restart()
+    check_live_restart()
+    check_parts()
+    check_fast_stops()
+    check_prepared()
+    check_isolation(before, rules_hash)
+    check_portability()
+    check_scope()
+    record("27 needs_part outside IPython does nothing once ready", outside_notebook_guard())
+    dashes = dash_scan()
+    record("helpers and readme have no em or en dashes", not dashes, " ".join(dashes))
+    check_export(local)
+
+    import nbformat
+
+    if local is not None and not failed_cells(local):
+        path = Path(tempfile.gettempdir()) / "part7-executed.ipynb"
+        nbformat.write(local, str(path))
+        print("EXECUTED", path, flush=True)
+    failed = [item for item in RESULTS if not item[1]]
+    print("RESULT %s passed, %s failed" % (len(RESULTS) - len(failed), len(failed)), flush=True)
+    if failed:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
