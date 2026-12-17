@@ -38,21 +38,25 @@ _INTERRUPTED_CAP = (
     "and it used one of your four attempts. You have used your four attempts, so "
     "nothing can be sent. Run show_recorded_run() to see a recorded run."
 )
+# True only for the exercise's own two prompts. Reader copy v2, word for word.
 _WHAT = {
     "one passage": (
         "**What happened.** The model received the instruction, the question and one "
-        "passage of 1,000 characters. The 15-day return window is in that passage. "
-        "Whatever the answer says, that passage is all the TechNova text the model was "
-        "given. Note the input token count above, if the provider reported one."
+        "passage of 1,000 characters, and the 15-day return window is in it. Whatever "
+        "the answer says, that passage is all the TechNova text the model was given. "
+        "Note the input token count above, if the provider reported one."
     ),
     "whole library": (
         "**What happened.** This time the model received all five documents for the same "
-        "question, about 15 times as much text. The return rule is in there too, among "
-        "everything this question does not need. Compare the two answers yourself. Then "
-        "compare the two input token counts, if the provider reported them: the difference "
-        "is what sending everything added to this one request."
+        "question, about 15 times as much text, with the return rule among everything "
+        "this question does not need. Compare the two answers yourself. Then compare "
+        "the two input token counts, if the provider reported them: the difference is "
+        "what sending everything added to this one request."
     ),
 }
+_QUESTION_LINE = "Question: How long do I have to return my WH-1000?"
+_RETURN_WINDOW = "15-day return window"
+_PROMPT_LENGTH = {"one passage": 1061, "whole library": 16124}
 
 
 def _prompt_key(messages):
@@ -240,14 +244,14 @@ def _reported_tokens(response):
         getter = getattr(usage, "get", None)
         if callable(getter):
             value = getter("prompt_tokens")
-    if type(value) is int:
+    if type(value) is int and value > 0:
         return value
     return None
 
 
 def _token_line(record):
     value = record.get("input_tokens")
-    if type(value) is int:
+    if type(value) is int and value > 0:
         show_plain("Input tokens reported by the provider: " + str(value) + ".")
         return
     show_plain("The provider did not report input tokens.")
@@ -286,7 +290,30 @@ def _show_answer(record, again):
         show_plain("Shown again from " + when + ". Nothing was sent this time.")
 
 
-def _what(label):
+def _user_content(messages):
+    content = ""
+    if not isinstance(messages, list):
+        return content
+    for item in messages:
+        if isinstance(item, dict) and item.get("role") == "user":
+            content = str(item.get("content") or "")
+    return content
+
+
+def _recorded_prompt(label, messages):
+    """The What happened lines describe only the exercise's own prompts."""
+    expected = _PROMPT_LENGTH.get(str(label))
+    if expected is None:
+        return False
+    content = _user_content(messages)
+    lines = content.splitlines()
+    last = lines[-1] if lines else ""
+    return last == _QUESTION_LINE and _RETURN_WINDOW in content and len(content) == expected
+
+
+def _what(label, messages):
+    if not _recorded_prompt(label, messages):
+        return
     text = _WHAT.get(str(label))
     if text:
         show_markdown(text)
@@ -357,7 +384,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
         _show_answer(stored, again=True)
         _token_line(stored)
         _attempts_line()
-        _what(label)
+        _what(label, messages)
         return
     if _unknown_for(records, prompt_key):
         if len(records) >= ATTEMPTS:
@@ -391,6 +418,9 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     records = list(records)
     records.append(record)
     write_requests(records)
+    # The stop is raised after this handler ends. Raised inside it, the stop
+    # would keep the provider exception, and the words in its body, as context.
+    failed = None
     try:
         text, tokens = _send(messages, test_url, _timeout)
     except Exception as exc:
@@ -416,6 +446,9 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
             label=str(label),
         )
         _attempts_line()
+        failed = (phrase, type_name, status)
+    if failed is not None:
+        phrase, type_name, status = failed
         stop(
             "problem",
             "The request did not get an answer: "
@@ -426,7 +459,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
         )
     record["outcome"] = "ok"
     record["text"] = text
-    if type(tokens) is int:
+    if type(tokens) is int and tokens > 0:
         record["input_tokens"] = tokens
     stored_records = read_requests()
     if stored_records:
@@ -437,7 +470,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     _token_line(record)
     _confirm_once()
     _attempts_line()
-    _what(label)
+    _what(label, messages)
 
 
 def _send(messages, test_url, timeout):
@@ -474,7 +507,7 @@ def input_tokens(label: str):
     if latest is None:
         return None
     value = latest.get("input_tokens")
-    if type(value) is int:
+    if type(value) is int and value > 0:
         return value
     return None
 
@@ -485,7 +518,6 @@ def show_recorded_run() -> None:
     data = {}
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
-    log_event("recorded_run_viewed")
     if data.get("status") != "RECORDED":
         show_plain("No recorded run is available yet.")
         return
@@ -501,3 +533,4 @@ def show_recorded_run() -> None:
             + str(item.get("text", ""))
         )
     show_plain("This is a recording. No request was sent from this notebook.")
+    log_event("recorded_run_viewed")

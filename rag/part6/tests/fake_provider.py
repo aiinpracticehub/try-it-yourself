@@ -105,6 +105,29 @@ class StandIn:
                 if action == "timeout":
                     time.sleep(3)
                     return
+                if action in {"zero", "negative"}:
+                    count = 0 if action == "zero" else -4
+                    payload = {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "Stand-in reply for testing. No model wrote this."
+                                }
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": count,
+                            "completion_tokens": 1,
+                            "total_tokens": count + 1,
+                        },
+                    }
+                    data = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if action == "usageleak":
                     payload = {
                         "choices": [{"message": {"content": "stand-in answer"}}],
@@ -128,7 +151,7 @@ class StandIn:
                 }
                 payload = {
                     "choices": [
-                        {"message": {"content": "The context does not contain the answer."}}
+                        {"message": {"content": "Stand-in reply for testing. No model wrote this."}}
                     ]
                 }
                 if usage is not None:

@@ -3,7 +3,7 @@
 
 From rag/part6, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v1>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v2>"
 """
 
 import argparse
@@ -38,6 +38,11 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
+READER_V2_SHA = "8ec841713ac11067870f878338f2e183de077bd62eaff5db0e499761e408a40e"
+_NO_HISTORY = (
+    "No main reference with shared history. Use a full clone "
+    "made with git clone --branch part6-guided-pilot."
+)
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
 EXPORTER = ROOT.parents[1] / "tools" / "export_html.py"
 LOG_NAME = "part6_pilot_log.json"
@@ -555,27 +560,74 @@ def check_isolation():
     return head.stdout.strip() == SOURCE and not status.stdout.strip() and not outside
 
 
-def check_scope():
-    repo = ROOT.parents[1]
-    branch = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    if branch.returncode != 0:
-        print("Skipped the scope check because the local branch main does not exist.", flush=True)
-        return True, "skipped, local branch main does not exist"
-    diff = subprocess.run(
-        ["git", "diff", "--name-only", "main...HEAD"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    paths = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
-    bad = [path for path in paths if not (path.startswith("rag/part6/") or path.startswith("tools/"))]
-    detail = "paths " + ", ".join(paths) if paths else "diff empty"
-    return diff.returncode == 0 and not bad, detail
+def _git(repo, args):
+    return subprocess.run(args, cwd=str(repo), capture_output=True, text=True)
+
+
+def check_scope(repo=None):
+    """Tracked files, shared history with main, and the working tree.
+
+    A fresh clone has origin/main and no local main. History is the diff
+    from the merge base to HEAD, so a later commit on main alone does not
+    appear. No shared history is a failure, never a skip.
+    """
+    repo = Path(repo) if repo is not None else ROOT.parents[1]
+    listed = _git(repo, ["git", "ls-files"])
+    if listed.returncode != 0:
+        return False, "git ls-files failed"
+    allowed = {".gitignore", "LICENSE", "README.md"}
+    bad_tracked = []
+    for line in listed.stdout.splitlines():
+        path = line.strip().replace("\\", "/")
+        if not path or path in allowed or path.startswith("rag/part6/") or path.startswith("tools/"):
+            continue
+        bad_tracked.append(path)
+    status = _git(repo, ["git", "status", "--porcelain", "--untracked-files=all"])
+    if status.returncode != 0:
+        return False, "git status failed"
+    outside = []
+    for line in status.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip().replace("\\", "/")
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip()
+        if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+            path = path[1:-1]
+        if path.startswith("rag/part6/") or path.startswith("tools/"):
+            continue
+        if ".source/" in path or ".session/" in path or ".venv/" in path:
+            continue
+        outside.append(path)
+    ref = None
+    for candidate in ("refs/heads/main", "refs/remotes/origin/main"):
+        probe = _git(repo, ["git", "rev-parse", "--verify", "--quiet", candidate])
+        if probe.returncode == 0 and probe.stdout.strip():
+            ref = candidate
+            break
+    base = ""
+    if ref is not None:
+        merged = _git(repo, ["git", "merge-base", ref, "HEAD"])
+        if merged.returncode == 0:
+            base = merged.stdout.strip()
+    if ref is None or not base:
+        return False, _NO_HISTORY
+    diff = _git(repo, ["git", "diff", "--name-only", base, "HEAD"])
+    if diff.returncode != 0:
+        return False, _NO_HISTORY
+    paths = [line.strip().replace("\\", "/") for line in diff.stdout.splitlines() if line.strip()]
+    bad_hist = [path for path in paths if not (path.startswith("rag/part6/") or path.startswith("tools/"))]
+    detail = ref + ", " + str(len(paths)) + " paths"
+    problems = []
+    if bad_tracked:
+        problems.append("tracked " + ", ".join(bad_tracked))
+    if outside:
+        problems.append("working tree " + ", ".join(outside))
+    if bad_hist:
+        problems.append("history " + ", ".join(bad_hist))
+    if problems:
+        return False, detail + "; " + "; ".join(problems)
+    return True, detail
 
 
 def check_one_implementation():
@@ -749,7 +801,7 @@ def main():
         "across all sessions",
         "Unknown:",
         "Input tokens reported by the provider:",
-        "You saw 2 stand-in answer(s). No live model call was made.",
+        "You saw 2 stand-in answers. No live model call was made.",
         "Execution level: Partial",
         "one passage:",
         "whole library:",
@@ -788,6 +840,16 @@ def main():
     record("S11", "header logo", check_logo(local))
     record("S12", "feedback once, before the copyright", check_feedback(text))
     record("S13", "portable files", check_portable())
+    _record_pair("O1", "summary names a sent request that got no answer", check_o1())
+    _record_pair("O2", "a session with no request says no call was made", check_o2())
+    _record_pair("O3", "a missing recording is not a viewed run", check_o3())
+    _record_pair("S13fresh", "scope passes here and in a fresh clone", check_s13_fresh())
+    _record_pair("S14", "shallow clone and an outside path fail scope", check_s14())
+    _record_pair("C1", "a failed request stop carries no provider exception", check_c1())
+    _record_pair("C2", "typed confirmation uses the kernel input", check_c2())
+    _record_pair("W1", "what happened prints only for the exercise prompts", check_w1(local_requests))
+    _record_pair("W2", "stop point 2 has two forms", check_w2())
+    _record_pair("N1", "notebook and printed texts match reader copy v2", check_n1(args.reader_copy, reader_cells))
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -1069,7 +1131,19 @@ def check_e3(session):
     shown = []
     armed.show_plain = lambda text, box=shown: box.append(text)
     armed.show_recorded_run()
-    return missing is None and armed.input_tokens("one passage") is None and shown == ["No recorded run is available yet."]
+    after_view = armed.input_tokens("one passage") is None and shown == ["No recorded run is available yet."]
+    stand = StandIn(["zero", "negative"]).start()
+    zeros = tempfile.mkdtemp(prefix="part6-zero-")
+    try:
+        counted, _setup = _arm(zeros, stand.url)
+        _caught(counted, "one passage", _messages("zero tokens"))
+        _caught(counted, "whole library", _messages("negative tokens"))
+        stored = (Path(zeros) / REQUEST_NAME).read_text(encoding="utf-8")
+        kept = counted.input_tokens("one passage") is None and counted.input_tokens("whole library") is None
+        kept = kept and '"input_tokens"' not in stored
+    finally:
+        stand.close()
+    return missing is None and after_view and kept
 
 
 def check_e4(full_text):
@@ -1903,8 +1977,25 @@ def _path_marks(text):
     return slash in cleaned or drive is not None
 
 
+def _portable_names():
+    """Names a path on this computer would carry. USERNAME is empty on macOS and Linux."""
+    names = []
+    for name in (os.environ.get("USERNAME", ""), Path.home().name):
+        if name and name not in names:
+            names.append(name)
+    try:
+        import getpass
+
+        user = getpass.getuser()
+    except Exception:
+        user = ""
+    if user and user not in names:
+        names.append(user)
+    return [name for name in names if len(name) > 3]
+
+
 def check_portable():
-    user = os.environ.get("USERNAME", "")
+    names = _portable_names()
     windows = []
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     if "Windows (PowerShell):" in readme and "macOS and Linux:" in readme:
@@ -1927,7 +2018,7 @@ def check_portable():
                 sample = sample.replace(block, "")
         # The pinned project URL contains its GitHub login. That is not a path on this computer.
         visible = sample.replace("gursharanmakol", "")
-        named = bool(user and len(user) > 3 and user in visible)
+        named = any(name in visible for name in names)
         # The verifier's own regular expressions use backslash escapes. They are not paths.
         if path.name == "verify_guided.py":
             if named:
@@ -1945,6 +2036,527 @@ def check_portable():
     return not bad and not leaked
 
 
+def _record_pair(number, name, result):
+    ok, detail = result
+    record(number, name, ok, "" if ok else detail)
+    if ok and detail:
+        print(str(number) + " evidence " + detail, flush=True)
+
+
+def _live_record(number, outcome, session="THIS", label="one passage"):
+    return {
+        "number": number,
+        "time": "2026-12-17T12:00:0" + str(number),
+        "kind": "live",
+        "provider": "gemini",
+        "model": "gemini-test",
+        "outcome": outcome,
+        "prompt": "prompt-" + str(number),
+        "label": label,
+        "session": session,
+        "text": "answer" if outcome == "ok" else "",
+    }
+
+
+def _finish_prepared(events, requests):
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part6-opening-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = setup.current_session_id()
+    prepared_events = []
+    for event in events:
+        item = dict(event)
+        if item.get("session") == "THIS":
+            item["session"] = sid
+        prepared_events.append(item)
+    prepared_requests = []
+    for record_item in requests:
+        item = dict(record_item)
+        if item.get("session") == "THIS":
+            item["session"] = sid
+        prepared_requests.append(item)
+    if prepared_events:
+        _write_json(session, LOG_NAME, prepared_events)
+    if prepared_requests:
+        _write_json(session, REQUEST_NAME, prepared_requests)
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish()
+    finally:
+        checks.show_markdown = real
+    return "\n".join(shown)
+
+
+def _denies_call(summary):
+    return "did not call a model" not in summary and "No model call was made" not in summary
+
+
+def check_o1():
+    cases = [
+        (
+            [
+                "You sent 2 requests to a model in this session, and no answer was received.",
+                "Attempts failed: 2",
+            ],
+            [],
+            [_live_record(1, "error"), _live_record(2, "error", label="whole library")],
+        ),
+        (
+            [
+                "You sent 1 request to a model in this session, and no answer was received.",
+                "Outcome unknown: 1",
+            ],
+            [],
+            [_live_record(1, "unknown")],
+        ),
+        (
+            [
+                "You sent 1 request to a model in this session, and no answer was received. "
+                "1 stored answer was shown again.",
+                "Attempts failed: 1",
+                "Stored answers shown again: 1",
+            ],
+            [
+                {
+                    "event": "shown_again",
+                    "label": "one passage",
+                    "session": "THIS",
+                    "time": "2026-12-17T12:05:00",
+                }
+            ],
+            [
+                _live_record(1, "ok", session="earlier", label="one passage"),
+                _live_record(2, "error"),
+            ],
+        ),
+        (
+            [
+                "You received 1 live answer in this session. For 1 other request, no answer was received.",
+                "Attempts failed: 1",
+            ],
+            [],
+            [
+                _live_record(1, "ok", label="one passage"),
+                _live_record(2, "error", label="whole library"),
+            ],
+        ),
+    ]
+    for snippets, events, requests in cases:
+        summary = _finish_prepared(events, requests)
+        if any(snippet not in summary for snippet in snippets) or not _denies_call(summary):
+            return False, summary[:800]
+    return True, cases[0][0][0]
+
+
+def check_o2():
+    summary = _finish_prepared(
+        [{"event": "setup", "session": "THIS", "time": "2026-12-17T12:00:00"}],
+        [],
+    )
+    expected = "You did not call a model. The search ran on this machine."
+    if expected not in summary:
+        return False, summary[:800]
+    return True, expected
+
+
+def check_o3():
+    import guided.checks as checks
+
+    session = tempfile.mkdtemp(prefix="part6-o3-")
+    live, _setup = _arm(session, "")
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.show_recorded_run()
+    summary = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=summary: box.append(text)
+    try:
+        checks.finish()
+    finally:
+        checks.show_markdown = real
+    text = "\n".join(summary)
+    viewed = [event for event in read_log(session) if event.get("event") == "recorded_run_viewed"]
+    ok = shown == ["No recorded run is available yet."] and not viewed and "You viewed a recorded run." not in text
+    return ok, "recorded events " + str(len(viewed))
+
+
+def _clone_for_scope(source, dest):
+    """Clone the branch. A --branch checkout has no local main for a further clone to fetch."""
+    source = Path(source)
+    created = False
+    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
+        remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+        if remote.returncode == 0 and remote.stdout.strip():
+            made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
+            created = made.returncode == 0
+    try:
+        return subprocess.run(
+            ["git", "clone", "--branch", "part6-guided-pilot", str(source), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if created:
+            _git(source, ["git", "branch", "-D", "main"])
+
+
+def _commit_file(repo, path, message):
+    relative = Path(path).relative_to(repo).as_posix()
+    _git(repo, ["git", "add", relative])
+    return _git(
+        repo,
+        [
+            "git",
+            "-c",
+            "user.name=Scope Check",
+            "-c",
+            "user.email=scope-check@example.com",
+            "commit",
+            "-m",
+            message,
+        ],
+    )
+
+
+def check_s13_fresh():
+    ok, detail = check_scope()
+    if not ok or "refs/" not in detail:
+        return False, detail
+    parent = Path(tempfile.mkdtemp(prefix="part6-s13-"))
+    dest = parent / "clone"
+    cloned = _clone_for_scope(ROOT.parents[1], dest)
+    if cloned.returncode != 0:
+        return False, cloned.stderr[-400:]
+    local_main = _git(dest, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"])
+    if local_main.returncode == 0:
+        return False, "fresh clone has local main"
+    fresh_ok, fresh_detail = check_scope(dest)
+    if not fresh_ok or "refs/remotes/origin/main" not in fresh_detail:
+        return False, fresh_detail
+    branched = _git(dest, ["git", "branch", "main", "origin/main"])
+    if branched.returncode != 0:
+        return False, branched.stderr
+    checked = _git(dest, ["git", "checkout", "main"])
+    if checked.returncode != 0:
+        return False, checked.stderr
+    only = dest / "main-only.txt"
+    only.write_text("only on main\n", encoding="utf-8")
+    committed = _commit_file(dest, only, "Commit only on main")
+    back = _git(dest, ["git", "checkout", "part6-guided-pilot"])
+    if committed.returncode != 0 or back.returncode != 0:
+        return False, (committed.stderr or "") + (back.stderr or "")
+    still_ok, still_detail = check_scope(dest)
+    if not still_ok or "main-only.txt" in still_detail or "refs/heads/main" not in still_detail:
+        return False, still_detail
+    return True, detail + "; clone " + fresh_detail
+
+
+def check_s14():
+    parent = Path(tempfile.mkdtemp(prefix="part6-s14-"))
+    shallow = parent / "shallow"
+    cloned = subprocess.run(
+        [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            "part6-guided-pilot",
+            str(ROOT.parents[1]),
+            str(shallow),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if cloned.returncode != 0:
+        return False, cloned.stderr[-400:]
+    shallow_ok, shallow_detail = check_scope(shallow)
+    if shallow_ok or shallow_detail != _NO_HISTORY:
+        return False, "shallow " + shallow_detail
+    fresh = parent / "fresh"
+    cloned = _clone_for_scope(ROOT.parents[1], fresh)
+    if cloned.returncode != 0:
+        return False, cloned.stderr[-400:]
+    outside = fresh / "rag" / "part5" / "outside.txt"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("outside the exercise\n", encoding="utf-8")
+    committed = _commit_file(fresh, outside, "Add a file outside the exercise")
+    if committed.returncode != 0:
+        return False, committed.stderr
+    ok, detail = check_scope(fresh)
+    if ok or "rag/part5/outside.txt" not in detail:
+        return False, detail
+    return True, "shallow failed; named rag/part5/outside.txt"
+
+
+def check_c1():
+    import traceback
+
+    from fake_provider import StandIn
+    from guided.setup import GuidedStop
+
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part6-c1-")
+    try:
+        live, _setup = _arm(session, stand.url)
+        try:
+            live.ask("one passage", _messages("plain python"), "because", 5)
+        except GuidedStop as exc:
+            stopped = exc
+        else:
+            return False, "no stop"
+        if stopped.__context__ is not None or stopped.__cause__ is not None:
+            return False, "context " + type(stopped.__context__).__name__
+        text = "".join(traceback.format_exception(stopped))
+        fragments = [FAKE_KEY[index:index + 6] for index in range(len(FAKE_KEY) - 5)]
+        body_words = ["bad", "Bearer", FAKE_KEY, "fixt****9f3c", "LEAKMARKER"]
+        leaked = [item for item in body_words + fragments if item and item in text]
+        if leaked:
+            return False, "leaked " + ", ".join(leaked)
+        return True, "no context and no cause"
+    finally:
+        stand.close()
+
+
+def _kernel_confirm(typed):
+    import time
+    from queue import Empty
+
+    from fake_provider import StandIn
+    from jupyter_client import KernelManager
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-c2-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    import guided.live as live
+
+    os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+    code = "\n".join(
+        [
+            "import os, sys",
+            "os.environ['PART6_GUIDED_SESSION_DIR'] = %r" % session,
+            "os.environ['PART6_GUIDED_TEST_BASE_URL'] = %r" % stand.url,
+            "os.environ.pop('PART6_GUIDED_CONFIRM', None)",
+            "print('CONFIRM_ABSENT' if 'PART6_GUIDED_CONFIRM' not in os.environ else 'CONFIRM_SET')",
+            "sys.path.insert(0, %r)" % str(ROOT),
+            "sys.path.insert(0, %r)" % source,
+            "import guided.live as live",
+            "import guided.setup as setup",
+            "setup.reset_kernel_for_tests()",
+            "setup.mark_for_tests(fetched=True, ready=True)",
+            "live._PROVIDER = 'gemini'",
+            "live._KEY = %r" % FAKE_KEY,
+            "messages = [",
+            "    {'role': 'system', 'content': %r}," % INSTRUCTION,
+            "    {'role': 'user', 'content': 'one passage prompt'},",
+            "]",
+            "live.ask('one passage', messages, 'because')",
+            "print('ASK_DONE')",
+        ]
+    )
+    km = KernelManager(kernel_name="python3")
+    km.start_kernel(cwd=str(ROOT))
+    kc = km.client()
+    kc.start_channels()
+    output = []
+    inputs = 0
+    try:
+        kc.wait_for_ready(timeout=60)
+        msg_id = kc.execute(code, allow_stdin=True, store_history=False)
+        deadline = time.monotonic() + 90
+        idle = False
+        while time.monotonic() < deadline and not idle:
+            try:
+                stdin = kc.get_stdin_msg(timeout=0.1)
+            except Empty:
+                stdin = None
+            if stdin and stdin.get("msg_type") == "input_request":
+                inputs += 1
+                kc.input(typed)
+            try:
+                iopub = kc.get_iopub_msg(timeout=0.1)
+            except Empty:
+                continue
+            if iopub.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            kind = iopub.get("msg_type")
+            if kind == "stream":
+                output.append(str(iopub.get("content", {}).get("text", "")))
+            elif kind == "error":
+                output.append("\n".join(iopub.get("content", {}).get("traceback", [])))
+            elif kind == "status" and iopub.get("content", {}).get("execution_state") == "idle":
+                idle = True
+        blob = "".join(output)
+        real = "CONFIRM_ABSENT" in blob and "CONFIRM_SET" not in blob
+        return len(stand.requests), inputs, real, blob
+    finally:
+        stand.close()
+        kc.stop_channels()
+        km.shutdown_kernel(now=True)
+
+
+def check_c2():
+    yes_n, yes_in, yes_real, yes_blob = _kernel_confirm("yes")
+    no_n, no_in, no_real, _no_blob = _kernel_confirm("no")
+    empty_n, empty_in, empty_real, _empty_blob = _kernel_confirm("")
+    ok = (
+        yes_n == 1
+        and yes_in == 1
+        and yes_real
+        and no_n == 0
+        and no_in == 1
+        and no_real
+        and empty_n == 0
+        and empty_in == 1
+        and empty_real
+    )
+    detail = "yes %s/%s, other %s/%s, enter %s/%s" % (yes_n, yes_in, no_n, no_in, empty_n, empty_in)
+    if not ok:
+        detail += "\n" + yes_blob[-500:]
+    return ok, detail
+
+
+def check_w1(local_requests):
+    from fake_provider import StandIn
+    import guided.live as live
+
+    found = {}
+    for item in local_requests:
+        messages = item.get("body", {}).get("messages")
+        if not isinstance(messages, list) or len(messages) < 2:
+            continue
+        content = str(messages[1].get("content") or "")
+        if len(content) == 1061:
+            found["one passage"] = messages
+        elif len(content) == 16124:
+            found["whole library"] = messages
+    if set(found) != {"one passage", "whole library"}:
+        return False, "prompts " + ",".join(sorted(found))
+    stand = StandIn(["ok"] * 4).start()
+    session = tempfile.mkdtemp(prefix="part6-w1-")
+    try:
+        armed, _setup = _arm(session, stand.url)
+        shown = []
+        armed.show_plain = lambda text, box=shown: box.append(text)
+        armed.show_markdown = lambda text, box=shown: box.append(text)
+        blobs = {}
+        for label in ("one passage", "whole library"):
+            shown.clear()
+            armed.ask(label, found[label], "because")
+            blobs[label] = "\n".join(shown)
+        changed = [dict(item) for item in found["one passage"]]
+        changed[1] = dict(changed[1])
+        changed[1]["content"] = changed[1]["content"].replace(
+            "Question: How long do I have to return my WH-1000?",
+            "Question: Where is the power button?",
+        )
+        shown.clear()
+        armed.ask("one passage", changed, "because")
+        other = "\n".join(shown)
+    finally:
+        stand.close()
+    ok = (
+        live._WHAT["one passage"] in blobs["one passage"]
+        and live._WHAT["whole library"] in blobs["whole library"]
+        and "What happened" not in other
+        and "Stand-in reply for testing. No model wrote this." in other
+        and "Input tokens reported by the provider:" in other
+        and "Attempts used:" in other
+    )
+    return ok, "changed kept the answer and omitted What happened"
+
+
+def check_w2():
+    import guided.checks as checks
+
+    session = tempfile.mkdtemp(prefix="part6-w2-")
+    _arm(session, "")
+    shown = []
+    real_md = checks.show_markdown
+    real_plain = checks.show_plain
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    checks.show_plain = lambda text, box=shown: box.append(text)
+    try:
+        checks.checkpoint(2, "A small library.")
+        none = "\n".join(shown)
+        shown.clear()
+        _write_json(session, REQUEST_NAME, [_live_record(1, "ok", label="one passage")])
+        checks.checkpoint(2, "A small library.")
+        one = "\n".join(shown)
+        shown.clear()
+        _write_json(
+            session,
+            REQUEST_NAME,
+            [
+                _live_record(1, "ok", label="one passage"),
+                _live_record(2, "ok", label="whole library"),
+            ],
+        )
+        checks.checkpoint(2, "A small library.")
+        both = "\n".join(shown)
+    finally:
+        checks.show_markdown = real_md
+        checks.show_plain = real_plain
+    ok = (
+        checks._STOP2_OPEN in none
+        and checks._STOP2_SENT not in none
+        and checks._STOP2_OPEN in one
+        and checks._STOP2_SENT not in one
+        and checks._STOP2_SENT in both
+        and "comparing the answers is still open" not in both
+    )
+    return ok, "second form with no answer; first form with both"
+
+
+def _reader_sentence(line):
+    start = line.find("**")
+    return line[start:].strip() if start >= 0 else ""
+
+
+def check_n1(reader_path, reader_cells):
+    import guided.checks as checks
+    import guided.live as live
+
+    digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
+    if digest != READER_V2_SHA:
+        return False, "reader hash " + digest
+    notebook = load_nb()
+    if len(notebook.cells) != len(reader_cells):
+        return False, "cells " + str(len(notebook.cells))
+    for index, (cell, (kind, source)) in enumerate(zip(notebook.cells, reader_cells), start=1):
+        expected = "markdown" if kind == "MD" else "code"
+        if cell.cell_type != expected or cell_text(cell) != source:
+            return False, "cell " + str(index)
+        if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+            return False, "outputs in cell " + str(index)
+    reader = Path(reader_path).read_text(encoding="utf-8")
+    wanted = {}
+    for line in reader.splitlines():
+        if line.startswith("[PRINTS] **What happened.** The model received the instruction"):
+            wanted["one"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS] **What happened.** This time"):
+            wanted["whole"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS, when both prompts"):
+            wanted["sent"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS, otherwise] **Stop point 2.**"):
+            wanted["open"] = _reader_sentence(line)
+    ok = (
+        wanted.get("one") == live._WHAT["one passage"]
+        and wanted.get("whole") == live._WHAT["whole library"]
+        and wanted.get("sent") == checks._STOP2_SENT
+        and wanted.get("open") == checks._STOP2_OPEN
+    )
+    return ok, "cells and four printed texts"
+
+
 def _checklist():
     by_name = {item[1]: item[2] for item in RESULTS}
     def has(*names):
@@ -1955,16 +2567,16 @@ def _checklist():
         ("2", has("notebook equals reader copy")),
         ("3", has("reference run local", "reference run simulated colab", "rerun")),
         ("4", has("part 2 after part 0 stops; after part 1 it finishes")),
-        ("5", True),
+        ("5", None),
         ("6", has("passage, sizes and prompts")),
         ("7", has("stops shown once", "restart")),
         ("8", has("isolation")),
         ("9", has("request cap", "unknown is reported and keeps its attempt")),
         ("10", has("zero requests in parts 0 and 1", "credential protection")),
         ("11", has("truthful labels")),
-        ("12", True),
+        ("12", None),
         ("13", has("header logo")),
-        ("14", True),
+        ("14", None),
         ("15", has("feedback once, before the copyright", "show_details is this session and ends with the contact line")),
         ("16", has("header logo")),
         ("17", has(
@@ -1984,6 +2596,10 @@ def _checklist():
     ]
     print("CHECKLIST", flush=True)
     for number, ok in lines:
+        # Lines 5, 12 and 14 are read by a person. They are not a code pass.
+        if ok is None:
+            print(number + " by review", flush=True)
+            continue
         print(number + " " + ("pass" if ok else "fail"), flush=True)
 
 

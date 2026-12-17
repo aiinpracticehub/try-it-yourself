@@ -17,6 +17,15 @@ from guided.setup import (
 # A gap longer than this, between two logged moments, is left out of the estimate.
 _BREAK_SECONDS = 15 * 60
 _LIVE_LABELS = ("one passage", "whole library")
+_STOP2_SENT = (
+    "**Stop point 2.** You have finished. You sent the same question to the same model "
+    "two ways, and worked out how each grows with the questions and with the library."
+)
+_STOP2_OPEN = (
+    "**Stop point 2.** You have finished. You built two prompts for the same question "
+    "and worked out how each grows with the questions and with the library. At least one "
+    "of the two answers was not received, so comparing the answers is still open."
+)
 
 
 def checkpoint(n: int, sentence: str) -> None:
@@ -45,11 +54,12 @@ def checkpoint(n: int, sentence: str) -> None:
         "RAG fits better as the library grows, when it changes often, or when answers must "
         "show their sources."
     )
+    # The first form is only true once both prompts have an answer.
+    sentence = _STOP2_SENT if _prompts_answered() else _STOP2_OPEN
     show_markdown(
         '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
-        "**Stop point 2.** You have finished. You sent the same question to the same model "
-        "two ways, and worked out how each grows with the questions and with the library."
-        "\n\n</div>"
+        + sentence
+        + "\n\n</div>"
     )
 
 
@@ -191,20 +201,59 @@ def _shown_once(events):
     return len(seen) + unlabeled
 
 
-def _opening(live_n, shown_m, stand_n, viewed):
-    if live_n:
-        return "You received " + str(live_n) + " live answer(s) in this session."
-    if shown_m:
-        return (
-            "No model call was made in this session. "
-            + str(shown_m)
-            + " stored answer(s) were shown again."
+def _stored_sentence(count):
+    if count == 1:
+        return "1 stored answer was shown again."
+    return str(count) + " stored answers were shown again."
+
+
+def _opening(live_n, sent_n, shown_n, stand_n, viewed):
+    """One sentence for what this session did with a model.
+
+    L is live answers received, A is live requests sent, S is stored
+    answers shown again. A request that was sent is never described as
+    no call.
+    """
+    if live_n >= 1:
+        noun = "live answer" if live_n == 1 else "live answers"
+        line = "You received " + str(live_n) + " " + noun + " in this session."
+        other = sent_n - live_n
+        if other >= 1:
+            noun = "other request" if other == 1 else "other requests"
+            line += " For " + str(other) + " " + noun + ", no answer was received."
+        return line
+    if sent_n >= 1:
+        noun = "request" if sent_n == 1 else "requests"
+        line = (
+            "You sent "
+            + str(sent_n)
+            + " "
+            + noun
+            + " to a model in this session, and no answer was received."
         )
-    if stand_n:
-        return "You saw " + str(stand_n) + " stand-in answer(s). No live model call was made."
+        if shown_n >= 1:
+            line += " " + _stored_sentence(shown_n)
+        return line
+    if shown_n >= 1:
+        return "No model call was made in this session. " + _stored_sentence(shown_n)
+    if stand_n >= 1:
+        noun = "stand-in answer" if stand_n == 1 else "stand-in answers"
+        return "You saw " + str(stand_n) + " " + noun + ". No live model call was made."
     if viewed:
         return "You viewed a recorded run. No model call was made from this notebook."
     return "You did not call a model. The search ran on this machine."
+
+
+def _prompts_answered():
+    """True when both prompts have an answer, received or shown again, in any session."""
+    labels = set()
+    for item in settle_unknown():
+        if item.get("outcome") == "ok" and item.get("label") in _LIVE_LABELS:
+            labels.add(item.get("label"))
+    for event in read_events():
+        if event.get("event") == "shown_again" and event.get("label") in _LIVE_LABELS:
+            labels.add(event.get("label"))
+    return set(_LIVE_LABELS) <= labels
 
 
 def _active_line(start, end, events):
@@ -244,7 +293,10 @@ def finish() -> None:
     else:
         level = "Not yet at Prompts built"
     viewed = any(event.get("event") == "recorded_run_viewed" for event in ours)
-    opening = _opening(len(this_live), shown_n, len(this_stand), viewed)
+    this_sent = [
+        item for item in requests if item.get("kind") == "live" and item.get("session") == session
+    ]
+    opening = _opening(len(this_live), len(this_sent), shown_n, len(this_stand), viewed)
     setups = [event for event in ours if event.get("event") == "setup"]
     start = _parse(setups[0]["time"]) if setups else None
     now = datetime.now()
