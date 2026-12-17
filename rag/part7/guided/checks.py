@@ -46,10 +46,13 @@ _STOP_1 = (
 _COMPARE_2 = (
     "Compare with your sentence: an average says that something changed, not what. In Step 1.4, "
     "75% looked acceptable, and only the row for Q1 showed a chunk ranked 25th, far outside the "
-    "cutoff. In Step 2.1, the rows showed which two questions broke, that they broke because no "
-    "chunk held their full answer any more, and that the question being fixed was still outside "
-    "the top 10. The rows tell you what kind of miss you have and what to fix next. The average "
-    "only tells you whether to look."
+    "cutoff. In Step 2.1, the rows showed which two questions missed and that the question being "
+    "fixed was still outside the top 10. The two misses were not alike. Q3 lost a fact that no "
+    "chunk holds whole any more. Q2's steps were split over two chunks that both stayed in the "
+    "top 3, so a model would still receive them. This measure counts both as misses, because it "
+    "asks for one complete chunk, and whether a split answer is good enough is a question for "
+    "answer evaluation. The rows tell you what kind of miss you have and what to fix next. The "
+    "average only tells you whether to look."
 )
 _STOP_2 = (
     "**Stop point 2.** You have finished. You measured three chunking settings with the same "

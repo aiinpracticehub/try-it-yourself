@@ -19,10 +19,10 @@ WHAT_13 = (
 )
 WHAT_21 = (
     "**What happened.** The chunk for Q1 rose from 25th to 15th, still outside the top 10: "
-    "a ranking miss, as before. Q2 and Q3 now miss for the other reason: the fixed cuts fall "
-    "inside the pairing steps and inside the changelog entry, so no single chunk holds either "
-    "full answer, and no search or reranker could return one. Recall at 3 fell from 75% to 25%, "
-    "and only the rows and the line **Full answer in one chunk** say which misses are which."
+    "a ranking miss, as before. Q2 and Q3 now miss for the other reason, and not equally: "
+    "the cuts split Q2's pairing steps over two chunks, both still in the top 3, and cut "
+    "one of Q3's facts so that no chunk holds it whole. Recall at 3 fell from 75% to 25%, "
+    "and the number alone says none of this."
 )
 WHAT_22 = (
     "**What happened.** Every question has a complete chunk again, and each one is in the top 3: "

@@ -10,6 +10,7 @@ import argparse
 import ast
 import base64
 import copy
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -28,7 +29,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 NOTEBOOK = ROOT / "part7_guided.ipynb"
-KERNEL = "part7verify"
+KERNEL = "python3"
+
+
+class KernelStartError(Exception):
+    """The notebook kernel did not start. The message is one line."""
 CELL = re.compile(r"^\*\*\[(MD|CODE)\] Cell (\d+)\*\*$")
 ENDS = ("[OUTPUT", "[PRINTS", "[STOPS", "[NOTE]", "**Expected")
 SOURCE = "9414fbb73268202b47728687d9c79fa15093ed79"
@@ -241,7 +246,7 @@ def shift(indexes):
     return [index + 1 for index in indexes]
 
 
-def kernel_client(notebook):
+def kernel_client(notebook, allow_errors=True):
     from nbclient import NotebookClient
 
     os.environ["PYTHONUTF8"] = "1"
@@ -250,8 +255,37 @@ def kernel_client(notebook):
         timeout=1200,
         kernel_name=KERNEL,
         resources={"metadata": {"path": str(ROOT)}},
-        allow_errors=True,
+        allow_errors=allow_errors,
     )
+
+
+@contextmanager
+def open_kernel(client):
+    """Start the kernel. A failure becomes one line and does not leak a traceback."""
+    manager = client.setup_kernel()
+    try:
+        started = manager.__enter__()
+    except Exception as exc:
+        message = " ".join(str(exc).split()) or "the notebook kernel did not start"
+        raise KernelStartError(message) from None
+    try:
+        yield started
+    finally:
+        manager.__exit__(*sys.exc_info())
+
+
+def guard_kernel(fn):
+    """Record one line when the kernel cannot start, then let the suite continue."""
+
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except KernelStartError as exc:
+            record(fn.__name__, False, str(exc))
+            return None
+
+    wrapped.__name__ = fn.__name__
+    return wrapped
 
 
 def execute(notebook, session, repeats=1, stop_on_error=False):
@@ -260,7 +294,7 @@ def execute(notebook, session, repeats=1, stop_on_error=False):
     os.environ["PYTHONUTF8"] = "1"
     client = kernel_client(notebook)
     try:
-        with client.setup_kernel():
+        with open_kernel(client):
             for _ in range(repeats):
                 for index, cell in enumerate(notebook.cells):
                     client.execute_cell(cell, index)
@@ -277,27 +311,20 @@ def execute_indexes(notebook, session, indexes):
     os.environ["PART7_GUIDED_SESSION_DIR"] = session
     os.environ["PYTHONUTF8"] = "1"
     client = kernel_client(notebook)
-    with client.setup_kernel():
+    with open_kernel(client):
         for index in indexes:
             client.execute_cell(notebook.cells[index], index)
     return notebook
 
 
 def run_until_stop(notebook, session):
-    from nbclient import NotebookClient
     from nbclient.exceptions import CellExecutionError
 
     os.environ["PART7_GUIDED_SESSION_DIR"] = session
     os.environ["PYTHONUTF8"] = "1"
-    client = NotebookClient(
-        notebook,
-        timeout=1200,
-        kernel_name=KERNEL,
-        resources={"metadata": {"path": str(ROOT)}},
-        allow_errors=False,
-    )
+    client = kernel_client(notebook, allow_errors=False)
     stopped = None
-    with client.setup_kernel():
+    with open_kernel(client):
         for index, cell in enumerate(notebook.cells):
             try:
                 client.execute_cell(cell, index)
@@ -491,6 +518,27 @@ def probe_source():
                             label_text(_text, _question["accepted_sets"]),
                             _hit["id"],
                         )
+            _q2 = next(item for item in questions if item["id"] == "Q2")
+            _q3 = next(item for item in questions if item["id"] == "Q3")
+            _top = search(index_b, _q2["text"], top_k=3)
+            _top_text = hit_texts(index_b, texts, _top)
+            print("E10_TOP", " ".join("%s:%s" % (hit["id"], hit["rank"]) for hit in _top))
+            _holders = []
+            for _fact in _q2["accepted_sets"][0]:
+                _where = [hit["id"] for hit, chunk in zip(_top, _top_text) if _fact in chunk]
+                _holders.append("|".join(_where) if _where else "MISSING")
+            print("E10_Q2", len(_q2["accepted_sets"][0]), " ".join(_holders))
+            print("E10_Q2_LABEL", label_text("\\n".join(_top_text), _q2["accepted_sets"]))
+            _all = search(index_b, _q3["text"], top_k=len(index_b["records"]))
+            _all_text = hit_texts(index_b, texts, _all)
+            _missing = [
+                fact
+                for fact in _q3["accepted_sets"][0]
+                if not any(fact in chunk for chunk in _all_text)
+            ]
+            print("E10_Q3_MISSING", len(_missing))
+            for _fact in _missing:
+                print("E10_Q3_FACT", _fact)
             print("HOSTS", "|".join(sorted(_hosts)))
             import sys as _sys
             print(
@@ -516,7 +564,7 @@ def run_reference(session):
     groups = [shift(list(ranges[0])), shift(list(ranges[1])), shift(list(ranges[2]))]
     probe = new_code(probe_source() + "\n")
     times = []
-    with client.setup_kernel():
+    with open_kernel(client):
         client.execute_cell(notebook.cells[0], 0)
         for indexes in groups:
             started = time.perf_counter()
@@ -592,6 +640,17 @@ def session_probes(client, notebook):
         "empty_eval": output_text(empty_eval),
         "step": output_text(step),
     }
+
+
+def hosts_in_probe(text):
+    """Hosts after the HOSTS label. An empty list is a real empty list, not the word HOSTS."""
+    line = line_value(text, "HOSTS")
+    if not line.startswith("HOSTS"):
+        return []
+    rest = line[len("HOSTS") :].strip()
+    if not rest:
+        return []
+    return [host for host in rest.split("|") if host]
 
 
 def host_allowed(host):
@@ -724,9 +783,14 @@ def check_reference(notebook, first, second, probes):
     ]
     absent = [item for item in needed if item not in text]
     record("reference run shows the session and the stop points", not absent, " | ".join(absent))
-    hosts = line_value(first, "HOSTS").split(" ", 1)[-1]
-    bad_hosts = [host for host in hosts.split("|") if host and not host_allowed(host)]
-    record("no host other than GitHub, Hugging Face, and the package index", not bad_hosts, hosts)
+    bad_hosts = [host for host in hosts_in_probe(first) if not host_allowed(host)]
+    empty_ok = hosts_in_probe("HOSTS") == [] and hosts_in_probe("HOSTS ") == []
+    blocked = hosts_in_probe("HOSTS evil.example")
+    record(
+        "no host other than GitHub, Hugging Face, and the package index",
+        not bad_hosts and empty_ok and blocked == ["evil.example"],
+        " ".join(bad_hosts),
+    )
     keys = key_scan()
     record(
         "E6 no key read and no model import",
@@ -762,6 +826,72 @@ def recorded_agreement():
     return problems
 
 
+def check_e10(probe):
+    """The fixed 500 setting splits Q2 across two top chunks and cuts one Q3 fact."""
+    top = line_value(probe, "E10_TOP")
+    counted = line_value(probe, "E10_Q2")
+    label = line_value(probe, "E10_Q2_LABEL")
+    missing = line_value(probe, "E10_Q3_MISSING")
+    facts = [line for line in probe.splitlines() if line.startswith("E10_Q3_FACT ")]
+    tokens = counted[len("E10_Q2") :].split()
+    holders = tokens[1:]
+    used = set()
+    for token in holders:
+        used.update(part for part in token.split("|") if part)
+    ok = (
+        "troubleshooting-guide#2:1" in top
+        and "troubleshooting-guide#1:3" in top
+        and tokens[:1] == ["5"]
+        and len(holders) == 5
+        and "MISSING" not in holders
+        and used == {"troubleshooting-guide#2", "troubleshooting-guide#1"}
+        and label == "E10_Q2_LABEL all"
+        and missing == "E10_Q3_MISSING 1"
+    )
+    detail = "\n".join([top, counted, label, missing, *facts])
+    if not ok:
+        print(
+            "STOP AND REPORT: the fixed 500 setting does not match the strict measure.",
+            flush=True,
+        )
+        print(detail, flush=True)
+    record(
+        "E10 fixed 500 splits Q2 across two top chunks and cuts one Q3 fact",
+        ok,
+        "" if ok else detail,
+    )
+
+
+def check_e11():
+    """Reader copy equality for the notebook is check 2. These two texts must match it too."""
+    whats = [item for item in PRINTS if item.startswith("**What happened.**")]
+    compares = [item for item in PRINTS if item.startswith("Compare with your sentence:")]
+    from guided.checks import _COMPARE_2
+    from guided.show import WHAT_21
+
+    notebook_ok = any(name.startswith("2 ") and passed for name, passed, _detail in RESULTS)
+    texts_ok = (
+        len(whats) == 3
+        and len(compares) == 2
+        and WHAT_21 == whats[1]
+        and _COMPARE_2 == compares[1]
+    )
+    record(
+        "E11 notebook matches reader copy v3 and the two printed texts match it",
+        notebook_ok and texts_ok,
+        "" if texts_ok else "printed text differs from the reader copy",
+    )
+
+
+def check_k1():
+    text = Path(__file__).read_text(encoding="utf-8")
+    named = set(re.findall(r'kernel_name\s*=\s*["\']([^"\']+)["\']', text))
+    named.update(re.findall(r'KERNEL\s*=\s*["\']([^"\']+)["\']', text))
+    extra = sorted(name for name in named if name != "python3")
+    record("K1 the only kernel name is python3", named == {"python3"} and not extra, " ".join(extra))
+
+
+@guard_kernel
 def check_colab():
     session = tempfile.mkdtemp(prefix="part7-colab-")
     notebook = prepare(session, "colab")
@@ -775,6 +905,7 @@ def check_colab():
         record("15 simulated Colab run", False, str(exc))
 
 
+@guard_kernel
 def check_restart():
     session = tempfile.mkdtemp(prefix="part7-restart-")
     notebook = prepare(session, "colab", numpy_version="2.4.6", fills=False)
@@ -791,6 +922,7 @@ def check_restart():
     record("16 restart stop", not problems and not later, " ".join(problems))
 
 
+@guard_kernel
 def check_parts():
     session = tempfile.mkdtemp(prefix="part7-stop1-")
     notebook = prepare(session, "local", skip=('hidden = ""',))
@@ -895,6 +1027,7 @@ def tiny(source, session):
     return notebook, stopped, output_text(notebook.cells[1])
 
 
+@guard_kernel
 def check_fast_stops():
     notes = []
     cases = [
@@ -1227,6 +1360,7 @@ def part0_source():
     )
 
 
+@guard_kernel
 def check_prepared():
     # S5. A 20-minute gap before stop point 2, adopted by a fresh kernel.
     base = datetime.now().replace(microsecond=0)
@@ -1397,6 +1531,7 @@ def check_prepared():
     record("S10 show_details ignores an earlier session", details_ok, shown)
 
 
+@guard_kernel
 def check_live_restart():
     """The notebook's own restart_needed event continues the session."""
     session = tempfile.mkdtemp(prefix="part7-live-restart-")
@@ -1591,8 +1726,21 @@ def main():
         PRINTS.append(text)
     before = notebook_hash()
     rules_before = hashlib.sha256(RULES.read_bytes()).hexdigest() if RULES.exists() else ""
+    jupyter_data = tempfile.mkdtemp(prefix="part7-jupyter-data-")
+    jupyter_path = tempfile.mkdtemp(prefix="part7-jupyter-path-")
+    os.environ["JUPYTER_DATA_DIR"] = jupyter_data
+    os.environ["JUPYTER_PATH"] = jupyter_path
     check_bare()
     check_notebook(reader_cells)
+    check_e11()
+    check_k1()
+    record(
+        "K2 only the environment kernel is visible",
+        os.environ.get("JUPYTER_DATA_DIR") == jupyter_data
+        and os.environ.get("JUPYTER_PATH") == jupyter_path
+        and os.listdir(jupyter_data) == []
+        and os.listdir(jupyter_path) == [],
+    )
     check_messages()
     if not RESULTS[0][1] or not RESULTS[1][1]:
         sys.exit(1)
@@ -1602,8 +1750,12 @@ def main():
     probes = None
     try:
         local, first, second, probes, times = run_reference(session)
-    except Exception as exc:
+    except KernelStartError as exc:
         record("3 local run, twice in one kernel", False, str(exc))
+        first = second = ""
+        times = []
+    except Exception as exc:
+        record("3 local run, twice in one kernel", False, " ".join(str(exc).split()) or "the notebook run failed")
         first = second = ""
         times = []
     else:
@@ -1612,6 +1764,7 @@ def main():
             flush=True,
         )
         check_reference(local, first, second, probes)
+        check_e10(first)
         problems = recorded_agreement()
         record("E8 agrees with the recorded top three", not problems, " ".join(problems))
         check_s1(probes)
