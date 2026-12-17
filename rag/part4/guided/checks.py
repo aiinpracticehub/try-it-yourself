@@ -70,7 +70,7 @@ def checkpoint(n: int, sentence: str) -> None:
         return
     if n == 2:
         show_markdown(
-            "Compare with your sentence: combining helps when both searches return the chunk, even if one ranks it low. A chunk that only one search returns can be passed by chunks that both return. Before adopting it, run a set of questions through the old setup and the new one, and count how often the chunk each question needs is in the top 3."
+            "Compare with your sentence: combining helps when both searches return the chunk, even if one ranks it low. A chunk that only one search returns can be passed by chunks that both return, whatever the reason they matched. Here the keyword list for the money-back question was noise: its chunks matched \"can\", \"get\" or \"back\". Leave the one word \"can\" out of the keyword search and the refund rule stays third. So the failure is real for this search as built, and a better keyword list would have avoided it. Before adopting a combined search, run a set of questions through the old setup and the new one, and count how often the chunk each question needs is in the top 3."
         )
         _stop_block(
             "**Stop point 2.** You have finished. You ran two searches on the same documents, saw each miss a chunk the other found, and combined them: that fixed one question and broke the other. Two questions are an illustration, not a measurement."
@@ -105,12 +105,20 @@ def _h_mm(seconds: int) -> str:
 
 
 def _breaks(events, start: str, end: str):
-    """Count and total seconds of gaps longer than 15 minutes inside the span."""
+    """Count and total seconds of gaps longer than 15 minutes inside the span.
+
+    end may be the moment finish() runs, which is not logged until after the
+    summary is shown. That trailing span is a gap like any other, so the first
+    call and a second call a moment later leave out the same break.
+    """
     window = [event for event in events if start <= event.get("time", "") <= end]
+    stamps = [event["time"] for event in window]
+    if stamps and end > stamps[-1]:
+        stamps.append(end)
     total = 0
     count = 0
-    for left, right in zip(window, window[1:]):
-        gap = _seconds(left["time"], right["time"])
+    for left, right in zip(stamps, stamps[1:]):
+        gap = _seconds(left, right)
         if gap > _BREAK_SECONDS:
             total += gap
             count += 1

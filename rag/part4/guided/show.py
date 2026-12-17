@@ -15,8 +15,8 @@ _RECORDED = {
 _WHAT_HAPPENED = {
     "1.4": "**What happened.** The semantic search ranked the refund rule second. The keyword search did not return it at all: the chunk says \"Refunds\", the customer said \"money back\", and the chunk contains none of the question's words. Its top two chunks are there only because they contain \"can\" and \"back\".",
     "1.5": "**What happened.** The keyword search ranked the chunk first, because it contains \"SB-300\", a rare word that counts for a lot. The semantic search ranked it fourth, behind three other warranty chunks: they are all about the warranty, and a product name is a small part of a chunk's meaning. Fourth is a near miss, but a prompt that keeps three chunks would not include it.",
-    "2.2": "**What happened.** The chunk is first. Both searches returned it, the keyword search in first place and the semantic search in fourth, so it collected an amount from each list. Step 2.3 checks the other question.",
-    "2.3": "**What happened.** The refund rule fell from second to fifth, so a prompt that keeps three chunks would not include it. Only the semantic search returned it, so it collected one amount. Two chunks that both searches returned collected two and moved to the top, and the keyword search's first chunk now ranks above it too.",
+    "2.2": "**What happened.** The chunk is first, by a small margin. Both searches returned it, the keyword search in first place and the semantic search in fourth, so it collected an amount from each list. Step 2.3 checks the other question.",
+    "2.3": "**What happened.** The refund rule fell from second to fifth, so a prompt that keeps three chunks would not include it. Only the semantic search returned it, so it collected one amount, while two chunks that both searches returned collected two and moved to the top. Those two were on the keyword list only because they contain \"get\" or \"can\": combining sees positions, not the reason for a match.",
 }
 
 _NONE = "No chunk contains the fact."

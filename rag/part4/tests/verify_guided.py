@@ -508,6 +508,28 @@ def stats_source():
             _raw = chunk_by_id[_cid][:70].replace(chr(13) + chr(10), " ").replace(chr(10), " ").replace(chr(13), " ")
             _previews[_cid] = _raw
         print("PREVIEWS", repr(_previews))
+        _question_words = set(words(question_a))
+        def _shared(chunk_id):
+            return sorted(_question_words & set(words(chunk_by_id[chunk_id])))
+        print("SHARE_5", _shared("return-policy#5"))
+        print("SHARE_2", _shared("return-policy#2"))
+        print("KW_SHARES", {cid: _shared(cid) for cid, _score in results_a["Keyword"]})
+        def keyword_without_can(question, top_k=10):
+            # Copy of the notebook's keyword_search. "can" is left out of the question.
+            chunk_words = [set(words(text)) for text in chunk_texts]
+            scores = []
+            question_words = set(words(question)) - {"can"}
+            for chunk in chunk_words:
+                score = 0.0
+                for word in question_words:
+                    if word in chunk:
+                        chunks_with_word = sum(word in other for other in chunk_words)
+                        score += math.log(len(chunk_words) / chunks_with_word)
+                scores.append(score)
+            order = sorted(range(len(scores)), key=lambda i: -scores[i])
+            return [(chunk_ids[i], scores[i]) for i in order if scores[i] > 0][:top_k]
+        _without_can = combine(results_a["Semantic"], keyword_without_can(question_a))
+        print("E9_IDS", [cid for cid, _score in _without_can])
         print("SENT_NOTHING", "generation" not in sys.modules and "openai" not in sys.modules and "dotenv" not in sys.modules)
         print("HOSTS", "|".join(sorted(_hosts)))
         """
@@ -789,7 +811,9 @@ def check_reference(notebook, first, second, reader_text):
     cell_a = output_text(notebook.cells[find_source(notebook, 'question_a = "Can I get my money back?"')])
     cell_b = output_text(notebook.cells[find_source(notebook, 'question_b = "What is the SB-300 warranty?"')])
     cell_b2 = output_text(notebook.cells[find_source(notebook, 'results_b["Combined"]')])
-    cell_a2 = output_text(notebook.cells[find_source(notebook, 'results_a["Combined"]')])
+    cell_a2 = output_text(
+        notebook.cells[find_source(notebook, 'show_results(results_a, chunk_by_id, fact_a, step="2.3")')]
+    )
     shown = {
         "SEM_A": rank_rows(sections(cell_a).get("Semantic", "")),
         "KW_A": rank_rows(sections(cell_a).get("Keyword", "")),
@@ -893,7 +917,9 @@ def check_what(notebook, probes, reader_text):
     cell_14 = output_text(notebook.cells[find_source(notebook, 'question_a = "Can I get my money back?"')])
     cell_15 = output_text(notebook.cells[find_source(notebook, 'question_b = "What is the SB-300 warranty?"')])
     cell_22 = output_text(notebook.cells[find_source(notebook, 'results_b["Combined"]')])
-    cell_23 = output_text(notebook.cells[find_source(notebook, 'results_a["Combined"]')])
+    cell_23 = output_text(
+        notebook.cells[find_source(notebook, 'show_results(results_a, chunk_by_id, fact_a, step="2.3")')]
+    )
     placed = (
         happened[0] in cell_14
         and happened[0] not in cell_15
@@ -904,7 +930,9 @@ def check_what(notebook, probes, reader_text):
         and happened[3] in cell_23
         and happened[3] not in cell_22
     )
-    step23 = cell_text(notebook.cells[find_source(notebook, 'results_a["Combined"]')])
+    step23 = cell_text(
+        notebook.cells[find_source(notebook, 'show_results(results_a, chunk_by_id, fact_a, step="2.3")')]
+    )
     no_prediction = 'show_results(results_a, chunk_by_id, fact_a, step="2.3")' in step23
     e7 = probes.get("e7", "")
     quiet = isinstance(e7, str) and "What happened" not in e7 and "| Rank |" in e7
@@ -1339,6 +1367,173 @@ def check_restart_window():
     record("S4", "restart 31 minutes later starts a new session", ok, text)
 
 
+def check_word_evidence(first):
+    """E8 and E9 use the notebook's words, searches, and combine."""
+    if not isinstance(first, str):
+        record("E8", "keyword matches are common words", False, "no run")
+        record("E9", "leaving out can keeps the refund rule third", False, "no run")
+        return
+    try:
+        share5 = parse_line(first, "SHARE_5")
+        share2 = parse_line(first, "SHARE_2")
+        shares = parse_line(first, "KW_SHARES")
+        ids = parse_line(first, "E9_IDS")
+    except Exception as exc:
+        record("E8", "keyword matches are common words", False, str(exc))
+        record("E9", "leaving out can keeps the refund rule third", False, str(exc))
+        return
+    allowed = {"can", "get", "back"}
+    only_common = (
+        share5 == ["get"]
+        and share2 == ["can"]
+        and len(shares) == 8
+        and all(set(found) <= allowed and found for found in shares.values())
+    )
+    record("E8", "keyword matches are common words", only_common, str(shares))
+    top = ids[:3]
+    fact_at = ids.index(FACT_A) + 1 if FACT_A in ids else None
+    kept = top == ["return-policy#5", "return-policy#3", "return-policy#4"] and fact_at == 3
+    detail = ""
+    if not kept:
+        detail = "combined without can:\n" + "\n".join(ids)
+        print("E9_STOP", detail, flush=True)
+    record("E9", "leaving out can keeps the refund rule third", kept, detail)
+
+
+def check_e10(reader_text, reader_cells):
+    notebook = load_nb()
+    same = len(notebook.cells) == len(reader_cells)
+    detail = []
+    if same:
+        for index, (cell, (kind, source)) in enumerate(zip(notebook.cells, reader_cells), 1):
+            expected = "markdown" if kind == "MD" else "code"
+            if cell.cell_type != expected or cell_text(cell) != source:
+                same = False
+                detail.append("cell " + str(index))
+                break
+            if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+                same = False
+                detail.append("outputs in cell " + str(index))
+                break
+    else:
+        detail.append("count")
+    import guided.checks as checks
+    import guided.show as show_module
+    from guided.setup import mark_for_tests
+
+    captured = []
+    previous = checks.show_markdown
+    checks.show_markdown = captured.append
+    session = tempfile.mkdtemp(prefix="part4-e10-")
+    os.environ["PART4_GUIDED_SESSION_DIR"] = session
+    checks.require_ready = lambda: None
+    mark_for_tests(True, True)
+    try:
+        checks.checkpoint(2, "measure it first")
+    finally:
+        checks.show_markdown = previous
+        mark_for_tests(False, False)
+    blob = "\n".join(captured) + "\n" + show_module._WHAT_HAPPENED["2.2"] + "\n" + show_module._WHAT_HAPPENED["2.3"]
+    wanted = [
+        line[len("[PRINTS] ") :]
+        for line in reader_text.splitlines()
+        if line.startswith("[PRINTS] **What happened.** The chunk is first")
+        or line.startswith("[PRINTS] **What happened.** The refund rule fell")
+        or line.startswith("[PRINTS] Compare with your sentence: combining helps")
+    ]
+    missing = [item for item in wanted if item not in blob]
+    record(
+        "E10",
+        "notebook and the three printed texts match reader copy v2",
+        same and len(wanted) == 3 and not missing,
+        " ".join(detail + missing),
+    )
+
+
+def pinned_finish(session, session_id, repeats=1):
+    calls = "finish()\n" * repeats
+    return run_code(
+        session,
+        "import guided.setup as setup\n"
+        "from guided.checks import finish\n"
+        "setup._session_id = %r\n" % session_id
+        + calls,
+    )
+
+
+def active_lines(text):
+    return [line.strip() for line in text.splitlines() if "Estimated active learning time:" in line]
+
+
+def check_finish_idle():
+    """T1 and T2: idle time before finish() is a gap. T3: an earlier long gap still is."""
+    now = datetime.now().replace(microsecond=0)
+    session = tempfile.mkdtemp(prefix="part4-t1-")
+    session_id = "idle-long"
+    setup = now - timedelta(minutes=140)
+    write_log(
+        session,
+        [
+            {"event": "setup", "time": iso(setup), "session_id": session_id},
+            {"event": "ready", "time": iso(setup + timedelta(minutes=1)), "session_id": session_id},
+            {"event": "stop_point", "time": iso(setup + timedelta(minutes=9)), "session_id": session_id, "number": 1, "sentence": "one"},
+            {"event": "stop_point", "time": iso(setup + timedelta(minutes=18)), "session_id": session_id, "number": 2, "sentence": "two"},
+        ],
+    )
+    text, errors = pinned_finish(session, session_id, repeats=2)
+    estimates = active_lines(text)
+    expected = "Estimated active learning time: 0:18 (1 break of 2:02 in total left out)"
+    stop_lines = [line.strip() for line in text.splitlines() if "Time to stop point 2:" in line]
+    record(
+        "T1",
+        "idle time before finish is left out on both calls",
+        not errors and estimates == [expected, expected] and len(set(stop_lines)) == 1,
+        text,
+    )
+
+    session = tempfile.mkdtemp(prefix="part4-t2-")
+    session_id = "idle-short"
+    setup = now - timedelta(minutes=28)
+    write_log(
+        session,
+        [
+            {"event": "setup", "time": iso(setup), "session_id": session_id},
+            {"event": "ready", "time": iso(setup + timedelta(minutes=1)), "session_id": session_id},
+            {"event": "stop_point", "time": iso(setup + timedelta(minutes=9)), "session_id": session_id, "number": 1, "sentence": "one"},
+            {"event": "stop_point", "time": iso(setup + timedelta(minutes=18)), "session_id": session_id, "number": 2, "sentence": "two"},
+        ],
+    )
+    text, errors = pinned_finish(session, session_id, repeats=1)
+    record(
+        "T2",
+        "ten minutes after stop point 2 leaves no break out",
+        not errors and active_lines(text) == ["Estimated active learning time: 0:28 (no break left out)"],
+        text,
+    )
+
+    session = tempfile.mkdtemp(prefix="part4-t3-")
+    session_id = "gap-still"
+    base = now - timedelta(minutes=25)
+    write_log(
+        session,
+        [
+            {"event": "setup", "time": iso(base), "session_id": session_id},
+            {"event": "ready", "time": iso(base + timedelta(minutes=1)), "session_id": session_id},
+            {"event": "stop_point", "time": iso(base + timedelta(minutes=2)), "session_id": session_id, "number": 1, "sentence": "one"},
+            {"event": "stop_point", "time": iso(base + timedelta(minutes=22)), "session_id": session_id, "number": 2, "sentence": "two"},
+        ],
+    )
+    text, errors = pinned_finish(session, session_id, repeats=1)
+    record(
+        "T3",
+        "a long gap between logged events is still left out",
+        not errors
+        and summary_field(text, "Time to stop point 2:") == "Time to stop point 2: 0:22 elapsed, estimated active 0:02"
+        and "1 break of 0:20 in total left out" in text,
+        text,
+    )
+
+
 def check_breaks():
     now = datetime.now().replace(microsecond=0)
     session = tempfile.mkdtemp(prefix="part4-s5-")
@@ -1770,7 +1965,8 @@ def main():
     check_bare()
     check_notebook(reader_cells)
     check_helper_texts(reader_text)
-    if not RESULTS[0][2] or not RESULTS[1][2] or not RESULTS[2][2]:
+    check_e10(reader_text, reader_cells)
+    if not RESULTS[0][2] or not RESULTS[1][2] or not RESULTS[2][2] or not RESULTS[3][2]:
         sys.exit(1)
     check_messages()
 
@@ -1781,8 +1977,10 @@ def main():
         local, passes, probes = run_reference(session)
     except Exception as exc:
         record(3, "reference run local", False, str(exc))
+        check_word_evidence(None)
     else:
         check_reference(local, passes[0], passes[1], reader_text)
+        check_word_evidence(passes[0] if passes else None)
         if local is not None and not failed_cells(local):
             check_what(local, probes, reader_text)
             check_s1_s8(probes)
@@ -1794,6 +1992,7 @@ def main():
     ambiguity_lines()
     check_second_session()
     check_restart_window()
+    check_finish_idle()
     check_breaks()
     check_details_sessions()
     check_scope(before_hash=before)
