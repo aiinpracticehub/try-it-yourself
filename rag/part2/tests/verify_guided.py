@@ -40,7 +40,9 @@ FEEDBACK = (
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
-EXPORTER = Path(r"C:\Important\try-it-yourself-guided-export\export_html.py")
+# One shared exporter for every exercise. Its path is the repository root,
+# so the same check runs on Windows, macOS and Ubuntu.
+EXPORTER = ROOT.parents[1] / "tools" / "export_html.py"
 RESULTS = []
 
 
