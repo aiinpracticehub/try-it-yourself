@@ -1415,6 +1415,44 @@ def check_details_sessions():
     record("S10", "show_details ends with the contact line and ignores an earlier session", ok, text)
 
 
+def committed_paths():
+    """Paths stored in HEAD. A checkout's line endings are not consulted."""
+    result = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        cwd=REPO,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    return [item.decode("utf-8") for item in result.stdout.split(b"\0") if item]
+
+
+def committed_blob(rel):
+    """Raw committed bytes. cat-file does not apply checkout conversion."""
+    result = subprocess.run(
+        ["git", "cat-file", "blob", "HEAD:" + rel],
+        cwd=REPO,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def history_root():
+    """The first commit in this branch. No other branch name is required."""
+    result = subprocess.run(
+        ["git", "rev-list", "--max-parents=0", "HEAD"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    roots = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or len(roots) != 1:
+        return None
+    return roots[0]
+
+
 def check_scope(before_hash):
     project = ROOT / ".source" / "rag-in-practice-samples"
     head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True)
@@ -1425,29 +1463,39 @@ def check_scope(before_hash):
         head.stdout.strip() == SOURCE and not status.stdout.strip(),
         (head.stdout + status.stdout + head.stderr).strip(),
     )
-    show = subprocess.run(["git", "show-ref", "--verify", "--quiet", "refs/heads/main"], cwd=REPO)
-    if show.returncode != 0:
-        record(25, "scope is rag/part4 and tools", True, "skipped: local branch main does not exist")
+    base = history_root()
+    diff = subprocess.run(
+        ["git", "diff", "--name-only", base or "HEAD", "HEAD"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    ) if base else None
+    state = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    bad = []
+    if base is None or diff is None or diff.returncode != 0:
+        bad.append("history root unavailable")
     else:
-        diff = subprocess.run(["git", "diff", "--name-only", "main...HEAD"], cwd=REPO, capture_output=True, text=True)
-        state = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=all"],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-        )
-        bad = []
         for path in diff.stdout.splitlines():
             name = path.replace(chr(92), "/")
             if name.startswith("rag/part4/") or name.startswith("tools/"):
                 continue
             bad.append(name)
-        for line in state.stdout.splitlines():
-            path = line.split(maxsplit=1)[-1].replace(chr(92), "/")
-            if path.startswith("rag/part4/") or path.startswith("tools/"):
-                continue
-            bad.append(line)
-        record(25, "scope is rag/part4 and tools", not bad and notebook_hash() == before_hash, "\n".join(bad))
+    for line in state.stdout.splitlines():
+        path = line.split(maxsplit=1)[-1].replace(chr(92), "/")
+        if path.startswith("rag/part4/") or path.startswith("tools/"):
+            continue
+        bad.append(line)
+    record(
+        25,
+        "scope is rag/part4 and tools",
+        not bad and notebook_hash() == before_hash,
+        "\n".join(bad),
+    )
     banned = []
     for path in (ROOT / "guided").glob("*.py"):
         text = path.read_text(encoding="utf-8")
@@ -1534,31 +1582,38 @@ def outside_notebook_guard():
 
 
 def check_portable():
+    """UTF-8 and LF are required of the committed blobs, not the checkout."""
     user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
     slash = chr(92)
     problems = []
-    skip = {".source", ".venv", ".session", "__pycache__"}
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or any(part in skip for part in path.parts):
+    paths = committed_paths()
+    if paths is None:
+        record("S13", "portable files under the exercise", False, "could not list HEAD")
+        return
+    for rel in paths:
+        data = committed_blob(rel)
+        if data is None:
+            problems.append(rel + " missing blob")
             continue
-        data = path.read_bytes()
         try:
             text = data.decode("utf-8")
         except UnicodeError:
-            problems.append(path.name + " encoding")
+            problems.append(rel + " encoding")
             continue
         if b"\r" in data:
-            problems.append(str(path.relative_to(ROOT)) + " cr")
+            problems.append(rel + " cr")
+        if not rel.startswith("rag/part4/"):
+            continue
         if user and re.search("(?<![A-Za-z0-9])" + re.escape(user) + "(?![A-Za-z0-9])", text):
-            problems.append(path.name + " user")
+            problems.append(rel + " user")
         if re.search("(?<![A-Za-z])[A-Za-z]:(?:" + slash + "|/)", text):
-            problems.append(path.name + " drive")
-        if path.name != "README.md":
+            problems.append(rel + " drive")
+        if not rel.endswith("/README.md"):
             for folder in ("rag", "part", "Users", "content", "Scripts", ".venv"):
                 if folder + slash in text or slash + folder in text:
-                    problems.append(path.name + " path")
+                    problems.append(rel + " path")
         if "\u2014" in text or "\u2013" in text:
-            problems.append(path.name + " dash")
+            problems.append(rel + " dash")
     record("S13", "portable files under the exercise", not problems, " ".join(problems))
 
 
