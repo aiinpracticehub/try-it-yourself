@@ -1599,37 +1599,112 @@ def check_portability():
     record("S13 portable files, UTF-8, LF in git", not problems, " | ".join(problems))
 
 
-def check_scope():
-    status = subprocess.run(
-        ["git", "status", "--porcelain", "--untracked-files=all"],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+def _git(args, text=True):
+    return subprocess.run(args, cwd=REPO, capture_output=True, text=text)
+
+
+def list_tracked_outside(part):
+    """Tracked paths need no history. Root license files are part of every exercise."""
+    listed = _git(["git", "ls-files", "-z"], text=False)
+    if listed.returncode != 0:
+        return None
+    prefix = "rag/part%d/" % part
+    allowed = {".gitignore", "LICENSE", "README.md"}
     bad = []
-    for line in status.stdout.splitlines():
-        path = line[3:].strip().replace("\\", "/")
+    for item in listed.stdout.split(b"\0"):
+        if not item:
+            continue
+        name = item.decode("utf-8").replace(chr(92), "/")
+        if name.startswith(prefix) or name.startswith("tools/") or name in allowed:
+            continue
+        bad.append(name)
+    return bad
+
+
+def list_history(part):
+    """Use local main when this checkout has it, otherwise origin/main.
+
+    A fresh clone of the pilot branch has no local main. No shared history
+    is a failed check, not a skip: a depth-1 clone would otherwise pass.
+    """
+    ref = None
+    for candidate in ("refs/heads/main", "refs/remotes/origin/main"):
+        found = _git(["git", "show-ref", "--verify", "--quiet", candidate])
+        if found.returncode == 0:
+            ref = candidate
+            break
+    if ref is None:
+        return None, None, None
+    base = _git(["git", "merge-base", ref, "HEAD"])
+    if base.returncode != 0 or not base.stdout.strip():
+        return None, None, None
+    diff = _git(["git", "diff", "--name-only", base.stdout.strip(), "HEAD"])
+    if diff.returncode != 0:
+        return ref, None, None
+    prefix = "rag/part%d/" % part
+    changed = []
+    bad = []
+    for line in diff.stdout.splitlines():
+        name = line.strip().replace(chr(92), "/")
+        if not name:
+            continue
+        changed.append(name)
+        if name.startswith(prefix) or name.startswith("tools/"):
+            continue
+        bad.append(name)
+    return ref, changed, bad
+
+
+def list_worktree_outside(part):
+    """Uncommitted and untracked paths. Ignored folders stay out of this list."""
+    state = _git(["git", "status", "--porcelain", "--untracked-files=all"])
+    if state.returncode != 0:
+        return None
+    prefix = "rag/part%d/" % part
+    bad = []
+    for line in state.stdout.splitlines():
+        if not line.strip():
+            continue
+        path = line.split(maxsplit=1)[-1].replace(chr(92), "/")
         if " -> " in path:
-            path = path.split(" -> ", 1)[1]
-        if path.startswith("rag/part7/") or path.startswith("tools/"):
+            path = path.split(" -> ", 1)[1].strip()
+        if path.startswith(prefix) or path.startswith("tools/"):
             continue
         bad.append(path)
-    main_ref = subprocess.run(["git", "rev-parse", "--verify", "main"], cwd=REPO, capture_output=True, text=True)
-    three = ""
-    if main_ref.returncode == 0:
-        diff = subprocess.run(
-            ["git", "diff", "--name-only", "main...HEAD"],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-        )
-        three = diff.stdout.strip()
-        for path in diff.stdout.splitlines():
-            if path and not (path.startswith("rag/part7/") or path.startswith("tools/")):
-                bad.append("history " + path)
-    else:
-        three = "skipped: local main is absent"
-    record("scope is rag/part7 and tools", not bad, (three + " " + " ".join(bad)).strip())
+    return bad
+
+
+def scope_report(part):
+    missing = (
+        "No main reference with shared history. Use a full clone "
+        "made with git clone --branch part%d-guided-pilot." % part
+    )
+    tracked = list_tracked_outside(part)
+    if tracked is None:
+        return False, "could not list tracked files"
+    ref, changed, history_bad = list_history(part)
+    if ref is None:
+        return False, missing
+    if changed is None:
+        return False, "could not list changes from the merge base"
+    work = list_worktree_outside(part)
+    if work is None:
+        return False, "could not read the working tree"
+    bad = []
+    for name in tracked + history_bad + work:
+        if name not in bad:
+            bad.append(name)
+    detail = "%s %d paths" % (ref, len(changed))
+    if bad:
+        detail = detail + "\n" + "\n".join(bad)
+    return not bad, detail
+
+
+def check_scope():
+    scope_ok, detail = scope_report(7)
+    passed = record("scope is rag/part7 and tools", scope_ok, "" if scope_ok else detail)
+    if passed:
+        print(detail, flush=True)
 
 
 def export_themes(notebook):
