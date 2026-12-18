@@ -1804,9 +1804,9 @@ def check_r5():
 def _wait_until_logged_second_passes(recorded):
     """Setup times are stored to the second. Wait so the next setup cannot share that second.
 
-    A fast runner can finish both Step 0.1 runs inside one second. Those equal
-    times would fail the distinct-timestamp check even when the start time was
-    kept. The check still requires the two times to differ.
+    Both Step 0.1 runs can finish inside one second. Those equal times would
+    fail the distinct-timestamp check even when the start time was kept.
+    The check still requires the two times to differ.
     """
     from datetime import datetime
 
