@@ -1801,6 +1801,22 @@ def check_r5():
     return _restart_continued(with_id, "R5 id", True) and _restart_continued(without_id, "R5 plain", False)
 
 
+def _wait_until_logged_second_passes(recorded):
+    """Setup times are stored to the second. Wait so the next setup cannot share that second.
+
+    A fast runner can finish both Step 0.1 runs inside one second. Those equal
+    times would fail the distinct-timestamp check even when the start time was
+    kept. The check still requires the two times to differ.
+    """
+    from datetime import datetime
+
+    deadline = time.monotonic() + 3
+    while datetime.now().isoformat(timespec="seconds") <= recorded:
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.05)
+
+
 def check_r6():
     """Running Step 0.1 again in the same kernel keeps the summary clock."""
     from nbclient import NotebookClient
@@ -1823,6 +1839,9 @@ def check_r6():
         for index in (0, get_i, install_i, finish_i):
             client.execute_cell(notebook.cells[index], index)
         first = output_text(notebook.cells[finish_i])
+        logged = json.loads((Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8"))
+        first_setup_time = next(event["time"] for event in logged if event.get("event") == "setup")
+        _wait_until_logged_second_passes(first_setup_time)
         client.execute_cell(notebook.cells[get_i], get_i)
         client.execute_cell(notebook.cells[finish_i], finish_i)
     second = output_text(notebook.cells[finish_i])
