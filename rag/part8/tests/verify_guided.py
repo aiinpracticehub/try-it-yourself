@@ -2171,6 +2171,470 @@ def save_executed(notebook):
     return path
 
 
+RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_PART = "rag/part8"
+RELEASE_TAG = "rag-v1.0"
+RELEASE_CLONE = "git clone --branch rag-v1.0 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_NOTE = (
+    'Git reports that the copy is in "detached HEAD" state. '
+    "That is expected: you have the fixed release rag-v1.0."
+)
+RELEASE_BASE = "f27973a0dc1ccc9b43f5a81e9677beb1a4bcf964"
+PROBLEM_LINE = "Stopped by a problem. The message above says how to fix it and what to run again."
+
+
+def _release_sh(*args, cwd=None):
+    done = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError((done.stderr or done.stdout or "command failed")[-400:])
+    return done.stdout.strip()
+
+
+def _cell3_without_fetch():
+    """The notebook's real Cell 3, with the final get_project() line left out."""
+    source = cell_text(load_nb().cells[2])
+    lines = source.splitlines()
+    if lines and lines[-1].startswith("get_project()"):
+        lines = lines[:-1]
+    return "\n".join(lines) + "\n"
+
+
+def _make_release_repo(root):
+    """A temporary repository from HEAD, tagged rag-v1.0 and served as a bundle."""
+    src = os.path.join(root, "src")
+    _release_sh("git", "clone", "-q", str(ROOT.parents[1]), src)
+    for key, value in (("user.email", "release-check@example.com"), ("user.name", "Release Check")):
+        _release_sh("git", "-C", src, "config", key, value)
+    _release_sh("git", "-C", src, "tag", "-a", RELEASE_TAG, "-m", "release")
+    helpers = _release_sh("git", "-C", src, "rev-parse", "HEAD:" + RELEASE_PART + "/guided")
+    readme = os.path.join(src, "rag/part8/README.md")
+    with open(readme, "a", encoding="utf-8") as handle:
+        handle.write("readme only\n")
+    _release_sh("git", "-C", src, "commit", "-qam", "readme only")
+    same_tree = _release_sh("git", "-C", src, "rev-parse", "HEAD")
+    init = os.path.join(src, "rag/part8/guided/__init__.py")
+    original = Path(init).read_text(encoding="utf-8")
+    Path(init).write_text(
+        "import os\n"
+        "open(os.environ['MARKER'], 'w').write('ran')\n"
+        + original,
+        encoding="utf-8",
+    )
+    _release_sh("git", "-C", src, "commit", "-qam", "different helper")
+    other_tree = _release_sh("git", "-C", src, "rev-parse", "HEAD")
+    _release_sh("git", "-C", src, "checkout", "-q", RELEASE_TAG)
+    branch = _release_sh("git", "-C", src, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+    branch = branch.splitlines()[0]
+    bundle = os.path.join(root, "release.bundle")
+    _release_sh("git", "-C", src, "bundle", "create", bundle, RELEASE_TAG, branch)
+    return src, bundle, helpers, same_tree, other_tree
+
+
+def _module_origin(module):
+    found = getattr(module, "__file__", None)
+    return os.path.dirname(os.path.realpath(found)) if found else None
+
+
+class _FailLsFiles:
+    """Stand-in subprocess that fails only for git ls-files."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def run(self, cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and any(part == "ls-files" for part in cmd):
+            class Result:
+                returncode = 1
+                stdout = ""
+                stderr = "ls-files failed"
+
+            return Result()
+        return self._real.run(cmd, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _run_release_cell(content, bundle, marker, preload_guided_from=None, fail_ls_files=False,
+                      preload_module=None, probe=None, rendered=None):
+    import types
+
+    content_fwd = str(content).replace("\\", "/")
+    code = _cell3_without_fetch().replace("/content/", content_fwd.rstrip("/") + "/")
+    cfg = os.path.join(content, "gitconfig")
+    bundle_fwd = str(bundle).replace("\\", "/")
+    Path(cfg).write_text(
+        '[url "' + bundle_fwd + '"]\n\tinsteadOf = ' + RELEASE_URL + "\n",
+        encoding="utf-8",
+    )
+    saved_env = {key: os.environ.get(key) for key in ("GIT_CONFIG_GLOBAL", "MARKER")}
+    os.environ["GIT_CONFIG_GLOBAL"] = cfg
+    os.environ["MARKER"] = marker
+    for name in [key for key in sys.modules if key == "guided" or key.startswith("guided.")]:
+        del sys.modules[name]
+    saved_path = list(sys.path)
+    saved_subprocess = sys.modules.get("subprocess")
+    sys.modules["google"] = types.ModuleType("google")
+    sys.modules["google.colab"] = types.ModuleType("google.colab")
+    shown = []
+    display_mod = types.ModuleType("IPython.display")
+    display_mod.Markdown = lambda text: text
+    display_mod.display = lambda text: shown.append(text)
+    sys.modules["IPython.display"] = display_mod
+    if fail_ls_files:
+        sys.modules["subprocess"] = _FailLsFiles(saved_subprocess)
+    if preload_guided_from:
+        sys.path.insert(0, preload_guided_from)
+        __import__("guided")
+        sys.path.remove(preload_guided_from)
+    if preload_module is not None:
+        sys.modules["guided"] = preload_module
+    outcome = "ok"
+    lines = []
+    try:
+        exec(compile(code, "cell3", "exec"), {"__name__": "__cell__"})
+        loaded = sys.modules.get("guided")
+        home = os.path.join(content, "try-it-yourself-" + RELEASE_TAG)
+        expected = os.path.realpath(os.path.join(home, RELEASE_PART, "guided"))
+        if loaded is None or _module_origin(loaded) != expected:
+            outcome = "guided-mismatch"
+    except Exception as exc:
+        outcome = type(exc).__name__
+        if hasattr(exc, "_render_traceback_"):
+            lines.extend(exc._render_traceback_())
+        if probe is not None:
+            probe.append(any(
+                item.replace("\\", "/").endswith("try-it-yourself-rag-v1.0/rag/part8")
+                for item in sys.path
+            ))
+    finally:
+        for name in list(sys.modules):
+            if name == "guided" or name.startswith("guided.") or name in ("google", "google.colab"):
+                del sys.modules[name]
+        sys.modules.pop("IPython.display", None)
+        if fail_ls_files:
+            if saved_subprocess is None:
+                sys.modules.pop("subprocess", None)
+            else:
+                sys.modules["subprocess"] = saved_subprocess
+        sys.path[:] = saved_path
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+    if rendered is not None:
+        rendered[:] = lines
+    kind = None
+    if shown:
+        text = shown[-1]
+        kind = (
+            "A" if "does not match" in text
+            else "B" if "already loaded" in text
+            else "C" if "could not reach" in text
+            else "?"
+        )
+    return outcome, kind, os.path.exists(marker)
+
+
+def _release_snapshot(path):
+    found = []
+    for folder, dirs, files in os.walk(path):
+        for name in files:
+            full = os.path.join(folder, name)
+            found.append((os.path.relpath(full, path), Path(full).read_bytes()))
+    return sorted(found)
+
+
+def _release_home(content):
+    return os.path.join(content, "try-it-yourself-" + RELEASE_TAG)
+
+
+def check_release_helpers():
+    source = cell_text(load_nb().cells[2])
+    match = re.search(r'^HELPERS = "([0-9a-f]{40})"$', source, re.M)
+    expected = _git(ROOT.parents[1], ["git", "rev-parse", "HEAD:rag/part8/guided"]).stdout.strip()
+    ok = bool(match) and match.group(1) == expected and bool(expected)
+    record("HELPERS", "HELPERS", ok, "" if ok else "cell " + (match.group(1) if match else "missing") + " git " + expected)
+
+
+def check_release_readme():
+    current = (ROOT / "README.md").read_text(encoding="utf-8").splitlines()
+    shown = _git(ROOT.parents[1], ["git", "show", RELEASE_BASE + ":rag/part8/README.md"])
+    if shown.returncode != 0:
+        record("README", "README", False, "could not read the README at f27973a")
+        return
+    old = shown.stdout.splitlines()
+    expected = []
+    inserted = False
+    for index, line in enumerate(old):
+        if line == "git clone https://github.com/aiinpracticehub/try-it-yourself.git":
+            expected.append(RELEASE_CLONE)
+        else:
+            expected.append(line)
+        if (
+            not inserted
+            and line == "```"
+            and index > 0
+            and old[index - 1] == "jupyter notebook part8_guided.ipynb"
+            and index + 2 < len(old)
+            and old[index + 1] == ""
+            and old[index + 2].startswith("The notebook's first two steps")
+        ):
+            expected.append("")
+            expected.append(RELEASE_NOTE)
+            inserted = True
+    ok = (
+        current == expected
+        and current.count(RELEASE_CLONE) == 2
+        and RELEASE_NOTE in current
+        and inserted
+    )
+    record("README", "README", ok, "" if ok else "readme differs from the release change")
+
+
+def check_release_tests():
+    """RR cases of harness v3, run against the notebook's real Cell 3."""
+    import types
+
+    def run_case(name, expect_outcome, expect_kind, fn):
+        root = tempfile.mkdtemp(prefix="part8-rr-")
+        try:
+            content = os.path.join(root, "content")
+            os.makedirs(content)
+            src, bundle, helpers, same_tree, other_tree = _make_release_repo(root)
+            marker = os.path.join(root, "marker")
+            outcome, kind, ran, extra = fn(root, content, src, bundle, helpers, same_tree, other_tree, marker)
+            ok = outcome == expect_outcome and kind == expect_kind and not ran and extra
+            record(name, name, ok, "outcome " + str(outcome) + " problem " + str(kind) + " marker " + str(ran))
+        except Exception as exc:
+            record(name, name, False, str(exc).splitlines()[0] if str(exc) else "could not run")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def rr1(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        out = _run_release_cell(content, bundle, marker)
+        return out + (os.path.isdir(_release_home(content)),)
+
+    def rr2(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        home = _release_home(content)
+        os.makedirs(os.path.join(home, "rag/part8/.source/x/part5"), exist_ok=True)
+        Path(os.path.join(home, "rag/part8/.source/x/part5/corpus.py")).write_text("x=1\n", encoding="utf-8")
+        os.makedirs(os.path.join(home, "rag/part8/guided/__pycache__"), exist_ok=True)
+        Path(os.path.join(home, "rag/part8/guided/__pycache__/setup.cpython-312.pyc")).write_bytes(b"\0")
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr3(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        old = os.path.join(content, "try-it-yourself")
+        _release_sh("git", "clone", "-q", src, old)
+        _release_sh("git", "-C", old, "checkout", "-q", other_tree)
+        before = _release_snapshot(old)
+        out = _run_release_cell(content, bundle, marker)
+        return out + (_release_snapshot(old) == before,)
+
+    def rr4(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        home = _release_home(content)
+        _release_sh("git", "clone", "-q", src, home)
+        _release_sh("git", "-C", home, "checkout", "-q", other_tree)
+        before = _release_snapshot(home)
+        out = _run_release_cell(content, bundle, marker)
+        return out + (_release_snapshot(home) == before,)
+
+    def rr5(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        os.makedirs(_release_home(content))
+        out = _run_release_cell(content, bundle, marker)
+        return out + (os.listdir(_release_home(content)) == [],)
+
+    def rr6(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        path = os.path.join(_release_home(content), "rag/part8/README.md")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("edit\n")
+        out = _run_release_cell(content, bundle, marker)
+        return out + (Path(path).read_text(encoding="utf-8").endswith("edit\n"),)
+
+    def rr7a(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        home = _release_home(content)
+        _release_sh("git", "clone", "-q", src, home)
+        _release_sh("git", "-C", home, "checkout", "-q", same_tree)
+        _release_sh("git", "-C", home, "tag", "-f", RELEASE_TAG, same_tree)
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr7b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        home = _release_home(content)
+        _release_sh(
+            "git", "-C", home, "-c", "user.email=release-check@example.com",
+            "-c", "user.name=Release Check", "tag", "-f", "-a", RELEASE_TAG, "-m", "other", "HEAD",
+        )
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr8(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        other = os.path.join(root, "otherpart")
+        os.makedirs(os.path.join(other, "guided"))
+        Path(os.path.join(other, "guided/__init__.py")).write_text(
+            'def get_project():\n    return "other"\n', encoding="utf-8"
+        )
+        out = _run_release_cell(content, bundle, marker, preload_guided_from=other)
+        return out + (True,)
+
+    def rr13a(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        Path(os.path.join(_release_home(content), "rag/part8/json.py")).write_text(
+            "open(__import__('os').environ['MARKER'],'w').write('ran')\n", encoding="utf-8"
+        )
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr13b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        Path(os.path.join(_release_home(content), "rag/part8/json.pyc")).write_bytes(b"\0")
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr14(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        out = _run_release_cell(content, os.path.join(root, "missing.bundle"), marker)
+        return out + (not os.path.exists(_release_home(content)),)
+
+    def rr2b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        content_fwd = str(content).replace("\\", "/")
+        code = _cell3_without_fetch().replace("/content/", content_fwd.rstrip("/") + "/")
+        cfg = os.path.join(content, "gitconfig")
+        Path(cfg).write_text(
+            '[url "' + str(bundle).replace("\\", "/") + '"]\n\tinsteadOf = ' + RELEASE_URL + "\n",
+            encoding="utf-8",
+        )
+        saved_env = {key: os.environ.get(key) for key in ("GIT_CONFIG_GLOBAL", "MARKER")}
+        os.environ["GIT_CONFIG_GLOBAL"] = cfg
+        os.environ["MARKER"] = marker
+        sys.modules["google"] = types.ModuleType("google")
+        sys.modules["google.colab"] = types.ModuleType("google.colab")
+        display_mod = types.ModuleType("IPython.display")
+        shown = []
+        display_mod.Markdown = lambda text: text
+        display_mod.display = lambda text: shown.append(text)
+        sys.modules["IPython.display"] = display_mod
+        saved_path = list(sys.path)
+        outs = []
+        try:
+            for _ in range(2):
+                try:
+                    exec(compile(code, "cell3", "exec"), {"__name__": "__cell__"})
+                    outs.append("ok")
+                except Exception as exc:
+                    outs.append(type(exc).__name__)
+        finally:
+            for name in list(sys.modules):
+                if name == "guided" or name.startswith("guided.") or name in (
+                    "google", "google.colab", "IPython.display"
+                ):
+                    del sys.modules[name]
+            sys.path[:] = saved_path
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        outcome = "ok" if outs == ["ok", "ok"] else str(outs)
+        kind = None if not shown else "?"
+        return outcome, kind, os.path.exists(marker), True
+
+    def rr7c(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        home = _release_home(content)
+        branch = _release_sh("git", "-C", src, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
+        _release_sh("git", "-C", home, "fetch", "-q", src, branch.splitlines()[0])
+        _release_sh("git", "-C", home, "checkout", "-q", same_tree)
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr15(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        out = _run_release_cell(content, bundle, marker, fail_ls_files=True)
+        return out + (True,)
+
+    def rr16a(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        Path(os.path.join(_release_home(content), "rag/part8/my helper.py")).write_text("x = 1\n", encoding="utf-8")
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr16b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        Path(os.path.join(_release_home(content), "rag/part8/\u00fcber.py")).write_text("x = 1\n", encoding="utf-8")
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr17(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        _run_release_cell(content, bundle, marker)
+        home = _release_home(content)
+        Path(os.path.join(home, "rag/part8/notes file.txt")).write_text("notes\n", encoding="utf-8")
+        os.makedirs(os.path.join(home, "rag/part8/.source/a b"), exist_ok=True)
+        Path(os.path.join(home, "rag/part8/.source/a b/c d.py")).write_text("x = 1\n", encoding="utf-8")
+        out = _run_release_cell(content, bundle, marker)
+        return out + (True,)
+
+    def rr18(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        other = os.path.join(root, "otherpart")
+        os.makedirs(os.path.join(other, "guided"))
+        Path(os.path.join(other, "guided/__init__.py")).write_text(
+            'def get_project():\n    return "other"\n', encoding="utf-8"
+        )
+        seen = []
+        out = _run_release_cell(content, bundle, marker, preload_guided_from=other, probe=seen)
+        return out + (seen == [False],)
+
+    def rr19(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        out = _run_release_cell(content, bundle, marker, preload_module=types.ModuleType("guided"))
+        return out + (True,)
+
+    def rr20(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+        seen = []
+        rendered = []
+        out_c = _run_release_cell(content, os.path.join(root, "missing.bundle"), marker, rendered=rendered)
+        seen.append((out_c[1], list(rendered)))
+        other = os.path.join(root, "otherpart")
+        os.makedirs(os.path.join(other, "guided"))
+        Path(os.path.join(other, "guided/__init__.py")).write_text(
+            'def get_project():\n    return "other"\n', encoding="utf-8"
+        )
+        out_b = _run_release_cell(content, bundle, marker, preload_guided_from=other, rendered=rendered)
+        seen.append((out_b[1], list(rendered)))
+        _run_release_cell(content, bundle, marker)
+        path = os.path.join(_release_home(content), "rag/part8/README.md")
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("edit\n")
+        out_a = _run_release_cell(content, bundle, marker, rendered=rendered)
+        seen.append((out_a[1], list(rendered)))
+        ok = seen == [("C", [PROBLEM_LINE]), ("B", [PROBLEM_LINE]), ("A", [PROBLEM_LINE])]
+        return "SetupStop", "A", False, ok
+
+    run_case("RR1", "ok", None, rr1)
+    run_case("RR2", "ok", None, rr2)
+    run_case("RR3", "ok", None, rr3)
+    run_case("RR4", "SetupStop", "A", rr4)
+    run_case("RR5", "SetupStop", "A", rr5)
+    run_case("RR6", "SetupStop", "A", rr6)
+    run_case("RR7a", "SetupStop", "A", rr7a)
+    run_case("RR7b", "SetupStop", "A", rr7b)
+    run_case("RR8/9", "SetupStop", "B", rr8)
+    run_case("RR13 json.py", "SetupStop", "A", rr13a)
+    run_case("RR13 .pyc", "SetupStop", "A", rr13b)
+    run_case("RR14", "SetupStop", "C", rr14)
+    run_case("RR2b", "ok", None, rr2b)
+    run_case("RR7c", "SetupStop", "A", rr7c)
+    run_case("RR15", "SetupStop", "A", rr15)
+    run_case("RR16 space", "SetupStop", "A", rr16a)
+    run_case("RR16 non-ASCII", "SetupStop", "A", rr16b)
+    run_case("RR17", "ok", None, rr17)
+    run_case("RR18", "SetupStop", "B", rr18)
+    run_case("RR19", "SetupStop", "B", rr19)
+    run_case("RR20", "SetupStop", "A", rr20)
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reader-copy", required=True)
@@ -2194,6 +2658,9 @@ def main():
     before = notebook_hash()
     check_bare()
     check_notebook(reader_cells)
+    check_release_helpers()
+    check_release_readme()
+    check_release_tests()
     check_logo_source()
     check_static_boundaries()
 
