@@ -67,7 +67,8 @@ EMPTY_PREDICTION = (
     "Then run this cell again."
 )
 EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
-STOP_LINE = "Stopped here. See the message above."
+YOUR_TURN_STOP = "Stopped for your turn. The message above says what to do and what to run next."
+PROBLEM_STOP = "Stopped by a problem. The message above says how to fix it and what to run again."
 FILLS = {
     'snapshot = ""': 'snapshot = "It holds one embedding per chunk, made when I ran Step 1.1."',
     'prediction_1 = ""': 'prediction_1 = "The search will not find the new rule."',
@@ -641,7 +642,7 @@ def check_objectives(notebook):
 def _your_turn(text, message):
     return (
         text.count(message) == 1
-        and text.count(STOP_LINE) == 1
+        and text.count(YOUR_TURN_STOP) == 1
         and "#7F77DD" in text
         and "Your turn:" in text
         and "Traceback" not in text
@@ -845,7 +846,10 @@ def check_stop_messages():
         setup.sys.prefix = setup.sys.base_prefix
         setup.in_colab = lambda: False
         seen = _capture_stop(setup.install_requirements)
-        if "Create and activate a virtual environment" not in seen or "rag/part8/README.md" not in seen:
+        if (
+            "Create and activate a virtual environment first. The steps are in rag/part8/README.md. Then run Steps 0.1 and 0.2 again."
+            not in seen
+        ):
             notes.append("venv: " + seen)
         setup.sys.prefix = real_prefix
         setup.in_colab = real_colab
@@ -945,7 +949,7 @@ def check_stop_messages():
     second = output_text(notebook.cells[0])
     if not (
         second.count("Git is not installed, and it is needed") == 1
-        and second.count(STOP_LINE) == 1
+        and second.count(PROBLEM_STOP) == 1
         and "#E8593C" in second
         and "Problem:" in second
         and "show_details()" in second
@@ -1076,6 +1080,7 @@ def check_printed(notebook):
         "Compare with your sentence: the index holds one embedding",
         "Compare with your sentence: the first search used an index",
         "**Stop point 1.**",
+        "It needs no API key.",
         "**Stop point 2.**",
         "**Your session summary**",
         "Execution level: Complete",

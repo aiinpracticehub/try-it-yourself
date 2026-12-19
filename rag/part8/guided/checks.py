@@ -41,7 +41,7 @@ _STOP_POINT = {
     1: (
         "**Stop point 1.** You can stop here. You have built a real search index and "
         "searched it. Part 2 changes a document and shows what the snapshot does then. "
-        "It takes about [AUTHOR RUN: minutes] minutes and needs no API key."
+        "It needs no API key."
     ),
     2: (
         "**Stop point 2.** You have finished. You saw a search return results from an "
