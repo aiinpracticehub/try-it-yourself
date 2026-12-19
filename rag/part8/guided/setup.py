@@ -1,0 +1,426 @@
+# AI in Practice Hub | https://aiinpracticehub.com
+"""Find the project, install its packages, and stop a cell cleanly."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+import warnings
+from datetime import datetime
+from pathlib import Path
+
+SOURCE_REPO = "https://github.com/gursharanmakol/rag-in-practice-samples.git"
+SOURCE_COMMIT = "9414fbb73268202b47728687d9c79fa15093ed79"
+PROJECT_NAME = "rag-in-practice-samples"
+SESSION_ENV = "PART8_GUIDED_SESSION_DIR"
+LOG_NAME = "part8_pilot_log.json"
+CONTACT_LINE = "Still stuck? Write to hello@aiinpracticehub.com. Please leave out API keys, passwords and other private details."
+
+_fetched = False
+_ready = False
+_part5_on_path = False
+# Kept for this process and this session folder. A new kernel starts empty.
+_session_id = None
+_session_folder = None
+# The Part 0 restart continues the session only while the request is still young.
+_RESTART_WINDOW_SECONDS = 30 * 60
+
+
+class GuidedStop(Exception):
+    """End a cell with one message and no traceback."""
+
+    def _render_traceback_(self):
+        return [str(self)]
+
+
+def in_colab():
+    return "google.colab" in sys.modules
+
+
+def exercise_dir():
+    return Path(__file__).resolve().parent.parent
+
+
+def project_dir():
+    return exercise_dir() / ".source" / PROJECT_NAME
+
+
+def session_dir():
+    override = os.environ.get(SESSION_ENV, "").strip()
+    if override:
+        folder = Path(override)
+    elif in_colab():
+        folder = Path("/content/part8_session")
+    else:
+        folder = exercise_dir() / ".session"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _in_notebook():
+    """True when a kernel can draw the colored block. A plain interpreter cannot."""
+    try:
+        from IPython import get_ipython
+    except Exception:
+        return False
+    return get_ipython() is not None
+
+
+def stop(kind, text, detail=None):
+    # In a notebook the block carries the message and the stop line is one
+    # fixed sentence. Outside IPython the stop line is the whole labeled message.
+    if kind == "problem":
+        shown = text.rstrip()
+        if "show_details()" not in shown:
+            shown += " For the technical detail, run show_details()."
+        logged = detail if detail else shown
+        log_event("problem", message=shown, detail=logged)
+        if _in_notebook():
+            show_block("problem", shown)
+            raise GuidedStop(_NOTEBOOK_STOP["problem"])
+        raise GuidedStop("Problem: " + shown)
+    if kind in _BLOCK:
+        if _in_notebook():
+            show_block(kind, text)
+            raise GuidedStop(_NOTEBOOK_STOP[kind])
+        raise GuidedStop(_BLOCK[kind][1] + ": " + text)
+    show_plain(text)
+    raise GuidedStop(text)
+
+
+def show_plain(text):
+    print(text)
+
+
+def show_markdown(text):
+    try:
+        from IPython.display import Markdown, display
+    except Exception:
+        print(text)
+        return
+    display(Markdown(text))
+
+
+# One meaning each: Note, Your turn, Problem. Success has no color.
+_BLOCK = {
+    "note": ("#B7791F", "Note"),
+    "next": ("#7F77DD", "Your turn"),
+    "problem": ("#E8593C", "Problem"),
+}
+
+_NOTEBOOK_STOP = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
+
+
+def show_block(kind, text):
+    """Thin left border plus the word label. The words still carry the meaning."""
+    color, label = _BLOCK[kind]
+    show_markdown(
+        '<div style="border-left: 4px solid '
+        + color
+        + '; padding-left: 12px;">\n\n**'
+        + label
+        + ":** "
+        + text
+        + "\n\n</div>"
+    )
+
+
+def show_details():
+    """Technical detail of the last Problem in this session."""
+    for event in reversed(read_events()):
+        if event.get("event") == "problem":
+            show_plain(str(event.get("detail") or ""))
+            show_plain(CONTACT_LINE)
+            return
+    show_plain("No problem has been recorded in this session.")
+    show_plain(CONTACT_LINE)
+
+
+def read_all_events():
+    """Every session in the log. Nothing a reader wrote is removed."""
+    path = session_dir() / LOG_NAME
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _restart_is_current(event):
+    """True when the restart request is still under 30 minutes old."""
+    try:
+        when = datetime.fromisoformat(event["time"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (datetime.now() - when).total_seconds() < _RESTART_WINDOW_SECONDS
+
+
+def current_session():
+    """The session id for this kernel and this session folder.
+
+    A new kernel starts a new session. The one exception is Part 0's
+    expected restart: when the log's last event is restart_needed and
+    that request is less than 30 minutes old, this kernel keeps that
+    session so the setup time is not lost. After 30 minutes the new
+    kernel is a new session. A restart entry with no session id cannot
+    be joined to the events before it, so that kernel starts a new
+    session. Running Step 0.1 again in the same kernel does not start
+    another session, because this id stays set. The log file is left intact.
+    """
+    global _session_id, _session_folder
+    folder = str(session_dir())
+    if _session_id is not None and _session_folder == folder:
+        return _session_id
+    events = read_all_events()
+    last = events[-1] if events else None
+    continued = ""
+    if last and last.get("event") == "restart_needed" and _restart_is_current(last):
+        continued = str(last.get("session") or "")
+    _session_id = continued or uuid.uuid4().hex
+    _session_folder = folder
+    return _session_id
+
+
+def log_event(kind, **fields):
+    path = session_dir() / LOG_NAME
+    events = read_all_events()
+    event = {"event": kind, "time": datetime.now().isoformat(timespec="seconds")}
+    event.update(fields)
+    # After fields, so a caller cannot file the event under another session.
+    event["session"] = current_session()
+    events.append(event)
+    path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
+    return events
+
+
+def read_events():
+    """Events for this kernel's session. The log file keeps every session."""
+    session = current_session()
+    return [event for event in read_all_events() if event.get("session") == session]
+
+
+def _run(args, cwd=None):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+
+
+def _git_ok():
+    return shutil.which("git") is not None
+
+
+def _quiet_hub():
+    # The embedding model is the only download. Telemetry would add another host.
+    if "HF_HUB_DISABLE_TELEMETRY" not in os.environ:
+        os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    if "HF_HUB_VERBOSITY" not in os.environ:
+        os.environ["HF_HUB_VERBOSITY"] = "error"
+    warnings.filterwarnings(
+        "ignore",
+        message=r"^unauthenticated requests to the HF Hub",
+    )
+    warnings.filterwarnings(
+        "ignore",
+        message=r"unauthenticated requests to the HF Hub",
+    )
+    warnings.filterwarnings("ignore", module=r"tqdm")
+
+
+def _short_commit(folder):
+    result = _run(["git", "-C", str(folder), "rev-parse", "--short", "HEAD"])
+    if result.returncode != 0:
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def get_project():
+    global _fetched, _part5_on_path
+    if sys.version_info < (3, 12):
+        version = ".".join(str(part) for part in sys.version_info[:3])
+        stop(
+            "problem",
+            "This exercise needs Python 3.12 or newer, and this is Python "
+            + version
+            + ". Install a newer Python and create the virtual environment again. "
+            "Then run Step 0.1 again.",
+        )
+    if not _git_ok():
+        stop(
+            "problem",
+            "Git is not installed, and it is needed to fetch the project. "
+            "Install Git from git-scm.com. Then run Step 0.1 again.",
+        )
+    folder = project_dir()
+    if not folder.exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        cloned = _run(["git", "clone", "--quiet", SOURCE_REPO, str(folder)])
+        checked = None
+        if cloned.returncode == 0:
+            checked = _run(
+                ["git", "-C", str(folder), "checkout", "--quiet", "--detach", SOURCE_COMMIT]
+            )
+        if cloned.returncode != 0 or checked is None or checked.returncode != 0:
+            detail = (cloned.stderr or "") + "\n" + ("" if checked is None else (checked.stderr or ""))
+            shutil.rmtree(folder, ignore_errors=True)
+            stop(
+                "problem",
+                "The project could not be fetched from GitHub. "
+                "Check your internet connection. Then run Step 0.1 again.",
+                detail=detail.strip(),
+            )
+    head = _run(["git", "-C", str(folder), "rev-parse", "HEAD"])
+    status = _run(["git", "-C", str(folder), "status", "--porcelain"])
+    if head.returncode != 0 or head.stdout.strip() != SOURCE_COMMIT or status.stdout.strip():
+        stop(
+            "problem",
+            "The project folder "
+            + str(folder)
+            + " is not the expected copy. Rename or remove that folder. "
+            "Then run Step 0.1 again.",
+            detail=(head.stderr or "") + "\n" + (status.stdout or "") + (status.stderr or ""),
+        )
+    part5 = str(folder / "part5")
+    if not _part5_on_path:
+        sys.path.insert(0, part5)
+        _part5_on_path = True
+    _quiet_hub()
+    _fetched = True
+    exercise_commit = _short_commit(exercise_dir())
+    log_event(
+        "setup",
+        project_commit=SOURCE_COMMIT,
+        exercise_commit=exercise_commit,
+    )
+    show_plain(
+        "Project ready: rag-in-practice-samples at commit "
+        + _short_commit(folder)
+        + ", in "
+        + str(folder)
+        + "."
+    )
+    show_plain("This exercise: try-it-yourself at commit " + exercise_commit + ".")
+
+
+def _requirements():
+    path = project_dir() / "part5" / "requirements.txt"
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split("==", 1)
+        rows.append((name, version))
+    return rows
+
+
+def show_requirements():
+    purposes = {
+        "model2vec": "Runs the embedding model on this machine.",
+        "numpy": "Holds the vectors and does the math.",
+        "openai": "Pinned by the project. This exercise does not call it.",
+        "python-dotenv": "Pinned by the project. This exercise does not use it.",
+    }
+    lines = ["| Package | Version | Purpose |", "|---|---|---|"]
+    for name, version in _requirements():
+        lines.append("| `" + name + "` | " + version + " | " + purposes[name] + " |")
+    show_markdown("\n".join(lines))
+
+
+def _installed_line():
+    from importlib.metadata import version
+
+    parts = []
+    for name, _pinned in _requirements():
+        parts.append(name + " " + version(name))
+    return "Installed: " + ", ".join(parts) + "."
+
+
+def install_requirements():
+    global _ready
+    if not in_colab() and sys.prefix == sys.base_prefix:
+        stop(
+            "next",
+            "Create and activate a virtual environment first. "
+            "The steps are in rag/part8/README.md. Then run Steps 0.1 and 0.2 again.",
+        )
+    requirements = project_dir() / "part5" / "requirements.txt"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "--no-warn-conflicts",
+            "--root-user-action=ignore",
+            "-r",
+            str(requirements),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        tail = (result.stdout + "\n" + result.stderr).splitlines()[-20:]
+        show_plain("\n".join(tail))
+        log_event("install_failed")
+        stop(
+            "problem",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            detail="\n".join(tail),
+        )
+    # model2vec 0.10.0 calls Tokenizer.get_vocab, which tokenizers 1.0 removed.
+    pinned = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "tokenizers>=0.21,<1"],
+        capture_output=True,
+        text=True,
+    )
+    if pinned.returncode != 0:
+        tail = (pinned.stdout + "\n" + pinned.stderr).splitlines()[-20:]
+        show_plain("\n".join(tail))
+        stop(
+            "problem",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            detail="\n".join(tail),
+        )
+    show_plain(_installed_line())
+    pinned_numpy = dict(_requirements())["numpy"]
+    loaded = sys.modules.get("numpy")
+    if loaded is not None and getattr(loaded, "__version__", "") != pinned_numpy:
+        log_event("restart_needed", numpy=getattr(loaded, "__version__", ""))
+        if in_colab():
+            stop(
+                "next",
+                "Colab needs one restart to use the new numpy. Do Step 0.3. "
+                "This is expected, and you only do it once.",
+            )
+        stop("next", "Restart the kernel, then run Steps 0.1 and 0.2 again.")
+    _ready = True
+    log_event("ready")
+    show_plain("Ready. Continue with Part 1.")
+
+
+def require_ready():
+    if not _fetched or not _ready:
+        stop(
+            "next",
+            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
+            "then run this cell again.",
+        )
+    loaded = sys.modules.get("numpy")
+    pinned = dict(_requirements())["numpy"]
+    if loaded is not None and getattr(loaded, "__version__", "") != pinned:
+        stop(
+            "next",
+            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
+            "then run this cell again.",
+        )
+
+
+def mark_for_tests(fetched=None, ready=None):
+    """Test hook. The notebook never calls this."""
+    global _fetched, _ready
+    if fetched is not None:
+        _fetched = fetched
+    if ready is not None:
+        _ready = ready
