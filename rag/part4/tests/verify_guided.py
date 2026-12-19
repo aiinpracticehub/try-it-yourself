@@ -1439,12 +1439,12 @@ def check_e10(reader_text, reader_cells):
         for line in reader_text.splitlines()
         if line.startswith("[PRINTS] **What happened.** The chunk is first")
         or line.startswith("[PRINTS] **What happened.** The refund rule fell")
-        or line.startswith("[PRINTS] Compare with your sentence: combining helps")
+        or line.startswith("[PRINTS] Compare with your sentence: combining can help")
     ]
     missing = [item for item in wanted if item not in blob]
     record(
         "E10",
-        "notebook and the three printed texts match reader copy v2",
+        "notebook and the three printed texts match reader copy v3",
         same and len(wanted) == 3 and not missing,
         " ".join(detail + missing),
     )
