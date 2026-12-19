@@ -57,7 +57,10 @@ EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
 PART0_STOP = (
     "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, then run this cell again."
 )
-STOP_LINE = "Stopped here. See the message above."
+STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 WHAT_21 = "The closest chunk is from the troubleshooting guide, not the specs table."
 WHAT_23 = "No step from Part 1 ran again."
 COUNTS = (
@@ -374,8 +377,9 @@ def stop_problems(text, message, kind):
     problems = []
     if text.count(message) != 1:
         problems.append("message count " + str(text.count(message)))
-    if text.count(STOP_LINE) != 1:
-        problems.append("stop line count " + str(text.count(STOP_LINE)))
+    stop_line = STOP_LINE[kind]
+    if text.count(stop_line) != 1:
+        problems.append("stop line count " + str(text.count(stop_line)))
     if "Traceback" in text or "NameError" in text:
         problems.append("traceback or NameError")
     if color not in text or label not in text:
@@ -933,7 +937,7 @@ def _check_fast_stops():
             "setup.in_colab = lambda: False\n"
             "setup.sys.prefix = setup.sys.base_prefix\n"
             "setup.install_requirements()\n",
-            "Create and activate a virtual environment first. The steps are in rag/part3/README.md.",
+            "Create and activate a virtual environment first. The steps are in rag/part3/README.md. Then run Steps 0.1 and 0.2 again.",
             "next",
         ),
         (

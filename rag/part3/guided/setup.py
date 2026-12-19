@@ -24,6 +24,10 @@ CONTACT_LINE = (
 )
 # The expected Part 0 restart continues the session only inside this window.
 _RESTART_WINDOW_SECONDS = 30 * 60
+_STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 
 _fetched = False
 _ready = False
@@ -82,12 +86,12 @@ def stop(kind, text, detail=None):
         log_event("problem", message=shown, detail=logged)
         if _in_notebook():
             show_block("problem", shown)
-            raise GuidedStop("Stopped here. See the message above.")
+            raise GuidedStop(_STOP_LINE["problem"])
         raise GuidedStop("Problem: " + shown)
     if kind in _BLOCK:
         if _in_notebook():
             show_block(kind, text)
-            raise GuidedStop("Stopped here. See the message above.")
+            raise GuidedStop(_STOP_LINE[kind])
         raise GuidedStop(_BLOCK[kind][1] + ": " + text)
     show_plain(text)
     raise GuidedStop(text)
@@ -342,7 +346,7 @@ def install_requirements():
         stop(
             "next",
             "Create and activate a virtual environment first. "
-            "The steps are in rag/part3/README.md.",
+            "The steps are in rag/part3/README.md. Then run Steps 0.1 and 0.2 again.",
         )
     requirements = project_dir() / "part5" / "requirements.txt"
     result = subprocess.run(

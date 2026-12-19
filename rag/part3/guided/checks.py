@@ -61,7 +61,7 @@ def checkpoint(n, sentence):
         _stop_block(
             "**Stop point 1.** You can stop here. You have prepared five real "
             "documents for search: parsed, chunked, embedded and stored. Part 2 "
-            "takes about [AUTHOR RUN: minutes] minutes and needs no key. In a new "
+            "needs no key. In a new "
             "session, run Parts 0 and 1 again first, because this index is held in memory."
         )
         return
