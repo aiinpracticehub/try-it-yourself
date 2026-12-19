@@ -877,7 +877,7 @@ def check_e11():
         and _COMPARE_2 == compares[1]
     )
     record(
-        "E11 notebook matches reader copy v3 and the two printed texts match it",
+        "E11 notebook matches reader copy v4 and the two printed texts match it",
         notebook_ok and texts_ok,
         "" if texts_ok else "printed text differs from the reader copy",
     )
