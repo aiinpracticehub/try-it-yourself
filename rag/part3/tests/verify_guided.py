@@ -11,14 +11,17 @@ import ast
 import base64
 import copy
 import hashlib
+import importlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
+import types
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2063,6 +2066,32 @@ def _no_history(repo):
     )
 
 
+def _head_id(repo):
+    result = _git(repo, ["git", "rev-parse", "HEAD"])
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _same_head(source, clone):
+    source_id = _head_id(source)
+    clone_id = _head_id(clone)
+    if not source_id or source_id != clone_id:
+        return False, source_id + " " + clone_id
+    return True, source_id
+
+
+def _temporary_main(source):
+    """A clone of one branch has no local main to fetch. Create one only when needed."""
+    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode == 0:
+        return False
+    remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if remote.returncode == 0 and remote.stdout.strip():
+        made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
+        return made.returncode == 0
+    return False
+
+
 def check_scope(repo=None):
     """Tracked files, shared history with main, and the working tree.
 
@@ -2135,15 +2164,40 @@ def _clone_for_scope(source, dest):
     branch = _branch_name(source)
     if not branch:
         return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=_no_history(source))
-    created = False
-    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
-        remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
-        if remote.returncode == 0 and remote.stdout.strip():
-            made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
-            created = made.returncode == 0
+    created = _temporary_main(source)
     try:
         return subprocess.run(
             ["git", "clone", "--branch", branch, str(source), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if created:
+            _git(source, ["git", "branch", "-D", "main"])
+
+
+def _clone_shallow(source, dest, branch):
+    """Shallow clone of the branch under test, with origin/main present.
+
+    Git ignores --depth for a plain local path. A file URL keeps the clone
+    shallow. --no-single-branch keeps origin/main so the later scope check
+    fails for missing shared history, not for a missing main reference.
+    """
+    source = Path(source)
+    created = _temporary_main(source)
+    try:
+        return subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                "--branch",
+                branch,
+                source.as_uri(),
+                str(dest),
+            ],
             capture_output=True,
             text=True,
         )
@@ -2174,12 +2228,18 @@ def check_s13_fresh():
     ok, detail = check_scope()
     if not ok or "refs/" not in detail:
         return False, detail
+    source = REPO
+    branch = _branch_name(source)
+    if not branch:
+        return False, _no_history(source)
     parent = Path(tempfile.mkdtemp(prefix="part3-s13-"))
     dest = parent / "clone"
-    branch = _branch_name(REPO)
-    cloned = _clone_for_scope(REPO, dest)
+    cloned = _clone_for_scope(source, dest)
     if cloned.returncode != 0:
         return False, (cloned.stderr or cloned.stdout or "clone failed")[-400:]
+    same, heads = _same_head(source, dest)
+    if not same:
+        return False, heads
     local_main = _git(dest, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"])
     if local_main.returncode == 0:
         return False, "fresh clone has local main"
@@ -2198,32 +2258,47 @@ def check_s13_fresh():
     back = _git(dest, ["git", "checkout", branch])
     if committed.returncode != 0 or back.returncode != 0:
         return False, (committed.stderr or "") + (back.stderr or "")
+    same, heads = _same_head(source, dest)
+    if not same:
+        return False, heads
     still_ok, still_detail = check_scope(dest)
     if not still_ok or "main-only.txt" in still_detail or "refs/heads/main" not in still_detail:
         return False, still_detail
-    return True, detail + "; clone " + fresh_detail
+    return True, branch + " " + heads + "; " + detail + "; clone " + fresh_detail + "; after main " + still_detail
 
 
 def check_s14():
-    parent = Path(tempfile.mkdtemp(prefix="part3-s14-"))
-    branch = _branch_name(REPO)
+    source = REPO
+    branch = _branch_name(source)
     if not branch:
-        return False, _no_history(REPO)
+        return False, _no_history(source)
+    parent = Path(tempfile.mkdtemp(prefix="part3-s14-"))
     shallow = parent / "shallow"
-    cloned = subprocess.run(
-        ["git", "clone", "--depth", "1", "--branch", branch, str(REPO), str(shallow)],
-        capture_output=True,
-        text=True,
-    )
+    cloned = _clone_shallow(source, shallow, branch)
     if cloned.returncode != 0:
         return False, (cloned.stderr or "shallow clone failed")[-400:]
+    same, heads = _same_head(source, shallow)
+    if not same:
+        return False, heads
+    shallow_flag = _git(shallow, ["git", "rev-parse", "--is-shallow-repository"])
+    if shallow_flag.returncode != 0 or shallow_flag.stdout.strip() != "true":
+        return False, "shallow flag " + (shallow_flag.stdout or shallow_flag.stderr or "").strip()
+    count = _git(shallow, ["git", "rev-list", "--count", "HEAD"])
+    if count.returncode != 0 or count.stdout.strip() != "1":
+        return False, "shallow count " + (count.stdout or count.stderr or "").strip()
+    origin_main = _git(shallow, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if origin_main.returncode != 0 or not origin_main.stdout.strip():
+        return False, "shallow clone has no refs/remotes/origin/main"
     shallow_ok, shallow_detail = check_scope(shallow)
     if shallow_ok or shallow_detail != _no_history(shallow):
         return False, "shallow " + shallow_detail
     fresh = parent / "fresh"
-    cloned = _clone_for_scope(REPO, fresh)
+    cloned = _clone_for_scope(source, fresh)
     if cloned.returncode != 0:
         return False, (cloned.stderr or "clone failed")[-400:]
+    same, fresh_heads = _same_head(source, fresh)
+    if not same:
+        return False, fresh_heads
     outside = fresh / "rag" / "part5" / "outside.txt"
     outside.parent.mkdir(parents=True)
     outside.write_text("outside the exercise\n", encoding="utf-8")
@@ -2233,7 +2308,559 @@ def check_s14():
     ok, detail = check_scope(fresh)
     if ok or "rag/part5/outside.txt" not in detail:
         return False, detail
-    return True, "shallow failed; named rag/part5/outside.txt"
+    return True, branch + " " + heads + "; shallow failed; named rag/part5/outside.txt"
+
+
+RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_NAME = "rag-v1.0"
+RELEASE_HOME = "try-it-yourself-" + RELEASE_NAME
+RELEASE_README_BASE = "43df72e6fef51d591c549d563c5eb21dd2b1ddd1"
+RELEASE_CLONE = "git clone --branch rag-v1.0 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_NOTE = (
+    'Git reports that the copy is in "detached HEAD" state. '
+    "That is expected: you have the fixed release rag-v1.0."
+)
+RENDERED = []
+
+
+def _remove_tree(path):
+    def retry(func, target, _exc):
+        os.chmod(target, 0o700)
+        func(target)
+
+    shutil.rmtree(path, onerror=retry)
+
+
+def _git_must(args, cwd=None):
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout or "git failed").strip())
+    return result.stdout.strip()
+
+
+def _release_home(content):
+    return Path(content) / RELEASE_HOME
+
+
+def _cell3_release_source(content):
+    source = cell_text(load_nb().cells[2])
+    lines = source.splitlines()
+    if not lines or not lines[-1].startswith("get_project()"):
+        raise RuntimeError("Cell 3 does not end with get_project()")
+    body = "\n".join(lines[:-1]) + "\n"
+    prefix = Path(content).as_posix().rstrip("/") + "/"
+    return body.replace("/content/", prefix)
+
+
+def _write_release_git_config(content, bundle):
+    cfg = Path(content) / "gitconfig"
+    cfg.write_text(
+        '[url "' + Path(bundle).as_posix() + '"]\n\tinsteadOf = ' + RELEASE_URL + "\n"
+        "[advice]\n\tdetachedHead = false\n",
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def _ls_files_standin():
+    standin = types.ModuleType("subprocess")
+
+    def run(cmd, *args, **kwargs):
+        parts = [str(part) for part in cmd] if isinstance(cmd, (list, tuple)) else [str(cmd)]
+        if "ls-files" in parts:
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="")
+        return subprocess.run(cmd, *args, **kwargs)
+
+    standin.run = run
+    return standin
+
+
+def _problem_kind(shown):
+    if not shown:
+        return None
+    text = shown[-1]
+    if "does not match" in text:
+        return "A"
+    if "already loaded" in text:
+        return "B"
+    if "could not reach" in text:
+        return "C"
+    return "?"
+
+
+def _run_release_cell(
+    content,
+    bundle,
+    marker,
+    preload_guided_from=None,
+    preload_module=None,
+    probe=None,
+    fail_ls_files=False,
+):
+    code = _cell3_release_source(content)
+    cfg = _write_release_git_config(content, bundle)
+    old_env = dict(os.environ)
+    os.environ["GIT_CONFIG_GLOBAL"] = str(cfg)
+    os.environ["MARKER"] = str(marker)
+    saved_mods = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "guided" or key.startswith("guided.")
+    }
+    for key in saved_mods:
+        del sys.modules[key]
+    saved_path = list(sys.path)
+    saved_subprocess = sys.modules.get("subprocess")
+    sys.modules["google"] = types.ModuleType("google")
+    sys.modules["google.colab"] = types.ModuleType("google.colab")
+    shown = []
+    display = types.ModuleType("IPython.display")
+    display.Markdown = lambda text: text
+    display.display = lambda text: shown.append(text)
+    sys.modules["IPython.display"] = display
+    if fail_ls_files:
+        sys.modules["subprocess"] = _ls_files_standin()
+    if preload_guided_from:
+        sys.path.insert(0, str(preload_guided_from))
+        importlib.import_module("guided")
+        sys.path.remove(str(preload_guided_from))
+    if preload_module is not None:
+        sys.modules["guided"] = preload_module
+    outcome = "ok"
+    RENDERED.clear()
+    try:
+        exec(compile(code, "cell3", "exec"), {"__name__": "__cell__"})
+    except Exception as exc:
+        outcome = type(exc).__name__
+        if hasattr(exc, "_render_traceback_"):
+            RENDERED.extend(exc._render_traceback_())
+        if probe is not None:
+            release_part = _release_home(content) / "rag" / "part3"
+            probe.append(
+                any(
+                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.0/rag/part3")
+                    or Path(item).resolve() == release_part.resolve()
+                    for item in sys.path
+                )
+            )
+    finally:
+        for key in list(sys.modules):
+            if key == "guided" or key.startswith("guided.") or key in (
+                "google",
+                "google.colab",
+                "IPython.display",
+            ):
+                del sys.modules[key]
+        if fail_ls_files:
+            if saved_subprocess is None:
+                sys.modules.pop("subprocess", None)
+            else:
+                sys.modules["subprocess"] = saved_subprocess
+        sys.modules.update(saved_mods)
+        sys.path[:] = saved_path
+        os.environ.clear()
+        os.environ.update(old_env)
+    return outcome, _problem_kind(shown), Path(marker).exists()
+
+
+def _snapshot(path):
+    found = []
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            item = Path(root) / name
+            found.append((str(item.relative_to(path)), item.read_bytes()))
+    return sorted(found)
+
+
+def _make_release_repo(root):
+    src = Path(root) / "src"
+    cloned = subprocess.run(
+        ["git", "clone", "-q", str(REPO), str(src)],
+        capture_output=True,
+        text=True,
+    )
+    if cloned.returncode != 0:
+        raise RuntimeError((cloned.stderr or cloned.stdout or "clone failed").strip())
+    _git_must(["git", "-C", str(src), "config", "user.email", "t@t"])
+    _git_must(["git", "-C", str(src), "config", "user.name", "t"])
+    branch = _git_must(["git", "-C", str(src), "symbolic-ref", "--short", "HEAD"])
+    _git_must(["git", "-C", str(src), "tag", "-a", RELEASE_NAME, "-m", "r"])
+    helpers = _git_must(["git", "-C", str(src), "rev-parse", "HEAD:rag/part3/guided"])
+    readme = src / "rag" / "part3" / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8") + "readme 2\n", encoding="utf-8")
+    _git_must(["git", "-C", str(src), "commit", "-am", "readme only"])
+    same_tree = _git_must(["git", "-C", str(src), "rev-parse", "HEAD"])
+    init = src / "rag" / "part3" / "guided" / "__init__.py"
+    init.write_text(
+        "import os\n"
+        "open(os.environ['MARKER'], 'w').write('ran')\n"
+        "from guided.checks import checkpoint, finish, needs_part\n"
+        "from guided.setup import get_project, show_details\n",
+        encoding="utf-8",
+    )
+    _git_must(["git", "-C", str(src), "commit", "-am", "different helper"])
+    other_tree = _git_must(["git", "-C", str(src), "rev-parse", "HEAD"])
+    _git_must(["git", "-C", str(src), "checkout", "-q", RELEASE_NAME])
+    bundle = Path(root) / "b.bundle"
+    _git_must(["git", "-C", str(src), "bundle", "create", str(bundle), RELEASE_NAME, branch])
+    return src, bundle, helpers, same_tree, other_tree
+
+
+def _release_case(name, expect_outcome, expect_kind, fn):
+    root = Path(tempfile.mkdtemp(prefix="part3-rr-"))
+    try:
+        content = root / "content"
+        content.mkdir()
+        src, bundle, helpers, same_tree, other_tree = _make_release_repo(root)
+        marker = root / "marker"
+        outcome, kind, ran, extra = fn(
+            root, content, src, bundle, helpers, same_tree, other_tree, marker
+        )
+        ok = (
+            str(outcome).startswith(expect_outcome)
+            and kind == expect_kind
+            and not ran
+            and extra
+        )
+        record(
+            name,
+            name,
+            ok,
+            "outcome=%s problem=%s marker=%s extra=%s" % (outcome, kind, ran, extra),
+        )
+    except Exception as exc:
+        record(name, name, False, _one_line(exc))
+    finally:
+        _remove_tree(root)
+
+
+def _rr1(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    out = _run_release_cell(content, bundle, marker)
+    return out + (_release_home(content).is_dir(),)
+
+
+def _rr2(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    source = _release_home(content) / "rag" / "part3" / ".source" / "x" / "part5"
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "corpus.py").write_text("x=1\n", encoding="utf-8")
+    cache = _release_home(content) / "rag" / "part3" / "guided" / "__pycache__"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "setup.cpython-312.pyc").write_bytes(b"\0")
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr2b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    code = _cell3_release_source(content)
+    cfg = _write_release_git_config(content, bundle)
+    old_env = dict(os.environ)
+    os.environ["GIT_CONFIG_GLOBAL"] = str(cfg)
+    os.environ["MARKER"] = str(marker)
+    saved_mods = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "guided" or key.startswith("guided.")
+    }
+    for key in saved_mods:
+        del sys.modules[key]
+    saved_path = list(sys.path)
+    sys.modules["google"] = types.ModuleType("google")
+    sys.modules["google.colab"] = types.ModuleType("google.colab")
+    display = types.ModuleType("IPython.display")
+    shown = []
+    display.Markdown = lambda text: text
+    display.display = lambda text: shown.append(text)
+    sys.modules["IPython.display"] = display
+    outs = []
+    try:
+        for _ in range(2):
+            try:
+                exec(compile(code, "cell3", "exec"), {"__name__": "__cell__"})
+                outs.append("ok")
+            except Exception as exc:
+                outs.append(type(exc).__name__)
+    finally:
+        for key in list(sys.modules):
+            if key == "guided" or key.startswith("guided.") or key in (
+                "google",
+                "google.colab",
+                "IPython.display",
+            ):
+                del sys.modules[key]
+        sys.modules.update(saved_mods)
+        sys.path[:] = saved_path
+        os.environ.clear()
+        os.environ.update(old_env)
+    outcome = "ok" if outs == ["ok", "ok"] else str(outs)
+    return outcome, _problem_kind(shown), Path(marker).exists(), True
+
+
+def _rr3(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    old = Path(content) / "try-it-yourself"
+    _git_must(["git", "clone", "-q", str(src), str(old)])
+    _git_must(["git", "-C", str(old), "checkout", "-q", other_tree])
+    before = _snapshot(old)
+    out = _run_release_cell(content, bundle, marker)
+    return out + (_snapshot(old) == before,)
+
+
+def _rr4(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    home = _release_home(content)
+    _git_must(["git", "clone", "-q", str(src), str(home)])
+    _git_must(["git", "-C", str(home), "checkout", "-q", other_tree])
+    before = _snapshot(home)
+    out = _run_release_cell(content, bundle, marker)
+    return out + (_snapshot(home) == before,)
+
+
+def _rr5(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    home = _release_home(content)
+    home.mkdir()
+    out = _run_release_cell(content, bundle, marker)
+    return out + (list(home.iterdir()) == [],)
+
+
+def _rr6(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    readme = _release_home(content) / "rag" / "part3" / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8") + "edit\n", encoding="utf-8")
+    out = _run_release_cell(content, bundle, marker)
+    return out + (readme.read_text(encoding="utf-8").endswith("edit\n"),)
+
+
+def _rr7a(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    home = _release_home(content)
+    _git_must(["git", "clone", "-q", str(src), str(home)])
+    _git_must(["git", "-C", str(home), "checkout", "-q", same_tree])
+    _git_must(["git", "-C", str(home), "tag", "-f", RELEASE_NAME, same_tree])
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr7b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    home = _release_home(content)
+    _git_must(
+        [
+            "git",
+            "-C",
+            str(home),
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "tag",
+            "-f",
+            "-a",
+            RELEASE_NAME,
+            "-m",
+            "other",
+            "HEAD",
+        ]
+    )
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr7c(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    home = _release_home(content)
+    branch = _git_must(
+        ["git", "-C", str(src), "for-each-ref", "--format=%(refname:short)", "refs/heads/"]
+    )
+    _git_must(["git", "-C", str(home), "fetch", "-q", str(src), branch])
+    _git_must(["git", "-C", str(home), "checkout", "-q", same_tree])
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr8(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    other = Path(root) / "otherpart"
+    (other / "guided").mkdir(parents=True)
+    (other / "guided" / "__init__.py").write_text(
+        'def get_project():\n    return "other"\n', encoding="utf-8"
+    )
+    out = _run_release_cell(content, bundle, marker, preload_guided_from=other)
+    return out + (True,)
+
+
+def _rr13a(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    planted = _release_home(content) / "rag" / "part3" / "json.py"
+    planted.write_text(
+        "open(__import__('os').environ['MARKER'],'w').write('ran')\n", encoding="utf-8"
+    )
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr13b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    planted = _release_home(content) / "rag" / "part3" / "json.pyc"
+    planted.write_bytes(b"\0")
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr14(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    missing = Path(root) / "missing.bundle"
+    out = _run_release_cell(content, missing, marker)
+    return out + (not _release_home(content).exists(),)
+
+
+def _rr15(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    out = _run_release_cell(content, bundle, marker, fail_ls_files=True)
+    return out + (True,)
+
+
+def _rr16a(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    planted = _release_home(content) / "rag" / "part3" / "my helper.py"
+    planted.write_text("x = 1\n", encoding="utf-8")
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr16b(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    planted = _release_home(content) / "rag" / "part3" / "über.py"
+    planted.write_text("x = 1\n", encoding="utf-8")
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr17(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    _run_release_cell(content, bundle, marker)
+    part = _release_home(content) / "rag" / "part3"
+    (part / "notes file.txt").write_text("notes\n", encoding="utf-8")
+    folder = part / ".source" / "a b"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "c d.py").write_text("x = 1\n", encoding="utf-8")
+    out = _run_release_cell(content, bundle, marker)
+    return out + (True,)
+
+
+def _rr18(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    other = Path(root) / "otherpart"
+    (other / "guided").mkdir(parents=True)
+    (other / "guided" / "__init__.py").write_text(
+        'def get_project():\n    return "other"\n', encoding="utf-8"
+    )
+    seen = []
+    out = _run_release_cell(
+        content, bundle, marker, preload_guided_from=other, probe=seen
+    )
+    return out + (seen == [False],)
+
+
+def _rr19(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    out = _run_release_cell(
+        content, bundle, marker, preload_module=types.ModuleType("guided")
+    )
+    return out + (True,)
+
+
+def _rr20(root, content, src, bundle, helpers, same_tree, other_tree, marker):
+    seen = []
+    missing = Path(root) / "missing.bundle"
+    out_c = _run_release_cell(content, missing, marker)
+    seen.append((out_c[1], list(RENDERED)))
+    other = Path(root) / "otherpart"
+    (other / "guided").mkdir(parents=True)
+    (other / "guided" / "__init__.py").write_text(
+        'def get_project():\n    return "other"\n', encoding="utf-8"
+    )
+    out_b = _run_release_cell(content, bundle, marker, preload_guided_from=other)
+    seen.append((out_b[1], list(RENDERED)))
+    readme = _release_home(content) / "rag" / "part3" / "README.md"
+    if not readme.exists():
+        _run_release_cell(content, bundle, marker)
+    readme.write_text(readme.read_text(encoding="utf-8") + "edit\n", encoding="utf-8")
+    out_a = _run_release_cell(content, bundle, marker)
+    seen.append((out_a[1], list(RENDERED)))
+    expected = [
+        ("C", [STOP_LINE["problem"]]),
+        ("B", [STOP_LINE["problem"]]),
+        ("A", [STOP_LINE["problem"]]),
+    ]
+    return "SetupStop", "A", False, seen == expected
+
+
+def check_helpers_release():
+    source = cell_text(load_nb().cells[2])
+    match = re.search(r'^HELPERS = "([0-9a-f]{40})"$', source, re.M)
+    actual = _git(REPO, ["git", "rev-parse", "HEAD:rag/part3/guided"]).stdout.strip()
+    ok = bool(match) and match.group(1) == actual
+    record("HELPERS", "HELPERS", ok, "" if ok else (match.group(1) if match else "missing") + " " + actual)
+
+
+def check_readme_release():
+    current = (ROOT / "README.md").read_text(encoding="utf-8")
+    shown = subprocess.run(
+        ["git", "-C", str(REPO), "show", RELEASE_README_BASE + ":rag/part3/README.md"],
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        record("README", "README", False, "could not read the baseline README")
+        return
+    baseline = shown.stdout.decode("utf-8")
+    current_lines = current.splitlines()
+    baseline_lines = baseline.splitlines()
+    expected = []
+    inserted = False
+    for index, line in enumerate(baseline_lines):
+        if line == "git clone https://github.com/aiinpracticehub/try-it-yourself.git":
+            expected.append(RELEASE_CLONE)
+        else:
+            expected.append(line)
+        if (
+            not inserted
+            and line == "```"
+            and index > 0
+            and baseline_lines[index - 1] == "jupyter notebook part3_guided.ipynb"
+            and index + 1 < len(baseline_lines)
+            and baseline_lines[index + 1] == ""
+            and index + 2 < len(baseline_lines)
+            and baseline_lines[index + 2].startswith("The notebook's first two steps")
+        ):
+            expected.append("")
+            expected.append(RELEASE_NOTE)
+            inserted = True
+    ok = (
+        current_lines.count(RELEASE_CLONE) == 2
+        and current_lines.count(RELEASE_NOTE) == 1
+        and current_lines == expected
+        and inserted
+    )
+    record("README", "README", ok, "" if ok else "README differs from the release change")
+
+
+def check_release():
+    check_helpers_release()
+    check_readme_release()
+    _release_case("RR1", "ok", None, _rr1)
+    _release_case("RR2", "ok", None, _rr2)
+    _release_case("RR2b", "ok", None, _rr2b)
+    _release_case("RR3", "ok", None, _rr3)
+    _release_case("RR4", "SetupStop", "A", _rr4)
+    _release_case("RR5", "SetupStop", "A", _rr5)
+    _release_case("RR6", "SetupStop", "A", _rr6)
+    _release_case("RR7a", "SetupStop", "A", _rr7a)
+    _release_case("RR7b", "SetupStop", "A", _rr7b)
+    _release_case("RR7c", "SetupStop", "A", _rr7c)
+    _release_case("RR8/9", "SetupStop", "B", _rr8)
+    _release_case("RR13 json.py", "SetupStop", "A", _rr13a)
+    _release_case("RR13 pyc", "SetupStop", "A", _rr13b)
+    _release_case("RR14", "SetupStop", "C", _rr14)
+    _release_case("RR15", "SetupStop", "A", _rr15)
+    _release_case("RR16 space", "SetupStop", "A", _rr16a)
+    _release_case("RR16 non-ASCII", "SetupStop", "A", _rr16b)
+    _release_case("RR17", "ok", None, _rr17)
+    _release_case("RR18", "SetupStop", "B", _rr18)
+    _release_case("RR19", "SetupStop", "B", _rr19)
+    _release_case("RR20", "SetupStop", "A", _rr20)
 
 
 def _record_pair(number, name, result):
@@ -2365,6 +2992,7 @@ def main():
     check_portable()
     _record_pair("S13", "scope in this worktree and a fresh clone", check_s13_fresh())
     _record_pair("S14", "shallow clone fails and an outside path fails", check_s14())
+    check_release()
     print("HASH", before, flush=True)
     coded_fail = _checklist()
     if coded_fail or any(not item[2] for item in RESULTS):
