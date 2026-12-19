@@ -40,8 +40,7 @@ _COMPARE_1 = (
 _STOP_1 = (
     "**Stop point 1.** You can stop here. You have measured one search setting with three "
     "numbers and read it question by question. Part 2 changes how the documents are cut and "
-    "measures again with the same questions. It takes about [AUTHOR RUN: minutes] minutes and "
-    "needs no API key."
+    "measures again with the same questions. It needs no API key."
 )
 _COMPARE_2 = (
     "Compare with your sentence: an average says that something changed, not what. In Step 1.4, "
