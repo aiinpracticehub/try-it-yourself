@@ -56,9 +56,12 @@ EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
 PART0_STOP = (
     "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, then run this cell again."
 )
-STOP_LINE = "Stopped here. See the message above."
+STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 VENV_STOP = (
-    "Create and activate a virtual environment first. The steps are in rag/part4/README.md."
+    "Create and activate a virtual environment first. The steps are in rag/part4/README.md. Then run Steps 0.1 and 0.2 again."
 )
 RESTART_STOP = (
     "Colab needs one restart to use the new numpy. Do Step 0.3. "
@@ -353,8 +356,8 @@ def stop_problems(text, message, kind):
     problems = []
     if text.count(message) != 1:
         problems.append("message count " + str(text.count(message)))
-    if text.count(STOP_LINE) != 1:
-        problems.append("stop line count " + str(text.count(STOP_LINE)))
+    if text.count(STOP_LINE[kind]) != 1:
+        problems.append("stop line count " + str(text.count(STOP_LINE[kind])))
     if "Traceback" in text or "NameError" in text:
         problems.append("traceback or NameError")
     if color not in text or label not in text:
@@ -1020,7 +1023,7 @@ def check_parts():
 
     session = tempfile.mkdtemp(prefix="part4-skip-")
     notebook = prepare(session, "local")
-    start = find_source(notebook, "## Part 1:")
+    start = find_source(notebook, "## **Part 1:")
     end = find_source(notebook, "checkpoint(1, two_searches)")
     notebook.cells = [cell for index, cell in enumerate(notebook.cells) if not start <= index <= end]
     search = find_source(notebook, "def combine")

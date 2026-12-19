@@ -65,7 +65,7 @@ def checkpoint(n: int, sentence: str) -> None:
             "Compare with your sentence: the keyword search matches words, and \"money back\" shares no word with the chunk about refunds. The semantic search matches meaning, and every warranty chunk is about the warranty, so the one that names the SB-300 did not stand out."
         )
         _stop_block(
-            "**Stop point 1.** You can stop here. You have run a semantic search and a keyword search on the same documents and seen each one miss a chunk the other finds. Part 2 combines the two lists and checks what that does. It takes about [AUTHOR RUN: minutes] minutes and needs no API key."
+            "**Stop point 1.** You can stop here. You have run a semantic search and a keyword search on the same documents and seen each one miss a chunk the other finds. Part 2 combines the two lists and checks what that does. It needs no API key."
         )
         return
     if n == 2:
