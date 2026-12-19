@@ -31,10 +31,6 @@ ENDS = ("[OUTPUT", "[PRINTS", "[STOPS", "[NOTE]", "**Expected")
 SOURCE = "9414fbb73268202b47728687d9c79fa15093ed79"
 # Found from this file, so a clone does not depend on a path outside the repository.
 EXPORTER = ROOT.parents[1] / "tools" / "export_html.py"
-_NO_HISTORY = (
-    "No main reference with shared history. Use a full clone "
-    "made with git clone --branch part8-publication."
-)
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
 FEEDBACK = (
@@ -1463,6 +1459,48 @@ def _git(repo, args):
     return subprocess.run(args, cwd=str(repo), capture_output=True, text=True)
 
 
+def _branch_name(repo):
+    result = _git(repo, ["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    name = result.stdout.strip()
+    if result.returncode != 0 or not name or name == "HEAD":
+        return ""
+    return name
+
+
+def _no_history(repo):
+    branch = _branch_name(repo) or "this branch"
+    return (
+        "No main reference with shared history. Use a full clone "
+        "made with git clone --branch " + branch + "."
+    )
+
+
+def _head_id(repo):
+    result = _git(repo, ["git", "rev-parse", "HEAD"])
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _same_head(source, clone):
+    source_id = _head_id(source)
+    clone_id = _head_id(clone)
+    if not source_id or source_id != clone_id:
+        return False, source_id + " " + clone_id
+    return True, source_id
+
+
+def _temporary_main(source):
+    """A clone of one branch has no local main to fetch. Create one only when needed."""
+    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode == 0:
+        return False
+    remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if remote.returncode == 0 and remote.stdout.strip():
+        made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
+        return made.returncode == 0
+    return False
+
+
 def _summary_field(text, label):
     return _summary_line(text, label)
 
@@ -1864,10 +1902,10 @@ def check_scope(repo=None):
         if merged.returncode == 0:
             base = merged.stdout.strip()
     if ref is None or not base:
-        return False, _NO_HISTORY
+        return False, _no_history(repo)
     diff = _git(repo, ["git", "diff", "--name-only", base, "HEAD"])
     if diff.returncode != 0:
-        return False, _NO_HISTORY
+        return False, _no_history(repo)
     paths = [line.strip().replace("\\", "/") for line in diff.stdout.splitlines() if line.strip()]
     bad_hist = [path for path in paths if not (path.startswith("rag/part8/") or path.startswith("tools/"))]
     detail = ref + ", " + str(len(paths)) + " paths"
@@ -1890,18 +1928,46 @@ def _record_pair(number, name, result):
         print(str(number) + " evidence " + detail, flush=True)
 
 
-def _clone_branch(dest):
-    """Clone this branch. A checkout of one branch has no local main to fetch."""
-    source = ROOT.parents[1]
-    created = False
-    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
-        remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
-        if remote.returncode == 0 and remote.stdout.strip():
-            made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
-            created = made.returncode == 0
+def _clone_for_scope(source, dest):
+    """Clone this branch. Create a temporary main only when the source has none."""
+    source = Path(source)
+    branch = _branch_name(source)
+    if not branch:
+        return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=_no_history(source))
+    created = _temporary_main(source)
     try:
         return subprocess.run(
-            ["git", "clone", "--branch", "part8-publication", str(source), str(dest)],
+            ["git", "clone", "--branch", branch, str(source), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if created:
+            _git(source, ["git", "branch", "-D", "main"])
+
+
+def _clone_shallow(source, dest, branch):
+    """Shallow clone of the branch under test, with origin/main present.
+
+    Git ignores --depth for a plain local path. A file URL keeps the clone
+    shallow. --no-single-branch keeps origin/main so the later scope check
+    fails for missing shared history, not for a missing main reference.
+    """
+    source = Path(source)
+    created = _temporary_main(source)
+    try:
+        return subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                "--branch",
+                branch,
+                source.as_uri(),
+                str(dest),
+            ],
             capture_output=True,
             text=True,
         )
@@ -1932,11 +1998,18 @@ def check_s13_fresh():
     ok, detail = check_scope()
     if not ok or "refs/" not in detail:
         return False, detail
+    source = ROOT.parents[1]
+    branch = _branch_name(source)
+    if not branch:
+        return False, _no_history(source)
     parent = Path(tempfile.mkdtemp(prefix="part8-s13-"))
     dest = parent / "clone"
-    cloned = _clone_branch(dest)
+    cloned = _clone_for_scope(source, dest)
     if cloned.returncode != 0:
         return False, (cloned.stderr or "clone failed")[-400:]
+    same, heads = _same_head(source, dest)
+    if not same:
+        return False, heads
     local_main = _git(dest, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"])
     if local_main.returncode == 0:
         return False, "fresh clone has local main"
@@ -1952,41 +2025,50 @@ def check_s13_fresh():
     only = dest / "main-only.txt"
     only.write_text("only on main\n", encoding="utf-8")
     committed = _commit_file(dest, only, "Commit only on main")
-    back = _git(dest, ["git", "checkout", "part8-publication"])
+    back = _git(dest, ["git", "checkout", branch])
     if committed.returncode != 0 or back.returncode != 0:
         return False, (committed.stderr or "") + (back.stderr or "")
+    same, heads = _same_head(source, dest)
+    if not same:
+        return False, heads
     still_ok, still_detail = check_scope(dest)
     if not still_ok or "main-only.txt" in still_detail or "refs/heads/main" not in still_detail:
         return False, still_detail
-    return True, detail + "; clone " + fresh_detail + "; after main " + still_detail
+    return True, branch + " " + heads + "; " + detail + "; clone " + fresh_detail + "; after main " + still_detail
 
 
 def check_s14():
+    source = ROOT.parents[1]
+    branch = _branch_name(source)
+    if not branch:
+        return False, _no_history(source)
     parent = Path(tempfile.mkdtemp(prefix="part8-s14-"))
     shallow = parent / "shallow"
-    cloned = subprocess.run(
-        [
-            "git",
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            "part8-publication",
-            str(ROOT.parents[1]),
-            str(shallow),
-        ],
-        capture_output=True,
-        text=True,
-    )
+    cloned = _clone_shallow(source, shallow, branch)
     if cloned.returncode != 0:
         return False, (cloned.stderr or "shallow clone failed")[-400:]
+    same, heads = _same_head(source, shallow)
+    if not same:
+        return False, heads
+    shallow_flag = _git(shallow, ["git", "rev-parse", "--is-shallow-repository"])
+    if shallow_flag.returncode != 0 or shallow_flag.stdout.strip() != "true":
+        return False, "shallow flag " + (shallow_flag.stdout or shallow_flag.stderr or "").strip()
+    count = _git(shallow, ["git", "rev-list", "--count", "HEAD"])
+    if count.returncode != 0 or count.stdout.strip() != "1":
+        return False, "shallow count " + (count.stdout or count.stderr or "").strip()
+    origin_main = _git(shallow, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if origin_main.returncode != 0 or not origin_main.stdout.strip():
+        return False, "shallow clone has no refs/remotes/origin/main"
     shallow_ok, shallow_detail = check_scope(shallow)
-    if shallow_ok or shallow_detail != _NO_HISTORY:
+    if shallow_ok or shallow_detail != _no_history(shallow):
         return False, "shallow " + shallow_detail
     fresh = parent / "fresh"
-    cloned = _clone_branch(fresh)
+    cloned = _clone_for_scope(source, fresh)
     if cloned.returncode != 0:
         return False, (cloned.stderr or "clone failed")[-400:]
+    same, fresh_heads = _same_head(source, fresh)
+    if not same:
+        return False, fresh_heads
     outside = fresh / "rag" / "part5" / "outside.txt"
     outside.parent.mkdir(parents=True)
     outside.write_text("outside the exercise\n", encoding="utf-8")
@@ -1996,7 +2078,7 @@ def check_s14():
     ok, detail = check_scope(fresh)
     if ok or "rag/part5/outside.txt" not in detail:
         return False, detail
-    return True, "shallow failed; named rag/part5/outside.txt"
+    return True, branch + " " + heads + "; shallow failed; named rag/part5/outside.txt"
 
 
 def _guard(fn):
