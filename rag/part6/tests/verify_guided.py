@@ -3,7 +3,7 @@
 
 From rag/part6, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v3>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v4>"
 """
 
 import argparse
@@ -28,6 +28,10 @@ CELL = re.compile(r"^\*\*\[(MD|CODE)\] Cell (\d+)\*\*$")
 ENDS = ("[OUTPUT", "[PRINTS", "[STOPS", "[NOTE]", "**Expected")
 FAKE_KEY = "fixture-key-9f3c"
 SOURCE = "9414fbb73268202b47728687d9c79fa15093ed79"
+STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 CONTACT = (
     "Still stuck? Write to hello@aiinpracticehub.com. "
     "Please leave out API keys, passwords and other private details."
@@ -38,7 +42,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V3_SHA = "53dd1bd4449dfe5f40aeba3123a87ec38c8b523ab55098c5dbc69b335656c122"
+READER_V4_SHA = "9b82c0347395f885117399bda30d0de09160918e02fb5091b1b511314d1d053a"
 _NO_HISTORY = (
     "No main reference with shared history. Use a full clone "
     "made with git clone --branch part6-guided-pilot."
@@ -507,7 +511,7 @@ def check_stops():
     later = bool(notebook.cells[1].get("outputs"))
     yours = (
         text.count("Fill in the empty quotes in this cell, then run it again.") == 1
-        and text.count("Stopped here. See the message above.") == 1
+        and text.count(STOP_LINE['next']) == 1
         and "Traceback" not in text
         and not later
     )
@@ -532,7 +536,7 @@ def check_stops():
     return (
         yours
         and problem_text.count("Git is not installed") == 1
-        and problem_text.count("Stopped here. See the message above.") == 1
+        and problem_text.count(STOP_LINE['problem']) == 1
         and "Traceback" not in problem_text
         and "show_details()" in problem_text
     )
@@ -849,7 +853,7 @@ def main():
     _record_pair("C2", "typed confirmation uses the kernel input", check_c2())
     _record_pair("W1", "what happened prints only for the exercise prompts", check_w1(local_requests))
     _record_pair("W2", "stop point 2 has two forms", check_w2())
-    _record_pair("N1", "notebook and printed texts match reader copy v3", check_n1(args.reader_copy, reader_cells))
+    _record_pair("N1", "notebook and printed texts match reader copy v4", check_n1(args.reader_copy, reader_cells))
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -892,7 +896,7 @@ def check_s9(url, full_text):
     stopped_ok = (
         stopped is not None
         and blob.count(message) == 1
-        and "Stopped here. See the message above." in output_text(notebook.cells[stopped])
+        and STOP_LINE['next'] in output_text(notebook.cells[stopped])
         and "Traceback" not in blob
         and "NameError" not in blob
         and not later
@@ -972,7 +976,7 @@ def check_credentials():
     return (
         all(item not in blob for item in hidden)
         and "the provider rejected the key (status 401)" in text
-        and "Stopped here. See the message above." in text
+        and STOP_LINE['problem'] in text
     )
 
 
@@ -1448,7 +1452,7 @@ def check_q8():
         and len(stand.requests) == 0
         and ask_text.count(INTERRUPTED) == 1
         and ask_text.count("Nothing was sent.") == 1
-        and ask_text.count("Stopped here. See the message above.") == 1
+        and ask_text.count(STOP_LINE['next']) == 1
         and "Traceback" not in ask_text
         and not notebook.cells[2].get("outputs")
     )
@@ -2526,7 +2530,7 @@ def check_n1(reader_path, reader_cells):
     import guided.live as live
 
     digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
-    if digest != READER_V3_SHA:
+    if digest != READER_V4_SHA:
         return False, "reader hash " + digest
     notebook = load_nb()
     if len(notebook.cells) != len(reader_cells):

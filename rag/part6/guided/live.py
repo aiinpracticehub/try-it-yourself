@@ -9,6 +9,7 @@ from pathlib import Path
 
 from guided.setup import (
     GuidedStop,
+    _STOP_LINE,
     _in_notebook,
     current_session_id,
     in_colab,
@@ -329,10 +330,8 @@ def _begin_turn(text):
 def _end_turn(text):
     show_plain("Nothing was sent.")
     if _in_notebook():
-        raise GuidedStop("Stopped here. See the message above.")
-    raise GuidedStop(
-        "Your turn: " + text + "\nNothing was sent.\nStopped here. See the message above."
-    )
+        raise GuidedStop(_STOP_LINE["next"])
+    raise GuidedStop("Your turn: " + text + "\nNothing was sent.\n" + _STOP_LINE["next"])
 
 
 def _reader_confirms(label):
