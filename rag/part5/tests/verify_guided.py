@@ -3,7 +3,7 @@
 
 From rag/part5, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v11>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v12>"
 """
 
 import argparse
@@ -22,6 +22,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
 D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
+COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
+UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
+STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 SHOW_CHUNK_GUIDANCE = (
     'Add the setting of the table this id comes from, copied from the cell that made the table, '
     'for example show_chunk("troubleshooting-guide#10", ("recursive", 500, 0)). '
@@ -46,8 +52,7 @@ STOP1_COMPARE = (
 )
 STOP1_BLOCK = (
     "**Stop point 1.** You can stop here. You have run a real embedding "
-    "model and a real search, and explained a miss. Part 2 takes about "
-    "[AUTHOR RUN: minutes] minutes and needs no key."
+    "model and a real search, and explained a miss. Part 2 needs no key."
 )
 NINE_SETTINGS = (
     ("fixed", 250, 0),
@@ -1145,11 +1150,11 @@ def check_message_once():
     second = output_text(notebook.cells[1])
     return (
         first.count(yours) == 1
-        and first.count("Stopped here. See the message above.") == 1
+        and first.count(STOP_LINE["next"]) == 1
         and "Traceback" not in first
         and "Your turn: " + yours not in first
         and second.count("Git is not installed, and it is needed") == 1
-        and second.count("Stopped here. See the message above.") == 1
+        and second.count(STOP_LINE["problem"]) == 1
         and "Traceback" not in second
         and "Problem: Git is not installed" not in second
     )
@@ -1236,7 +1241,7 @@ def check_credentials():
     return (
         not leaked
         and "the provider rejected the key (status 401)" in text
-        and "Stopped here. See the message above." in text
+        and STOP_LINE["problem"] in text
     )
 
 
@@ -2935,7 +2940,7 @@ def check_q8():
         and len(stand.requests) == 0
         and ask_text.count("An earlier request for this step was interrupted") == 1
         and ask_text.count("Nothing was sent.") == 1
-        and ask_text.count("Stopped here. See the message above.") == 1
+        and ask_text.count(STOP_LINE["next"]) == 1
         and "Traceback" not in ask_text
         and not notebook.cells[2].get("outputs")
     )
@@ -3918,17 +3923,20 @@ def check_n1(reader_cells):
 
     current = load_nb()
     shown = subprocess.run(
-        ["git", "show", D013_BASELINE + ":rag/part5/part5_guided.ipynb"],
+        ["git", "show", COMMIT1 + ":rag/part5/part5_guided.ipynb"],
         cwd=_repo(),
         capture_output=True,
     )
     if shown.returncode != 0:
-        return False, "baseline notebook unreadable"
+        return False, "commit 1 notebook unreadable"
     baseline = nbformat.reads(shown.stdout.decode("utf-8"), as_version=4)
     diffs = []
+    code_diffs = []
     for index, (cell, old) in enumerate(zip(current.cells, baseline.cells), start=1):
         if cell_text(cell) != cell_text(old) or cell.cell_type != old.cell_type:
             diffs.append(index)
+            if cell.cell_type == "code" or old.cell_type == "code":
+                code_diffs.append(index)
     same = len(current.cells) == len(reader_cells)
     if same:
         for cell, (kind, source) in zip(current.cells, reader_cells):
@@ -3952,7 +3960,9 @@ def check_n1(reader_cells):
     _kind, _stopped, stop2 = _capture_call(checks.checkpoint, 2, "the method mattered")
     _kind, _stopped, stop1 = _capture_call(checks.checkpoint, 1, "the answer never names the product")
     printed = printed and guidance and STOP2_COMPARE in stop2 and STOP1_BLOCK in stop1
-    ok = same and diffs == [8, 23, 27, 28, 31, 49, 57, 62] and printed
+    next_line = "Next: Part 3 asks a real model and needs your own API key. With no key or little time, go to Part 4. It needs no key."
+    printed = printed and next_line in stop2 and STOP_LINE["next"] not in stop2
+    ok = same and diffs == UX_TEXT_CELLS and not code_diffs and printed
     return ok, "diffs " + ",".join(str(item) for item in diffs)
 
 
@@ -4310,7 +4320,7 @@ def run_closure_checks(reader_cells, local):
     _record_check("A9", "first-use additions change no behavior", check_a9)
     _record_check("A10", "only the allowed files and helpers changed", check_a10)
     _record_check("D12-08", "reader copy expected values still hold", lambda: check_d01208(local))
-    _record_check("N1", "notebook matches reader copy v11", lambda: check_n1(reader_cells))
+    _record_check("N1", "notebook matches reader copy v12", lambda: check_n1(reader_cells))
     _record_check("S13", "scope check", check_s13)
     _record_check("S14", "shallow clone and an outside path", check_s14)
     _record_check("V3", "portable paths", check_portable)

@@ -61,8 +61,7 @@ def checkpoint(n, sentence):
         show_markdown(
             '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
             "**Stop point 1.** You can stop here. You have run a real embedding "
-            "model and a real search, and explained a miss. Part 2 takes about "
-            "[AUTHOR RUN: minutes] minutes and needs no key.\n\n</div>"
+            "model and a real search, and explained a miss. Part 2 needs no key.\n\n</div>"
         )
         return
     show_markdown(
@@ -80,9 +79,8 @@ def checkpoint(n, sentence):
         "</div>"
     )
     show_markdown(
-        "Next: Part 3 asks a real model and needs your own API key. It takes "
-        "about [AUTHOR RUN: minutes] minutes. With no key or little time, go to "
-        "Part 4. It needs no key."
+        "Next: Part 3 asks a real model and needs your own API key. With no key "
+        "or little time, go to Part 4. It needs no key."
     )
 
 
