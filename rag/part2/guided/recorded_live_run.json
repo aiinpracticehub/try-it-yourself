@@ -1,1 +1,11 @@
-{"status": "NOT RECORDED"}
+{
+  "status": "RECORDED",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "date": "December 20, 2026",
+  "answers": {
+    "question alone": "Thank you for reaching out to TechNova product support! \n\nYou have **30 days** from the date of purchase to return your WH-1000 headphones for a full refund or exchange. To be eligible for a return, the item must be in its original packaging and include all accessories. \n\nWould you like help starting a return or finding your receipt?",
+    "with the passage": "You have a **15-day return window** to return your WH-1000. \n\nPlease note that this 15-day return period begins on the **date of delivery** shown in your Orders (not the purchase date), and the product must be in its original packaging with all included accessories, cables, and documentation. If the item has been opened, it is still eligible as long as it is undamaged and complete, though opened electronics are subject to a 10 percent restocking fee deducted from the refund.",
+    "changed passage": "Based on TechNova's return policy, you have a **20-day return window** to return a product. This return period begins on the date of delivery shown in your Orders, rather than the date of purchase. \n\nPlease note that if the item has been opened, it is still eligible within that same 20-day window as long as it is undamaged and complete, though opened electronics are subject to a 10 percent restocking fee deducted from your refund."
+  }
+}

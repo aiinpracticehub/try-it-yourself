@@ -64,6 +64,7 @@ _WHAT = {
 _QUESTION = "How long do I have to return my WH-1000?"
 _QUESTION_LINE = "Question: How long do I have to return my WH-1000?"
 _PROMPT_LENGTH = 1061
+RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
 
 
 def _prompt_key(messages):
@@ -485,7 +486,7 @@ def _send(messages, test_url, timeout):
 
 def show_recorded_run():
     require_ready()
-    path = Path(__file__).resolve().parent / "recorded_live_run.json"
+    path = RECORDING_PATH
     data = {}
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
