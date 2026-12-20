@@ -3918,6 +3918,137 @@ def check_d01208(notebook):
     return not missing, "expected values hold" if not missing else "missing " + ", ".join(missing)
 
 
+def _prompt_hash(messages):
+    return hashlib.sha256(
+        json.dumps(messages, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _arm_real_live(session, url):
+    import importlib
+
+    import guided.live as live
+    import guided.setup as setup
+
+    # Earlier checks stub _chunks_for. H1 needs the real retrieval for each setting.
+    live = importlib.reload(live)
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    setup.get_project()
+    setup.mark_for_tests(fetched=True, ready=True)
+    live._PROVIDER = "gemini"
+    live._KEY = FAKE_KEY
+    live._CONFIRMED = False
+    return live, setup
+
+
+def check_h1():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 6).start()
+    session = tempfile.mkdtemp(prefix="part5-h1-")
+    try:
+        live, setup = _arm_real_live(session, stand.url)
+        _caught_ask(live, ("recursive", 500, 0))
+        _caught_ask(live, ("fixed", 1000, 100))
+        records = setup.read_requests()
+    finally:
+        stand.close()
+    if len(records) != 6 or len(stand.requests) != 6:
+        return False, "records %s requests %s" % (len(records), len(stand.requests))
+    hashes = {"recursive-500-0": set(), "fixed-1000-100": set()}
+    for record, sent in zip(records, stand.requests):
+        messages = sent.get("body", {}).get("messages")
+        expected = _prompt_hash(messages)
+        if record.get("prompt") != expected:
+            return False, "hash mismatch for record " + str(record.get("number"))
+        hashes.setdefault(record.get("setting"), set()).add(record.get("prompt"))
+    default_hashes = hashes.get("recursive-500-0", set())
+    changed_hashes = hashes.get("fixed-1000-100", set())
+    ok = (
+        len(default_hashes) == 1
+        and len(changed_hashes) == 1
+        and default_hashes != changed_hashes
+        and all(record.get("prompt") for record in records)
+    )
+    detail = "default %s changed %s" % (
+        next(iter(default_hashes), ""),
+        next(iter(changed_hashes), ""),
+    )
+    return ok, detail
+
+
+def check_h2():
+    session = tempfile.mkdtemp(prefix="part5-h2-")
+    live, setup = _arm_live(session, "http://127.0.0.1:9/v1")
+    stored = [
+        {
+            "setting": "recursive-500-0",
+            "number": 1,
+            "time": "2026-12-20T10:00:01",
+            "kind": "stand-in",
+            "provider": "gemini",
+            "model": "stand-in",
+            "outcome": "ok",
+            "text": "stored answer 1",
+            "session_id": "earlier",
+        },
+        {
+            "setting": "recursive-500-0",
+            "number": 2,
+            "time": "2026-12-20T10:00:02",
+            "kind": "stand-in",
+            "provider": "gemini",
+            "model": "stand-in",
+            "outcome": "pending",
+            "session_id": "earlier",
+        },
+    ]
+    _write_json(session, "part5_pilot_requests.json", stored)
+    try:
+        text = _caught_ask(live)
+        records = setup.read_requests()
+    except Exception as exc:
+        return False, type(exc).__name__
+    unknown = [item for item in records if item.get("outcome") == "unknown"]
+    ok = (
+        "stored answer 1" in text
+        and "Nothing was sent this time." in text
+        and len(records) == 2
+        and len(unknown) == 1
+        and "prompt" not in records[0]
+        and "Traceback" not in text
+        and "An earlier request for this step was interrupted" in text
+    )
+    return ok, "old request file still reads"
+
+
+def check_h3():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 6).start()
+    session = tempfile.mkdtemp(prefix="part5-h3-")
+    try:
+        live, setup = _arm_real_live(session, stand.url)
+        _caught_ask(live, ("recursive", 500, 0))
+        _caught_ask(live, ("fixed", 1000, 100))
+        first = len(stand.requests)
+        _caught_ask(live, ("recursive", 500, 0))
+        second = len(stand.requests)
+        records = setup.read_requests()
+        blob = json.dumps(records)
+    finally:
+        stand.close()
+    leaked = FAKE_KEY in blob or any(FAKE_KEY in str(item.get("prompt", "")) for item in records)
+    ok = first == 6 and second == 6 and not leaked and all("prompt" in item for item in records)
+    return ok, "requests %s then %s" % (first, second)
+
+
 def check_n1(reader_cells):
     import nbformat
 
@@ -4321,6 +4452,9 @@ def run_closure_checks(reader_cells, local):
     _record_check("A10", "only the allowed files and helpers changed", check_a10)
     _record_check("D12-08", "reader copy expected values still hold", lambda: check_d01208(local))
     _record_check("N1", "notebook matches reader copy v12", lambda: check_n1(reader_cells))
+    _record_check("H1", "each request record stores the prompt hash", check_h1)
+    _record_check("H2", "a request file without prompt still reads", check_h2)
+    _record_check("H3", "request count and credential checks stay the same", check_h3)
     _record_check("S13", "scope check", check_s13)
     _record_check("S14", "shallow clone and an outside path", check_s14)
     _record_check("V3", "portable paths", check_portable)

@@ -1,6 +1,8 @@
 # AI in Practice Hub | https://aiinpracticehub.com
 """Connect to a model, show the message, and keep the six-request cap."""
 
+import hashlib
+import json
 import os
 from datetime import datetime
 
@@ -353,6 +355,9 @@ def ask_model(qid, setting, expectation, _timeout=None):
     question = next(item["text"] for item in evidence.load_rules()["questions"] if item["id"] == qid)
     chunks = _chunks_for(qid, setting)
     messages = _messages(question, chunks)
+    prompt_hash = hashlib.sha256(
+        json.dumps(messages, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     test_url = os.environ.get("PART5_GUIDED_TEST_BASE_URL", "").strip()
     kind = "stand-in" if test_url else "live"
     received = []
@@ -369,6 +374,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
             "model": generation.model_name(_PROVIDER),
             "outcome": "pending",
             "session_id": current_session_id(),
+            "prompt": prompt_hash,
         }
         stored = read_requests()
         stored.append(record)
