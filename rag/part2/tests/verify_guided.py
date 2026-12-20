@@ -3,7 +3,7 @@
 
 From rag/part2, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v5>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v6>"
 """
 
 import argparse
@@ -40,7 +40,11 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V5_SHA = "3d3307c374ff14da9b8d822959fadb1055379a176f146a67f04e1b31da527516"
+READER_V6_SHA = "f9aa86bc5e6cbfa826470409715a3dced879e0dc1419cec33e3d72479a6893d1"
+STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 _NO_HISTORY = (
     "No main reference with shared history. Use a full clone "
     "made with git clone --branch publish-part2."
@@ -491,7 +495,7 @@ def main():
     _record_pair("S14", "shallow clone and an outside path fail scope", check_s14())
     record("V3", "the test file holds no drive path and no user name", check_v3())
     record("S13files", "portable files", check_portable())
-    _record_pair("N1", "notebook and printed texts match reader copy v5", check_n1(args.reader_copy, reader_cells))
+    _record_pair("N1", "notebook and printed texts match reader copy v6", check_n1(args.reader_copy, reader_cells))
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -531,7 +535,7 @@ def check_stops():
     later = bool(notebook.cells[1].get("outputs"))
     yours = (
         text.count("Fill in the empty quotes in this cell, then run it again.") == 1
-        and text.count("Stopped here. See the message above.") == 1
+        and text.count(STOP_LINE["next"]) == 1
         and "Traceback" not in text
         and not later
     )
@@ -556,7 +560,7 @@ def check_stops():
     return (
         yours
         and problem_text.count("Git is not installed") == 1
-        and problem_text.count("Stopped here. See the message above.") == 1
+        and problem_text.count(STOP_LINE["problem"]) == 1
         and "Traceback" not in problem_text
         and "show_details()" in problem_text
     )
@@ -587,7 +591,7 @@ def check_parts(url):
         PART1_STOP in text3
         and "NameError" not in text3
         and "Traceback" not in text3
-        and "Stopped here. See the message above." in text3
+        and STOP_LINE["next"] in text3
     )
     return part1 and part2 and skipped
 
@@ -792,7 +796,7 @@ def check_credentials():
     return (
         all(item not in blob for item in hidden)
         and "the provider rejected the key (status 401)" in text
-        and "Stopped here. See the message above." in text
+        and STOP_LINE["problem"] in text
     )
 
 
@@ -2519,7 +2523,7 @@ def check_q8():
         and len(stand.requests) == 0
         and ask_text.count(INTERRUPTED) == 1
         and ask_text.count("Nothing was sent.") == 1
-        and ask_text.count("Stopped here. See the message above.") == 1
+        and ask_text.count(STOP_LINE["next"]) == 1
         and "Traceback" not in ask_text
         and not notebook.cells[2].get("outputs")
     )
@@ -3115,7 +3119,7 @@ def check_n1(reader_path, reader_cells):
     import guided.live as live
 
     digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
-    if digest != READER_V5_SHA:
+    if digest != READER_V6_SHA:
         return False, "reader hash " + digest
     notebook = load_nb()
     if len(notebook.cells) != len(reader_cells):
@@ -3141,7 +3145,7 @@ def check_n1(reader_path, reader_cells):
         for index, (now, then) in enumerate(zip(notebook.cells, old.cells), start=1)
         if cell_text(now) != cell_text(then)
     ]
-    if differed != [15, 17, 19, 21, 25, 32]:
+    if differed != [1, 2, 4, 6, 7, 9, 12, 15, 17, 19, 21, 22, 25, 32]:
         return False, "cells differed " + str(differed)
     reader = Path(reader_path).read_text(encoding="utf-8")
     wanted = {}

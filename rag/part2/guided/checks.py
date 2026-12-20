@@ -43,8 +43,7 @@ def checkpoint(n, sentence):
             '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
             "**Stop point 1.** You can stop here. You have run a real search and "
             "built the two prompts a RAG system chooses between. Part 2 sends them "
-            "to a real model. It takes about [AUTHOR RUN: minutes] minutes and "
-            "needs your own API key.\n\n</div>"
+            "to a real model. It needs your own API key.\n\n</div>"
         )
         return
     show_plain(

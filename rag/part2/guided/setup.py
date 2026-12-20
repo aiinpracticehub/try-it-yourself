@@ -29,6 +29,10 @@ CONTACT_LINE = (
     "Still stuck? Write to hello@aiinpracticehub.com. "
     "Please leave out API keys, passwords and other private details."
 )
+_STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
 
 
 class GuidedStop(Exception):
@@ -72,8 +76,8 @@ def _in_notebook():
 
 
 def stop(kind, text, detail=None):
-    # In a notebook the block carries the message and the stop line is one
-    # fixed sentence. Outside IPython the stop line is the whole labeled message.
+    # In a notebook the block carries the message and the stop line names
+    # its kind. Outside IPython the stop line is the whole labeled message.
     text = scrub(text)
     if kind == "problem":
         shown = text.rstrip()
@@ -83,12 +87,12 @@ def stop(kind, text, detail=None):
         log_event("problem", message=shown, detail=logged)
         if _in_notebook():
             show_block("problem", shown)
-            raise GuidedStop("Stopped here. See the message above.")
+            raise GuidedStop(_STOP_LINE["problem"])
         raise GuidedStop("Problem: " + shown)
     if kind in _BLOCK:
         if _in_notebook():
             show_block(kind, text)
-            raise GuidedStop("Stopped here. See the message above.")
+            raise GuidedStop(_STOP_LINE[kind])
         raise GuidedStop(_BLOCK[kind][1] + ": " + text)
     show_plain(text)
     raise GuidedStop(text)
@@ -418,7 +422,7 @@ def install_requirements():
         stop(
             "next",
             "Create and activate a virtual environment first. "
-            "The steps are in rag/part2/README.md.",
+            "The steps are in rag/part2/README.md. Then run Steps 0.1 and 0.2 again.",
         )
     requirements = project_dir() / "part5" / "requirements.txt"
     result = subprocess.run(
