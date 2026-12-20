@@ -4440,6 +4440,22 @@ def _path_marks(text):
     return slash in cleaned or drive is not None
 
 
+def _approved_nul_split():
+    return "others.split(" + chr(34) + chr(92) + "0" + chr(34) + ")"
+
+
+def _allow_cell3_nul_split(path, cell_index, text):
+    """Drop the one approved Cell 3 split, and only when that cell is judged alone."""
+    if Path(path).resolve() != NOTEBOOK.resolve():
+        return text
+    if cell_index != 2:
+        return text
+    needle = _approved_nul_split()
+    if text.count(needle) != 1:
+        return text
+    return text.replace(needle, "", 1)
+
+
 def _portable_names():
     names = []
     for name in (os.environ.get("USERNAME", ""), Path.home().name):
@@ -4473,10 +4489,18 @@ def check_portable():
             bad.append(path.name + " cr")
         text = _text_for_paths(path, data)
         sample = text
+        if path.suffix == ".ipynb":
+            import nbformat
+
+            notebook = nbformat.reads(data.decode("utf-8"), as_version=4)
+            sample = "\n".join(
+                _allow_cell3_nul_split(path, index, cell_text(cell))
+                for index, cell in enumerate(notebook.cells)
+            )
         if path.name == "README.md":
             for block in windows:
                 sample = sample.replace(block, "")
-        visible = sample.replace("gursharanmakol", "")
+        visible = text.replace("gursharanmakol", "")
         named = any(name in visible for name in names)
         if path.name == "verify_guided.py":
             slash = chr(92)
@@ -4485,9 +4509,67 @@ def check_portable():
             if named or marker in text or drive:
                 bad.append(path.name)
             continue
-        if _path_marks(sample) or named:
+        marked = _path_marks(sample)
+        if path.suffix == ".ipynb":
+            slash = chr(92)
+            drive = re.search("(?<![A-Za-z])[A-Za-z]:" + re.escape(slash) + "[A-Za-z]", text)
+            marked = marked or drive is not None
+        if marked or named:
             bad.append(path.name)
     return not bad, ", ".join(bad)
+
+
+def _fixture_marked(path, cell_index, text):
+    names = _portable_names()
+    judged = _allow_cell3_nul_split(path, cell_index, text)
+    visible = text.replace("gursharanmakol", "")
+    named = any(name in visible for name in names)
+    slash = chr(92)
+    drive = re.search("(?<![A-Za-z])[A-Za-z]:" + re.escape(slash) + "[A-Za-z]", text)
+    return _path_marks(judged) or named or drive is not None
+
+
+def check_pf1():
+    notebook = NOTEBOOK
+    markdown = ROOT / "README.md"
+    cell3 = cell_text(load_nb().cells[2])
+    approved = _approved_nul_split()
+    line = "        p for p in " + approved + " if p.endswith(runnable)"
+    slash = chr(92)
+    drive = "C:" + slash + "Users" + slash + "example" + slash + "notes.txt"
+    bare = "data" + slash + "chunks.txt"
+    other = "items.split(" + chr(34) + chr(92) + "0" + chr(34) + ")"
+    names = _portable_names()
+    cases = [
+        ("a", notebook, 2, cell3, False),
+        ("b", notebook, 2, line, False),
+        ("c", notebook, 2, line + "\n" + drive, True),
+        ("d", notebook, 2, line + "\n" + bare, True),
+        ("e", notebook, 2, line.replace(approved, other), True),
+        ("f", notebook, 2, line + "\n" + line, True),
+        ("g", notebook, 3, line, True),
+        ("h", markdown, 2, line, True),
+    ]
+    results = []
+    ok = True
+    for label, path, index, text, expect_marked in cases:
+        marked = _fixture_marked(path, index, text)
+        passed = marked is expect_marked
+        outcome = "rejected, marked" if marked else "accepted, no mark"
+        print("PF1 " + label + " " + ("pass" if passed else "FAIL") + " " + outcome, flush=True)
+        results.append(label + " " + ("pass" if passed else "FAIL"))
+        ok = ok and passed
+    if not names:
+        print("PF1 i skipped _portable_names() is empty on this machine", flush=True)
+        results.append("i skipped")
+    else:
+        marked = _fixture_marked(notebook, 2, line + "\n" + names[0])
+        passed = marked is True
+        outcome = "rejected, marked" if marked else "accepted, no mark"
+        print("PF1 i " + ("pass" if passed else "FAIL") + " " + outcome, flush=True)
+        results.append("i " + ("pass" if passed else "FAIL"))
+        ok = ok and passed
+    return ok, "; ".join(results)
 
 
 def _checklist():
@@ -5276,28 +5358,58 @@ def check_rc3():
 
 def check_e400():
     from fake_provider import StandIn
-    import guided.setup as setup
+    import nbformat
 
     stand = StandIn(["400"]).start()
     session = tempfile.mkdtemp(prefix="part5-e400-")
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "sys.path.insert(0, r'%s')\n"
+            "import guided.live as live\n"
+            "import guided.setup as setup\n"
+            "setup.get_project()\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live._PROVIDER = 'gemini'\n"
+            "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
+            "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n"
+            % str(ROOT)
+        )
+    ]
+    saved = {
+        key: os.environ.get(key)
+        for key in (
+            "PART5_GUIDED_SESSION_DIR",
+            "PART5_GUIDED_TEST_BASE_URL",
+            "PART5_GUIDED_GETPASS",
+            "PART5_GUIDED_CONFIRM",
+        )
+    }
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ.pop("PART5_GUIDED_CONFIRM", None)
+    details = []
     try:
-        live, setup = _arm_real_live(session, stand.url)
-        text = _caught_ask(live, ("recursive", 500, 0))
-        shown = []
-        setup.show_plain = lambda line, box=shown: box.append(line)
+        execute_indexes(notebook, [0])
+        import guided.setup as setup
+
+        setup.show_plain = lambda line, box=details: box.append(line)
         setup.show_details()
-        details = "\n".join(shown)
         records = setup.read_requests()
         log = (Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8")
         request_blob = (Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8")
-        notebook = (ROOT / "part5_guided.ipynb").read_text(encoding="utf-8")
-        blob = text + details + log + request_blob + notebook
+        committed = (ROOT / "part5_guided.ipynb").read_text(encoding="utf-8")
+        text = output_text(notebook.cells[0])
+        executed = nbformat.writes(notebook)
+        blob = text + executed + log + request_blob + "\n".join(details) + committed
         hidden = (FAKE_KEY, "E400MARKER", "API key not valid", "API_KEY_INVALID", "Bearer ")
         leaked = [item for item in hidden if item in blob]
         ok = (
             "the provider reported an error (status 400)" in text
             and "rejected the key" not in text
-            and STOP_LINE["problem"] in text
+            and text.count(STOP_LINE["problem"]) == 1
             and len(records) == 1
             and records[0].get("outcome") == "error"
             and records[0].get("status") == 400
@@ -5309,6 +5421,11 @@ def check_e400():
         return ok, "status 400"
     finally:
         stand.close()
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def check_placeholders():
@@ -5316,7 +5433,7 @@ def check_placeholders():
     for needle in ("[AUTHOR RUN", "__HELPERS__"):
         result = subprocess.run(
             [
-                "git", "grep", "-n", needle, "HEAD", "--",
+                "git", "grep", "-F", "-n", needle, "HEAD", "--",
                 "rag/part5/part5_guided.ipynb", "rag/part5/guided", "rag/part5/README.md",
             ],
             cwd=_repo(),
@@ -5325,8 +5442,11 @@ def check_placeholders():
         )
         if result.returncode == 0:
             found.append(needle)
-        elif result.returncode != 1:
-            return False, "git grep failed"
+        elif result.returncode == 1:
+            continue
+        else:
+            err = (result.stderr or result.stdout or "").strip().splitlines()
+            return False, err[-1] if err else "git grep failed"
     return not found, "none" if not found else ",".join(found)
 
 
@@ -5383,6 +5503,7 @@ def run_closure_checks(reader_cells, local, reader_path):
     _record_check("S13", "scope check", check_s13)
     _record_check("S14", "shallow clone and an outside path", check_s14)
     _record_check("V3", "portable paths", check_portable)
+    _record_check("PF1", "portable-path allowance fixtures", check_pf1)
     run_release_checks()
     _record_check("RS1", "genuine shallow clone", check_rs1)
     _record_check("HELPERS", "Cell 3 helpers tree", check_helpers_value)
