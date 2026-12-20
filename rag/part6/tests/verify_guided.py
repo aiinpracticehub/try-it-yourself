@@ -876,6 +876,7 @@ def main():
     record("S11", "header logo", check_logo(local))
     record("S12", "feedback once, before the copyright", check_feedback(text))
     record("S13", "portable files", check_portable())
+    check_pf1()
     _record_pair("O1", "summary names a sent request that got no answer", check_o1())
     _record_pair("O2", "a session with no request says no call was made", check_o2())
     _record_pair("O3", "a missing recording is not a viewed run", check_o3())
@@ -2037,6 +2038,49 @@ def _path_marks(text):
     return slash in cleaned or drive is not None
 
 
+def _drive_path_in(text):
+    slash = chr(92)
+    escaped = re.escape(slash)
+    return re.search("(?<![A-Za-z])[A-Za-z]:" + escaped + "[A-Za-z]", text) is not None
+
+
+# The approved release Cell 3 splits Git's NUL-separated listing with this exact string.
+CELL3_NUL_SPLIT = 'others.split("' + chr(92) + '0")'
+CELL3_NUL_SPLIT_LINE = "p for p in " + CELL3_NUL_SPLIT + " if p.endswith(runnable)"
+
+
+def _allow_cell3_nul_split(path, is_cell3, text):
+    """Remove one approved Cell 3 NUL-split string. Every other text is unchanged."""
+    try:
+        same_notebook = Path(path).resolve() == NOTEBOOK.resolve()
+    except OSError:
+        same_notebook = False
+    if not same_notebook or not is_cell3:
+        return text
+    if text.count(CELL3_NUL_SPLIT) != 1:
+        return text
+    return text.replace(CELL3_NUL_SPLIT, "", 1)
+
+
+def _notebook_path_sample(path, data):
+    """Notebook cell text for path marks. Only Cell 3 may drop the approved NUL-split."""
+    import nbformat
+
+    notebook = nbformat.reads(data.decode("utf-8"), as_version=4)
+    judged = []
+    for index, cell in enumerate(notebook.cells):
+        judged.append(_allow_cell3_nul_split(path, index == 2, cell_text(cell)))
+    return "\n".join(judged)
+
+
+def _portable_fixture_rejected(path, text, is_cell3):
+    """True when the portable-file rules would reject this synthetic text."""
+    judged = _allow_cell3_nul_split(path, is_cell3, text)
+    visible = text.replace("gursharanmakol", "")
+    named = any(name in visible for name in _portable_names())
+    return _path_marks(judged) or _drive_path_in(text) or named
+
+
 def _portable_names():
     """Names a path on this computer would carry. USERNAME is empty on macOS and Linux."""
     names = []
@@ -2084,7 +2128,12 @@ def check_portable():
             if named:
                 bad.append(path.name)
             continue
-        if _path_marks(sample) or named:
+        marks_text = sample
+        if path.resolve() == NOTEBOOK.resolve():
+            marks_text = _notebook_path_sample(path, data)
+        # Name and drive-path checks stay on the unmodified text. The Cell 3
+        # allowance applies only before leftover-backslash marks.
+        if _path_marks(marks_text) or _drive_path_in(sample) or named:
             bad.append(path.name)
     names = "\n".join(path.read_text(encoding="utf-8") for path in (ROOT / "guided").glob("*.py"))
     names += "\n" + (ROOT / "README.md").read_text(encoding="utf-8")
@@ -2094,6 +2143,74 @@ def check_portable():
     needles += ["question" + " alone", "with the " + "passage", "changed " + "passage", "part" + "2", "PART" + "2"]
     leaked = [needle for needle in needles if needle in names]
     return not bad and not leaked
+
+
+def check_pf1():
+    """Portable-path allowance fixtures. Each case reports its own result."""
+    notebook = NOTEBOOK
+    markdown = ROOT / "README.md"
+    cell3 = cell_text(load_nb().cells[2])
+    approved = CELL3_NUL_SPLIT_LINE
+    other_split = 'items.split("' + chr(92) + '0")'
+    names = _portable_names()
+    cases = [
+        ("PF1a", "portable-path allowance fixture a", notebook, True, cell3, False),
+        ("PF1b", "portable-path allowance fixture b", notebook, True, approved, False),
+        (
+            "PF1c",
+            "portable-path allowance fixture c",
+            notebook,
+            True,
+            approved + "\nC:" + chr(92) + "Users" + chr(92) + "example" + chr(92) + "notes.txt",
+            True,
+        ),
+        (
+            "PF1d",
+            "portable-path allowance fixture d",
+            notebook,
+            True,
+            approved + "\ndata" + chr(92) + "chunks.txt",
+            True,
+        ),
+        (
+            "PF1e",
+            "portable-path allowance fixture e",
+            notebook,
+            True,
+            "p for p in " + other_split + " if p.endswith(runnable)",
+            True,
+        ),
+        ("PF1f", "portable-path allowance fixture f", notebook, True, approved + "\n" + approved, True),
+        ("PF1g", "portable-path allowance fixture g", notebook, False, approved, True),
+        ("PF1h", "portable-path allowance fixture h", markdown, False, approved, True),
+    ]
+    results = []
+    for number, name, path, is_cell3, text, expect_rejected in cases:
+        rejected = _portable_fixture_rejected(path, text, is_cell3)
+        ok = rejected == expect_rejected
+        detail = "rejected" if rejected else "accepted"
+        record(number, name, ok, "" if ok else detail)
+        if ok:
+            print(number + " evidence " + detail, flush=True)
+        results.append(ok)
+    if not names:
+        record(
+            "PF1i",
+            "portable-path allowance fixture i",
+            True,
+            "skipped: _portable_names() is empty on this machine",
+        )
+        print("PF1i skipped: _portable_names() is empty on this machine", flush=True)
+    else:
+        text = approved + "\n" + names[0]
+        rejected = _portable_fixture_rejected(notebook, text, True)
+        ok = rejected
+        detail = "rejected" if rejected else "accepted"
+        record("PF1i", "portable-path allowance fixture i", ok, "" if ok else detail)
+        if ok:
+            print("PF1i evidence " + detail, flush=True)
+        results.append(ok)
+    record("PF1", "portable-path allowance fixtures", all(results))
 
 
 def _record_pair(number, name, result):
