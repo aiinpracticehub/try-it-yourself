@@ -3,11 +3,12 @@
 
 From rag/part5, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v12>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v14>"
 """
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -17,13 +18,18 @@ import sys
 import tempfile
 import textwrap
 import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
 D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
 COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
+RUN1 = "c55b2b40adc5ab29d72d6fd6b70b5320bbbd28ad"
+READER_V14 = "8e5c904358603bd6e7cfbbe4b3f1d8afa0cce9984c38cb398c19fba9953681d9"
 UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
+RELEASE_CELLS = [3, 6, 10, 28, 42, 43]
+RELEASE_CODE_CELLS = [3, 10, 28, 43]
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
@@ -400,6 +406,15 @@ def main():
     args = parser.parse_args()
     os.environ.pop("PART5_GUIDED_CONFIRM", None)
     reader_cells = parse_reader_copy(Path(args.reader_copy).read_text(encoding="utf-8"))
+    helpers = subprocess.run(
+        ["git", "rev-parse", "HEAD:rag/part5/guided"],
+        cwd=_repo(),
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    reader_cells = [
+        (kind, source.replace("__HELPERS__", helpers)) for kind, source in reader_cells
+    ]
     before = notebook_hash()
     check_bare()
     check_notebook(reader_cells)
@@ -473,7 +488,6 @@ def main():
             "**What happened.**",
             "Not returned:",
             "Q5 added to your working copy of evidence_rules.json.",
-            "The reasoned solution: [AUTHOR RUN: link].",
             "Key found for gemini",
             "Connection confirmed.",
             "Attempts used:",
@@ -481,6 +495,8 @@ def main():
             "states the period",
         ]
         missing_prints = [item for item in prints if item not in text]
+        if "The reasoned solution" in text:
+            missing_prints.append("reasoned solution still printed")
         record(7, "printed text", not missing_prints, "missing " + ", ".join(missing_prints))
         record(
             14,
@@ -528,7 +544,7 @@ def main():
     record(42, "R10 header logo", _guard(check_r10))
     record(43, "R11 feedback message", _guard(check_r11))
     record(44, "R12 credential summary", _guard(check_r12))
-    run_closure_checks(reader_cells, local)
+    run_closure_checks(reader_cells, local, args.reader_copy)
     print("PART_SECONDS", part_times)
     print("HASH", before)
     stand.close()
@@ -1687,7 +1703,7 @@ def check_r3():
         before = len(stand.requests)
         indexes = _part0_and_finish(notebook)
         indexes = indexes[:-1] + [
-            _code_index(notebook, "connect_model()"),
+            _code_index(notebook, "connect_model(provider)"),
             _code_index(notebook, 'expect_default = "'),
             _code_index(notebook, 'ask_model("Q1", ("recursive", 500, 0)'),
             _code_index(notebook, 'expect_changed = "'),
@@ -1761,7 +1777,7 @@ def check_r4():
             0,
             _code_index(notebook, "get_project()"),
             _code_index(notebook, "install_requirements()"),
-            _code_index(notebook, "connect_model()"),
+            _code_index(notebook, "connect_model(provider)"),
             _code_index(notebook, 'expect_default = "'),
             _code_index(notebook, 'ask_model("Q1", ("recursive", 500, 0)'),
         ]
@@ -3145,38 +3161,54 @@ def check_o2():
 
 
 def check_o3():
+    from fake_provider import StandIn
     import guided.checks as checks
     import guided.live as live
     import guided.setup as setup
 
+    stand = StandIn(["ok"]).start()
     session = tempfile.mkdtemp(prefix="part5-o3-")
+    recording = Path(tempfile.mkdtemp(prefix="part5-o3-rec-")) / "recorded_live_run.json"
+    recording.write_text('{"status": "NOT RECORDED"}\n', encoding="utf-8")
+    saved_path = live.RECORDING_PATH
     os.environ["PART5_GUIDED_SESSION_DIR"] = session
-    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+    os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
     setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    setup.get_project()
     setup.mark_for_tests(fetched=True, ready=True)
     shown = []
     live.show_plain = lambda text, box=shown: box.append(text)
-    live.show_recorded_run()
-    summary = []
-    real = checks.show_markdown
-    checks.show_markdown = lambda text, box=summary: box.append(text)
+    live.RECORDING_PATH = recording
     try:
-        checks.finish("", "", "")
+        live.connect_model("gemini")
+        live.show_recorded_run()
+        summary = []
+        real = checks.show_markdown
+        checks.show_markdown = lambda text, box=summary: box.append(text)
+        try:
+            checks.finish("", "", "")
+        finally:
+            checks.show_markdown = real
+        text = "\n".join(summary)
+        viewed = [
+            event
+            for event in json.loads((Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8"))
+            if event.get("event") == "recorded_run_viewed"
+        ]
+        ok = (
+            shown[-1:] == ["No recorded run is available yet. Continue with Part 4. It needs no key."]
+            and not viewed
+            and "You viewed a recorded run." not in text
+            and "Recorded run viewed: no" in text
+            and len(stand.requests) == 0
+        )
+        return ok, "views " + str(len(viewed))
     finally:
-        checks.show_markdown = real
-    text = "\n".join(summary)
-    viewed = [
-        event
-        for event in json.loads((Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8"))
-        if event.get("event") == "recorded_run_viewed"
-    ]
-    ok = (
-        shown == ["No recorded run is available yet. Continue with Part 4. It needs no key."]
-        and not viewed
-        and "You viewed a recorded run." not in text
-        and "Recorded run viewed: no" in text
-    )
-    return ok, "views " + str(len(viewed))
+        live.RECORDING_PATH = saved_path
+        stand.close()
 
 
 def check_c1_context():
@@ -3234,7 +3266,7 @@ def check_p1():
         indexes = _part0_and_finish(notebook)
         ask = _code_index(notebook, 'ask_model("Q1", ("recursive", 500, 0)')
         indexes = indexes[:-1] + [
-            _code_index(notebook, "connect_model()"),
+            _code_index(notebook, "connect_model(provider)"),
             _code_index(notebook, 'expect_default = "'),
             ask,
             ask,
@@ -4049,7 +4081,7 @@ def check_h3():
     return ok, "requests %s then %s" % (first, second)
 
 
-def check_n1(reader_cells):
+def check_n1(reader_cells, reader_path):
     import nbformat
 
     current = load_nb()
@@ -4068,6 +4100,18 @@ def check_n1(reader_cells):
             diffs.append(index)
             if cell.cell_type == "code" or old.cell_type == "code":
                 code_diffs.append(index)
+    run1 = subprocess.run(
+        ["git", "show", RUN1 + ":rag/part5/part5_guided.ipynb"],
+        cwd=_repo(),
+        capture_output=True,
+    )
+    if run1.returncode != 0:
+        return False, "run 1 notebook unreadable"
+    previous = nbformat.reads(run1.stdout.decode("utf-8"), as_version=4)
+    run1_diffs = []
+    for index, (cell, old) in enumerate(zip(current.cells, previous.cells), start=1):
+        if cell_text(cell) != cell_text(old) or cell.cell_type != old.cell_type:
+            run1_diffs.append(index)
     same = len(current.cells) == len(reader_cells)
     if same:
         for cell, (kind, source) in zip(current.cells, reader_cells):
@@ -4076,6 +4120,7 @@ def check_n1(reader_cells):
                 same = False
             if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
                 same = False
+    digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
     show_src = (ROOT / "guided" / "show.py").read_text(encoding="utf-8")
     printed = (
         "Copy an id from a table made with that setting." in show_src
@@ -4093,7 +4138,15 @@ def check_n1(reader_cells):
     printed = printed and guidance and STOP2_COMPARE in stop2 and STOP1_BLOCK in stop1
     next_line = "Next: Part 3 asks a real model and needs your own API key. With no key or little time, go to Part 4. It needs no key."
     printed = printed and next_line in stop2 and STOP_LINE["next"] not in stop2
-    ok = same and diffs == UX_TEXT_CELLS and not code_diffs and printed
+    expected_diffs = sorted(set(UX_TEXT_CELLS) | set(RELEASE_CELLS))
+    ok = (
+        same
+        and diffs == expected_diffs
+        and code_diffs == RELEASE_CODE_CELLS
+        and run1_diffs == RELEASE_CELLS
+        and digest == READER_V14
+        and printed
+    )
     return ok, "diffs " + ",".join(str(item) for item in diffs)
 
 
@@ -4143,10 +4196,10 @@ def check_scope(repo=None):
         if merged.returncode == 0:
             base = merged.stdout.strip()
     if ref is None or not base:
-        return False, _NO_HISTORY
+        return False, _no_history(repo)
     diff = _git(repo, ["git", "diff", "--name-only", base, "HEAD"])
     if diff.returncode != 0:
-        return False, _NO_HISTORY
+        return False, _no_history(repo)
     paths = [line.strip().replace("\\", "/") for line in diff.stdout.splitlines() if line.strip()]
     bad_hist = [path for path in paths if not (path.startswith("rag/part5/") or path.startswith("tools/"))]
     detail = ref + ", " + str(len(paths)) + " paths"
@@ -4162,17 +4215,83 @@ def check_scope(repo=None):
     return True, detail
 
 
+def _branch_name(repo):
+    result = _git(repo, ["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    name = result.stdout.strip()
+    if result.returncode != 0 or not name or name == "HEAD":
+        return ""
+    return name
+
+
+def _no_history(repo):
+    branch = _branch_name(repo) or "this branch"
+    return (
+        "No main reference with shared history. Use a full clone "
+        "made with git clone --branch " + branch + "."
+    )
+
+
+def _head_id(repo):
+    result = _git(repo, ["git", "rev-parse", "HEAD"])
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip()
+
+
+def _same_head(source, clone):
+    source_id = _head_id(source)
+    clone_id = _head_id(clone)
+    if not source_id or source_id != clone_id:
+        return False, source_id + " " + clone_id
+    return True, source_id
+
+
+def _temporary_main(source):
+    """A clone of one branch has no local main to fetch. Create one only when needed."""
+    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode == 0:
+        return False
+    remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if remote.returncode == 0 and remote.stdout.strip():
+        made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
+        return made.returncode == 0
+    return False
+
+
 def _clone_for_scope(source, dest):
+    """Clone this branch. Create a temporary main only when the source has none."""
     source = Path(source)
-    created = False
-    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
-        remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
-        if remote.returncode == 0 and remote.stdout.strip():
-            made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
-            created = made.returncode == 0
+    branch = _branch_name(source)
+    if not branch:
+        return subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=_no_history(source))
+    created = _temporary_main(source)
     try:
         return subprocess.run(
-            ["git", "clone", "--branch", "part5-guided-pilot", str(source), str(dest)],
+            ["git", "clone", "--branch", branch, str(source), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if created:
+            _git(source, ["git", "branch", "-D", "main"])
+
+
+def _clone_shallow(source, dest, branch):
+    """Shallow clone of the branch under test, with origin/main present."""
+    source = Path(source)
+    created = _temporary_main(source)
+    try:
+        return subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--no-single-branch",
+                "--branch",
+                branch,
+                source.as_uri(),
+                str(dest),
+            ],
             capture_output=True,
             text=True,
         )
@@ -4203,11 +4322,18 @@ def check_s13():
     ok, detail = check_scope()
     if not ok or "refs/" not in detail:
         return False, detail
+    source = _repo()
+    branch = _branch_name(source)
+    if not branch:
+        return False, _no_history(source)
     parent = Path(tempfile.mkdtemp(prefix="part5-s13-"))
     dest = parent / "clone"
-    cloned = _clone_for_scope(_repo(), dest)
+    cloned = _clone_for_scope(source, dest)
     if cloned.returncode != 0:
         return False, "clone failed"
+    same, heads = _same_head(source, dest)
+    if not same:
+        return False, heads
     local_main = _git(dest, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"])
     if local_main.returncode == 0:
         return False, "fresh clone has local main"
@@ -4223,32 +4349,50 @@ def check_s13():
     only = dest / "main-only.txt"
     only.write_text("only on main\n", encoding="utf-8")
     committed = _commit_file(dest, only, "Commit only on main")
-    back = _git(dest, ["git", "checkout", "part5-guided-pilot"])
+    back = _git(dest, ["git", "checkout", branch])
     if committed.returncode != 0 or back.returncode != 0:
         return False, "main-only commit failed"
+    same, heads = _same_head(source, dest)
+    if not same:
+        return False, heads
     still_ok, still_detail = check_scope(dest)
     if not still_ok or "main-only.txt" in still_detail:
         return False, still_detail
-    return True, detail + "; clone " + fresh_detail
+    return True, branch + " " + heads + "; " + detail + "; clone " + fresh_detail
 
 
 def check_s14():
+    source = _repo()
+    branch = _branch_name(source)
+    if not branch:
+        return False, _no_history(source)
     parent = Path(tempfile.mkdtemp(prefix="part5-s14-"))
     shallow = parent / "shallow"
-    cloned = subprocess.run(
-        ["git", "clone", "--depth", "1", "--branch", "part5-guided-pilot", str(_repo()), str(shallow)],
-        capture_output=True,
-        text=True,
-    )
+    cloned = _clone_shallow(source, shallow, branch)
     if cloned.returncode != 0:
         return False, "shallow clone failed"
+    same, heads = _same_head(source, shallow)
+    if not same:
+        return False, heads
+    shallow_flag = _git(shallow, ["git", "rev-parse", "--is-shallow-repository"])
+    if shallow_flag.returncode != 0 or shallow_flag.stdout.strip() != "true":
+        return False, "shallow flag " + (shallow_flag.stdout or shallow_flag.stderr or "").strip()
+    count = _git(shallow, ["git", "rev-list", "--count", "HEAD"])
+    if count.returncode != 0 or count.stdout.strip() != "1":
+        return False, "shallow count " + (count.stdout or count.stderr or "").strip()
+    origin_main = _git(shallow, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+    if origin_main.returncode != 0 or not origin_main.stdout.strip():
+        return False, "shallow clone has no refs/remotes/origin/main"
     shallow_ok, shallow_detail = check_scope(shallow)
-    if shallow_ok or shallow_detail != _NO_HISTORY:
+    if shallow_ok or shallow_detail != _no_history(shallow):
         return False, shallow_detail
     fresh = parent / "fresh"
-    cloned = _clone_for_scope(_repo(), fresh)
+    cloned = _clone_for_scope(source, fresh)
     if cloned.returncode != 0:
         return False, "fresh clone failed"
+    same, fresh_heads = _same_head(source, fresh)
+    if not same:
+        return False, fresh_heads
     outside = fresh / "rag" / "part2" / "outside.txt"
     outside.parent.mkdir(parents=True)
     outside.write_text("outside the exercise\n", encoding="utf-8")
@@ -4258,7 +4402,7 @@ def check_s14():
     ok, detail = check_scope(fresh)
     if ok or "rag/part2/outside.txt" not in detail:
         return False, detail
-    return True, "shallow failed; named rag/part2/outside.txt"
+    return True, branch + " " + heads + "; shallow failed; named rag/part2/outside.txt"
 
 
 def _git_blob(path):
@@ -4405,7 +4549,788 @@ def _checklist():
         print(number + " " + ("pass" if ok else "fail"), flush=True)
 
 
-def run_closure_checks(reader_cells, local):
+RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_TAG = "rag-v1.1"
+RELEASE_PART = "rag/part5"
+RELEASE_PROBLEM_LINE = (
+    "Stopped by a problem. The message above says how to fix it and what to run again."
+)
+RELEASE_RENDERED = []
+RELEASE_CLONE = "git clone --branch rag-v1.1 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_DETACHED = (
+    'Git reports that the copy is in "detached HEAD" state. '
+    "That is expected: you have the fixed release rag-v1.1."
+)
+SCAN_PATTERNS = (
+    ("AIza", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
+    ("sk-", re.compile(r"sk-[A-Za-z0-9_-]{16,}")),
+    ("bearer", re.compile(r"bearer\s+[A-Za-z0-9._~+/=-]{8,}", re.I)),
+    ("api-key-assign", re.compile(r"(api[_-]?key|secret|token|password)\s*[:=]\s*\S{8,}", re.I)),
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.")),
+    ("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")),
+    ("github-pat", re.compile(r"github_pat_")),
+    ("slack", re.compile(r"xox[abprs]-")),
+    ("windows-users", re.compile(r"[a-z]:\\users\\", re.I)),
+    ("slash-users", re.compile(r"/users/", re.I)),
+    ("slash-home", re.compile(r"/home/", re.I)),
+    ("dot-session", re.compile(r"\.session")),
+    ("pilot-requests", re.compile(r"_pilot_requests")),
+    ("session-id", re.compile(r"session_id")),
+)
+
+
+def release_git(*args, cwd=None):
+    return subprocess.run(
+        list(args), cwd=cwd, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def release_cell3_source():
+    source = cell_text(load_nb().cells[2])
+    lines = [line for line in source.splitlines() if not line.startswith("get_project()")]
+    return "\n".join(lines) + "\n"
+
+
+def make_release_repo(root):
+    src = os.path.join(root, "src")
+    head = release_git("git", "-C", str(_repo()), "rev-parse", "HEAD")
+    os.makedirs(src)
+    release_git("git", "init", "-q", src)
+    release_git("git", "-C", src, "fetch", "-q", str(_repo()), head)
+    release_git("git", "-C", src, "checkout", "-q", "FETCH_HEAD")
+    for key, value in (("user.email", "t@t"), ("user.name", "t")):
+        release_git("git", "-C", src, "config", key, value)
+    release_git("git", "-C", src, "checkout", "-q", "-b", "release-src")
+    release_git("git", "-C", src, "tag", "-a", RELEASE_TAG, "-m", "r")
+    helpers = release_git("git", "-C", src, "rev-parse", "HEAD:" + RELEASE_PART + "/guided")
+    readme = os.path.join(src, "rag", "part5", "README.md")
+    with open(readme, "a", encoding="utf-8") as handle:
+        handle.write("readme 2\n")
+    release_git("git", "-C", src, "commit", "-qam", "readme only")
+    other_same_tree = release_git("git", "-C", src, "rev-parse", "HEAD")
+    init = os.path.join(src, "rag", "part5", "guided", "__init__.py")
+    planted = (
+        "import os\n"
+        "open(os.environ['MARKER'], 'w').write('ran')\n"
+        "from guided.checks import checkpoint, finish\n"
+        "from guided.setup import get_project, show_details\n"
+        "from guided.live import show_recorded_run\n"
+    )
+    with open(init, "w", encoding="utf-8") as handle:
+        handle.write(planted)
+    release_git("git", "-C", src, "commit", "-qam", "different helper")
+    other_tree = release_git("git", "-C", src, "rev-parse", "HEAD")
+    release_git("git", "-C", src, "checkout", "-q", RELEASE_TAG)
+    return src, helpers, other_same_tree, other_tree
+
+
+def install_release_standins(shown):
+    sys.modules["google"] = types.ModuleType("google")
+    sys.modules["google.colab"] = types.ModuleType("google.colab")
+    display_mod = types.ModuleType("IPython.display")
+    display_mod.Markdown = lambda text: text
+    display_mod.display = lambda text: shown.append(text)
+    sys.modules["IPython.display"] = display_mod
+
+
+class FailingLsFiles:
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def run(self, cmd, *args, **kwargs):
+        parts = cmd if isinstance(cmd, (list, tuple)) else str(cmd).split()
+        if "ls-files" in parts:
+            class Result:
+                returncode = 1
+                stdout = ""
+                stderr = "ls-files failed"
+
+            return Result()
+        return self._real.run(cmd, *args, **kwargs)
+
+
+def run_release_cell(
+    content,
+    source,
+    marker,
+    preload_guided_from=None,
+    preload_module=None,
+    probe=None,
+    fail_ls_files=False,
+    rewrite=None,
+):
+    content_fwd = content.replace("\\", "/")
+    code = release_cell3_source().replace("/content/", content_fwd + "/")
+    cfg = os.path.join(content, "gitconfig")
+    target = (rewrite or source).replace("\\", "/")
+    with open(cfg, "w", encoding="utf-8") as handle:
+        handle.write(
+            '[url "%s"]\n\tinsteadOf = %s\n[advice]\n\tdetachedHead = false\n'
+            % (target, RELEASE_URL)
+        )
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=cfg, MARKER=marker)
+    old_env = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(env)
+    saved_guided = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "guided" or key.startswith("guided.")
+    }
+    for key in saved_guided:
+        del sys.modules[key]
+    saved_path = list(sys.path)
+    saved_subprocess = sys.modules.get("subprocess")
+    shown = []
+    install_release_standins(shown)
+    if fail_ls_files:
+        sys.modules["subprocess"] = FailingLsFiles(saved_subprocess or subprocess)
+    if preload_guided_from:
+        sys.path.insert(0, preload_guided_from)
+        importlib.import_module("guided")
+        sys.path.remove(preload_guided_from)
+    if preload_module is not None:
+        sys.modules["guided"] = preload_module
+    namespace = {"__name__": "__cell__"}
+    outcome = "ok"
+    RELEASE_RENDERED.clear()
+    try:
+        exec(compile(code, "cell3", "exec"), namespace)
+        outcome = "ok"
+    except Exception as exc:
+        outcome = type(exc).__name__
+        if hasattr(exc, "_render_traceback_"):
+            RELEASE_RENDERED.extend(exc._render_traceback_())
+        if probe is not None:
+            probe.append(
+                any(
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.1/rag/part5")
+                    for path in sys.path
+                )
+            )
+    finally:
+        for key in list(sys.modules):
+            if key == "guided" or key.startswith("guided.") or key in ("google", "google.colab"):
+                del sys.modules[key]
+        sys.modules.pop("IPython.display", None)
+        if saved_subprocess is not None:
+            sys.modules["subprocess"] = saved_subprocess
+        sys.modules.update(saved_guided)
+        sys.path[:] = saved_path
+        os.environ.clear()
+        os.environ.update(old_env)
+    kind = None
+    if shown:
+        text = shown[-1]
+        kind = (
+            "A"
+            if "does not match" in text
+            else "B"
+            if "already loaded" in text
+            else "C"
+            if "could not reach" in text
+            else "?"
+        )
+    return outcome, kind, os.path.exists(marker)
+
+
+def release_snapshot(path):
+    found = []
+    for folder, _dirs, files in os.walk(path):
+        for name in files:
+            full = os.path.join(folder, name)
+            found.append((os.path.relpath(full, path), open(full, "rb").read()))
+    return sorted(found)
+
+
+def release_home(content):
+    return os.path.join(content, "try-it-yourself-rag-v1.1")
+
+
+def run_release_case(name, expect_outcome, expect_kind, fn):
+    root = tempfile.mkdtemp(prefix="part5-release-")
+    content = os.path.join(root, "content")
+    os.makedirs(content)
+    try:
+        src, helpers, same_tree, other_tree = make_release_repo(root)
+        marker = os.path.join(root, "marker")
+        outcome, kind, ran, extra = fn(
+            root, content, src, helpers, same_tree, other_tree, marker
+        )
+        ok = (
+            outcome.startswith(expect_outcome)
+            and kind == expect_kind
+            and not ran
+            and extra
+        )
+        detail = "outcome=%s problem=%s marker=%s extra=%s" % (outcome, kind, ran, extra)
+        record(name, name, ok, "" if ok else detail)
+    except Exception as exc:
+        record(name, name, False, " ".join(str(exc).split()) or type(exc).__name__)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def rr1(root, content, src, helpers, same_tree, other_tree, marker):
+    out = run_release_cell(content, src, marker)
+    return out + (os.path.isdir(release_home(content)),)
+
+
+def rr2(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    home = release_home(content)
+    os.makedirs(os.path.join(home, "rag", "part5", ".source", "x", "part5"), exist_ok=True)
+    with open(os.path.join(home, "rag", "part5", ".source", "x", "part5", "corpus.py"), "w") as handle:
+        handle.write("x=1\n")
+    os.makedirs(os.path.join(home, "rag", "part5", "guided", "__pycache__"), exist_ok=True)
+    with open(
+        os.path.join(home, "rag", "part5", "guided", "__pycache__", "setup.cpython-312.pyc"),
+        "wb",
+    ) as handle:
+        handle.write(b"\0")
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr3(root, content, src, helpers, same_tree, other_tree, marker):
+    old = os.path.join(content, "try-it-yourself")
+    release_git("git", "clone", "-q", src, old)
+    release_git("git", "-C", old, "checkout", "-q", other_tree)
+    before = release_snapshot(old)
+    out = run_release_cell(content, src, marker)
+    return out + (release_snapshot(old) == before,)
+
+
+def rr4(root, content, src, helpers, same_tree, other_tree, marker):
+    home = release_home(content)
+    release_git("git", "clone", "-q", src, home)
+    release_git("git", "-C", home, "checkout", "-q", other_tree)
+    before = release_snapshot(home)
+    out = run_release_cell(content, src, marker)
+    return out + (release_snapshot(home) == before,)
+
+
+def rr5(root, content, src, helpers, same_tree, other_tree, marker):
+    home = release_home(content)
+    os.makedirs(home)
+    out = run_release_cell(content, src, marker)
+    return out + (os.listdir(home) == [],)
+
+
+def rr6(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    path = os.path.join(release_home(content), "rag", "part5", "README.md")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("edit\n")
+    out = run_release_cell(content, src, marker)
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    return out + (text.endswith("edit\n"),)
+
+
+def rr7a(root, content, src, helpers, same_tree, other_tree, marker):
+    home = release_home(content)
+    release_git("git", "clone", "-q", src, home)
+    release_git("git", "-C", home, "checkout", "-q", same_tree)
+    release_git("git", "-C", home, "tag", "-f", RELEASE_TAG, same_tree)
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr7b(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    home = release_home(content)
+    release_git(
+        "git", "-C", home, "-c", "user.email=t@t", "-c", "user.name=t",
+        "tag", "-f", "-a", RELEASE_TAG, "-m", "other", "HEAD",
+    )
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr8(root, content, src, helpers, same_tree, other_tree, marker):
+    other = os.path.join(root, "otherpart")
+    os.makedirs(os.path.join(other, "guided"))
+    with open(os.path.join(other, "guided", "__init__.py"), "w", encoding="utf-8") as handle:
+        handle.write('def get_project():\n    return "other"\n')
+    out = run_release_cell(content, src, marker, preload_guided_from=other)
+    return out + (True,)
+
+
+def rr13a(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    path = os.path.join(release_home(content), "rag", "part5", "json.py")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("open(__import__('os').environ['MARKER'],'w').write('ran')\n")
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr13b(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    path = os.path.join(release_home(content), "rag", "part5", "json.pyc")
+    with open(path, "wb") as handle:
+        handle.write(b"\0")
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr14(root, content, src, helpers, same_tree, other_tree, marker):
+    out = run_release_cell(content, os.path.join(root, "missing-repo"), marker)
+    return out + (not os.path.exists(release_home(content)),)
+
+
+def rr2b(root, content, src, helpers, same_tree, other_tree, marker):
+    content_fwd = content.replace("\\", "/")
+    code = release_cell3_source().replace("/content/", content_fwd + "/")
+    cfg = os.path.join(content, "gitconfig")
+    with open(cfg, "w", encoding="utf-8") as handle:
+        handle.write('[url "%s"]\n\tinsteadOf = %s\n' % (src.replace("\\", "/"), RELEASE_URL))
+    old_env = dict(os.environ)
+    os.environ["GIT_CONFIG_GLOBAL"] = cfg
+    os.environ["MARKER"] = marker
+    shown = []
+    install_release_standins(shown)
+    saved_path = list(sys.path)
+    saved_guided = {
+        key: value
+        for key, value in sys.modules.items()
+        if key == "guided" or key.startswith("guided.")
+    }
+    for key in saved_guided:
+        del sys.modules[key]
+    outcomes = []
+    try:
+        for _ in range(2):
+            namespace = {}
+            try:
+                exec(compile(code, "cell3", "exec"), namespace)
+                outcomes.append("ok")
+            except Exception as exc:
+                outcomes.append(type(exc).__name__)
+    finally:
+        for key in list(sys.modules):
+            if key == "guided" or key.startswith("guided.") or key in (
+                "google", "google.colab", "IPython.display",
+            ):
+                del sys.modules[key]
+        sys.modules.update(saved_guided)
+        sys.path[:] = saved_path
+        os.environ.clear()
+        os.environ.update(old_env)
+    outcome = "ok" if outcomes == ["ok", "ok"] else str(outcomes)
+    kind = None if not shown else "?"
+    return outcome, kind, os.path.exists(marker), True
+
+
+def rr7c(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    home = release_home(content)
+    release_git("git", "-C", home, "fetch", "-q", src, same_tree)
+    release_git("git", "-C", home, "checkout", "-q", same_tree)
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr15(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    out = run_release_cell(content, src, marker, fail_ls_files=True)
+    return out + (True,)
+
+
+def rr16a(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    path = os.path.join(release_home(content), "rag", "part5", "my helper.py")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("x = 1\n")
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr16b(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    path = os.path.join(release_home(content), "rag", "part5", "\u00fcber.py")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("x = 1\n")
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr17(root, content, src, helpers, same_tree, other_tree, marker):
+    run_release_cell(content, src, marker)
+    home = release_home(content)
+    with open(os.path.join(home, "rag", "part5", "notes file.txt"), "w", encoding="utf-8") as handle:
+        handle.write("notes\n")
+    os.makedirs(os.path.join(home, "rag", "part5", ".source", "a b"), exist_ok=True)
+    with open(os.path.join(home, "rag", "part5", ".source", "a b", "c d.py"), "w", encoding="utf-8") as handle:
+        handle.write("x = 1\n")
+    out = run_release_cell(content, src, marker)
+    return out + (True,)
+
+
+def rr18(root, content, src, helpers, same_tree, other_tree, marker):
+    other = os.path.join(root, "otherpart")
+    os.makedirs(os.path.join(other, "guided"))
+    with open(os.path.join(other, "guided", "__init__.py"), "w", encoding="utf-8") as handle:
+        handle.write('def get_project():\n    return "other"\n')
+    seen = []
+    out = run_release_cell(content, src, marker, preload_guided_from=other, probe=seen)
+    return out + (seen == [False],)
+
+
+def rr19(root, content, src, helpers, same_tree, other_tree, marker):
+    out = run_release_cell(content, src, marker, preload_module=types.ModuleType("guided"))
+    return out + (True,)
+
+
+def rr20(root, content, src, helpers, same_tree, other_tree, marker):
+    seen = []
+    out_c = run_release_cell(content, os.path.join(root, "missing-repo"), marker)
+    seen.append((out_c[1], list(RELEASE_RENDERED)))
+    other = os.path.join(root, "otherpart")
+    os.makedirs(os.path.join(other, "guided"))
+    with open(os.path.join(other, "guided", "__init__.py"), "w", encoding="utf-8") as handle:
+        handle.write('def get_project():\n    return "other"\n')
+    out_b = run_release_cell(content, src, marker, preload_guided_from=other)
+    seen.append((out_b[1], list(RELEASE_RENDERED)))
+    run_release_cell(content, src, marker)
+    path = os.path.join(release_home(content), "rag", "part5", "README.md")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("edit\n")
+    out_a = run_release_cell(content, src, marker)
+    seen.append((out_a[1], list(RELEASE_RENDERED)))
+    ok = seen == [
+        ("C", [RELEASE_PROBLEM_LINE]),
+        ("B", [RELEASE_PROBLEM_LINE]),
+        ("A", [RELEASE_PROBLEM_LINE]),
+    ]
+    return "SetupStop", "A", False, ok
+
+
+def run_release_checks():
+    cases = (
+        ("RR1 fresh runtime", "ok", None, rr1),
+        ("RR2 rerun, with .source and __pycache__ present", "ok", None, rr2),
+        ("RR3 old /content/try-it-yourself untouched", "ok", None, rr3),
+        ("RR4 folder at a commit with another helper tree", "SetupStop", "A", rr4),
+        ("RR5 partial clone, no valid HEAD", "SetupStop", "A", rr5),
+        ("RR6 a tracked file modified", "SetupStop", "A", rr6),
+        ("RR7a same helper tree, other commit, local tag moved", "SetupStop", "A", rr7a),
+        ("RR7b local tag id differs from the published one", "SetupStop", "A", rr7b),
+        ("RR8/9 guided already loaded from elsewhere", "SetupStop", "B", rr8),
+        ("RR13 untracked json.py", "SetupStop", "A", rr13a),
+        ("RR13 untracked .pyc", "SetupStop", "A", rr13b),
+        ("RR14 GitHub unreachable", "SetupStop", "C", rr14),
+        ("RR2b second run in the same kernel, guided cached from the release", "ok", None, rr2b),
+        ("RR7c published tag intact, HEAD moved to a same-tree commit", "SetupStop", "A", rr7c),
+        ("RR15 listing of untracked files fails: fail closed", "SetupStop", "A", rr15),
+        ("RR16 untracked .py with a space in its name", "SetupStop", "A", rr16a),
+        ("RR16 untracked .py with a non-ASCII name", "SetupStop", "A", rr16b),
+        ("RR17 no false positive: a .txt with a space, and .source with spaces", "ok", None, rr17),
+        (
+            "RR18 guided already loaded elsewhere: stopped before the release folder is put on the path",
+            "SetupStop",
+            "B",
+            rr18,
+        ),
+        ("RR19 guided already loaded with no file", "SetupStop", "B", rr19),
+        ("RR20 Problems A, B and C each end with the Problem stop line", "SetupStop", "A", rr20),
+    )
+    for name, outcome, kind, fn in cases:
+        run_release_case(name, outcome, kind, fn)
+
+
+def check_rs1():
+    root = tempfile.mkdtemp(prefix="part5-rs1-")
+    content = os.path.join(root, "content")
+    os.makedirs(content)
+    try:
+        src, helpers, _same, _other = make_release_repo(root)
+        marker = os.path.join(root, "marker")
+        outcome, kind, ran = run_release_cell(
+            content, src, marker, rewrite=Path(src).as_uri()
+        )
+        home = release_home(content)
+        shallow = subprocess.run(
+            ["git", "-C", home, "rev-parse", "--is-shallow-repository"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        count = subprocess.run(
+            ["git", "-C", home, "rev-list", "--count", "HEAD"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        head = subprocess.run(
+            ["git", "-C", home, "rev-parse", "HEAD"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        tagged = subprocess.run(
+            ["git", "-C", src, "rev-parse", RELEASE_TAG + "^{commit}"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        source = release_cell3_source()
+        ok = (
+            outcome == "ok"
+            and kind is None
+            and not ran
+            and shallow == "true"
+            and count == "1"
+            and head == tagged
+            and "from guided import *" in source
+        )
+        return ok, "shallow %s count %s" % (shallow, count)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def check_helpers_value():
+    source = cell_text(load_nb().cells[2])
+    match = re.search(r'^HELPERS = "([0-9a-f]{40})"$', source, re.M)
+    found = match.group(1) if match else ""
+    expected = subprocess.run(
+        ["git", "rev-parse", "HEAD:rag/part5/guided"],
+        cwd=_repo(),
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return found == expected and bool(found), found
+
+
+def check_readme_release():
+    current = (ROOT / "README.md").read_text(encoding="utf-8")
+    previous = subprocess.run(
+        ["git", "show", RUN1 + ":rag/part5/README.md"],
+        cwd=_repo(),
+        capture_output=True,
+        text=True,
+    ).stdout
+    old_clone = "git clone https://github.com/aiinpracticehub/try-it-yourself.git"
+    expected = previous.replace(old_clone, RELEASE_CLONE)
+    marker = "jupyter notebook part5_guided.ipynb\n```\n\nThe notebook's first two steps"
+    expected = expected.replace(
+        marker,
+        "jupyter notebook part5_guided.ipynb\n```\n\n" + RELEASE_DETACHED + "\n\nThe notebook's first two steps",
+        1,
+    )
+    clone_ok = current.count(RELEASE_CLONE) == 2
+    paragraph_ok = RELEASE_DETACHED in current
+    same_rest = current.replace("\r\n", "\n") == expected.replace("\r\n", "\n")
+    return clone_ok and paragraph_ok and same_rest, "clone lines and paragraph"
+
+
+def _decoded_strings(value):
+    found = []
+    if isinstance(value, str):
+        found.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            found.extend(_decoded_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(_decoded_strings(item))
+    return found
+
+
+def scan_recording_payload(payload, serialized):
+    """RC2 scan: decoded strings first, then the serialized file. Portable."""
+    if not isinstance(payload, dict):
+        return False, "schema"
+    answers = payload.get("answers")
+    if not isinstance(answers, dict):
+        return False, "schema"
+    for text in _decoded_strings(payload):
+        if not isinstance(text, str):
+            return False, "type"
+        if text.strip() == "":
+            return False, "empty"
+        for char in text:
+            if char in ("\n", "\t"):
+                continue
+            if ord(char) < 32 or ord(char) == 127:
+                return False, "control"
+        for name, pattern in SCAN_PATTERNS:
+            if pattern.search(text):
+                return False, name
+    for name, pattern in SCAN_PATTERNS:
+        if pattern.search(serialized):
+            return False, "serialized " + name
+    return True, "pass"
+
+
+def _recording_schema_ok(payload):
+    if list(payload) != ["status", "provider", "model", "date", "answers"]:
+        return False
+    answers = payload.get("answers")
+    if list(answers) != ["recursive-500-0", "fixed-1000-100"]:
+        return False
+    if payload.get("status") != "RECORDED" or payload.get("provider") != "gemini":
+        return False
+    if payload.get("date") != "December 20, 2026":
+        return False
+    for setting in ("recursive-500-0", "fixed-1000-100"):
+        texts = answers.get(setting)
+        if not isinstance(texts, list) or len(texts) != 3:
+            return False
+        if any(not isinstance(item, str) or item == "" for item in texts):
+            return False
+    return True
+
+
+def check_rc1():
+    path = ROOT / "guided" / "recorded_live_run.json"
+    raw = path.read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    expected = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    project_on_path()
+    import generation
+
+    os.environ.pop("GEMINI_MODEL", None)
+    model_ok = (
+        payload.get("model") == generation.model_name("gemini")
+        and payload.get("model") == "gemini-3.5-flash-lite"
+    )
+    ok = raw == expected and _recording_schema_ok(payload) and model_ok
+    return ok, "shape"
+
+
+def check_rc2():
+    path = ROOT / "guided" / "recorded_live_run.json"
+    raw = path.read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    committed_ok = _recording_schema_ok(payload)
+    scan_ok, scan_detail = scan_recording_payload(payload, raw)
+    record("RC2 committed file", "recording scan", committed_ok and scan_ok, scan_detail)
+
+    slash = chr(92)
+    windows = "C:" + slash + "Users" + slash + "example" + slash + "notes.txt"
+    fixtures = (
+        ("RC2 windows path", {"status": "RECORDED", "provider": "gemini", "model": "gemini-3.5-flash-lite", "date": "December 20, 2026", "answers": {"recursive-500-0": [windows, "ok", "ok"], "fixed-1000-100": ["ok", "ok", "ok"]}}, False),
+        ("RC2 nul", {"status": "RECORDED", "provider": "gemini", "model": "gemini-3.5-flash-lite", "date": "December 20, 2026", "answers": {"recursive-500-0": ["a\0b", "ok", "ok"], "fixed-1000-100": ["ok", "ok", "ok"]}}, False),
+        ("RC2 escape", {"status": "RECORDED", "provider": "gemini", "model": "gemini-3.5-flash-lite", "date": "December 20, 2026", "answers": {"recursive-500-0": ["a\x1bb", "ok", "ok"], "fixed-1000-100": ["ok", "ok", "ok"]}}, False),
+        ("RC2 blank", {"status": "RECORDED", "provider": "gemini", "model": "gemini-3.5-flash-lite", "date": "December 20, 2026", "answers": {"recursive-500-0": ["   ", "ok", "ok"], "fixed-1000-100": ["ok", "ok", "ok"]}}, False),
+        ("RC2 synthetic AIza", {"status": "RECORDED", "provider": "gemini", "model": "gemini-3.5-flash-lite", "date": "December 20, 2026", "answers": {"recursive-500-0": ["AIza" + ("x" * 24), "ok", "ok"], "fixed-1000-100": ["ok", "ok", "ok"]}}, False),
+        ("RC2 newline and tab", {"status": "RECORDED", "provider": "gemini", "model": "gemini-3.5-flash-lite", "date": "December 20, 2026", "answers": {"recursive-500-0": ["line\nand\ttab", "ok", "ok"], "fixed-1000-100": ["ok", "ok", "ok"]}}, True),
+    )
+    for name, fixture, expect_ok in fixtures:
+        serialized = json.dumps(fixture, ensure_ascii=False, indent=2) + "\n"
+        ok, detail = scan_recording_payload(fixture, serialized)
+        record(name, name, ok is expect_ok, detail)
+
+
+def check_rc3():
+    from fake_provider import StandIn
+    import guided.checks as checks
+    import guided.live as live
+    import guided.setup as setup
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part5-rc3-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ["PART5_GUIDED_TEST_BASE_URL"] = stand.url
+    os.environ.pop("PART5_GUIDED_GETPASS", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    setup.get_project()
+    setup.mark_for_tests(fetched=True, ready=True)
+    live._PROVIDER = ""
+    live._KEY = ""
+    shown = []
+    live.show_markdown = lambda text, box=shown: box.append(str(text))
+    live.show_plain = lambda text, box=shown: box.append(str(text))
+    try:
+        live.show_recorded_run()
+        payload = json.loads((ROOT / "guided" / "recorded_live_run.json").read_text(encoding="utf-8"))
+        expected = []
+        for setting in ("recursive-500-0", "fixed-1000-100"):
+            for index, text in enumerate(payload["answers"][setting], start=1):
+                expected.append(
+                    "**Recorded** gemini, gemini-3.5-flash-lite, December 20, 2026. "
+                    + setting + " " + str(index) + ".\n\n" + text
+                )
+        expected.append("This is a recording. No request was sent from this notebook. Continue with Part 4.")
+        summary = []
+        real = checks.show_markdown
+        checks.show_markdown = lambda text, box=summary: box.append(text)
+        try:
+            checks.finish("", "", "")
+        finally:
+            checks.show_markdown = real
+        finish_text = "\n".join(summary)
+        events = json.loads((Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8"))
+        viewed = [event for event in events if event.get("event") == "recorded_run_viewed"]
+        ok = (
+            shown == expected
+            and len(viewed) == 1
+            and len(stand.requests) == 0
+            and "You viewed a recorded run. No model call was made from this notebook." in finish_text
+            and "Recorded run viewed: yes" in finish_text
+        )
+        return ok, "blocks " + str(len(shown) - 1)
+    finally:
+        stand.close()
+
+
+def check_e400():
+    from fake_provider import StandIn
+    import guided.setup as setup
+
+    stand = StandIn(["400"]).start()
+    session = tempfile.mkdtemp(prefix="part5-e400-")
+    try:
+        live, setup = _arm_real_live(session, stand.url)
+        text = _caught_ask(live, ("recursive", 500, 0))
+        shown = []
+        setup.show_plain = lambda line, box=shown: box.append(line)
+        setup.show_details()
+        details = "\n".join(shown)
+        records = setup.read_requests()
+        log = (Path(session) / "part5_pilot_log.json").read_text(encoding="utf-8")
+        request_blob = (Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8")
+        notebook = (ROOT / "part5_guided.ipynb").read_text(encoding="utf-8")
+        blob = text + details + log + request_blob + notebook
+        hidden = (FAKE_KEY, "E400MARKER", "API key not valid", "API_KEY_INVALID", "Bearer ")
+        leaked = [item for item in hidden if item in blob]
+        ok = (
+            "the provider reported an error (status 400)" in text
+            and "rejected the key" not in text
+            and STOP_LINE["problem"] in text
+            and len(records) == 1
+            and records[0].get("outcome") == "error"
+            and records[0].get("status") == 400
+            and "text" not in records[0]
+            and "Attempts used: 1 of 6, across all sessions. Answers: 0. Failed: 1." in text
+            and len(stand.requests) == 1
+            and not leaked
+        )
+        return ok, "status 400"
+    finally:
+        stand.close()
+
+
+def check_placeholders():
+    found = []
+    for needle in ("[AUTHOR RUN", "__HELPERS__"):
+        result = subprocess.run(
+            [
+                "git", "grep", "-n", needle, "HEAD", "--",
+                "rag/part5/part5_guided.ipynb", "rag/part5/guided", "rag/part5/README.md",
+            ],
+            cwd=_repo(),
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            found.append(needle)
+        elif result.returncode != 1:
+            return False, "git grep failed"
+    return not found, "none" if not found else ",".join(found)
+
+
+def run_closure_checks(reader_cells, local, reader_path):
     _record_check("T1", "restart within 30 minutes continues the session", check_t1)
     _record_check("T2", "restart after 30 minutes is a new session", check_t2)
     _record_check("T3", "a 20 minute gap is elapsed and not active time", check_t3)
@@ -4451,13 +5376,22 @@ def run_closure_checks(reader_cells, local):
     _record_check("A9", "first-use additions change no behavior", check_a9)
     _record_check("A10", "only the allowed files and helpers changed", check_a10)
     _record_check("D12-08", "reader copy expected values still hold", lambda: check_d01208(local))
-    _record_check("N1", "notebook matches reader copy v12", lambda: check_n1(reader_cells))
+    _record_check("N1", "notebook matches reader copy v14", lambda: check_n1(reader_cells, reader_path))
     _record_check("H1", "each request record stores the prompt hash", check_h1)
     _record_check("H2", "a request file without prompt still reads", check_h2)
     _record_check("H3", "request count and credential checks stay the same", check_h3)
     _record_check("S13", "scope check", check_s13)
     _record_check("S14", "shallow clone and an outside path", check_s14)
     _record_check("V3", "portable paths", check_portable)
+    run_release_checks()
+    _record_check("RS1", "genuine shallow clone", check_rs1)
+    _record_check("HELPERS", "Cell 3 helpers tree", check_helpers_value)
+    _record_check("README", "release clone lines", check_readme_release)
+    _record_check("RC1", "recording shape", check_rc1)
+    check_rc2()
+    _record_check("RC3", "recorded run display", check_rc3)
+    _record_check("E400", "gemini http 400", check_e400)
+    _record_check("placeholders", "no author placeholders", check_placeholders)
     _checklist()
 
 

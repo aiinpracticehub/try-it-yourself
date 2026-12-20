@@ -1,1 +1,18 @@
-{"status": "NOT RECORDED"}
+{
+  "status": "RECORDED",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "date": "December 20, 2026",
+  "answers": {
+    "recursive-500-0": [
+      "Based on the provided context, there is no information about how long you have to return the WH-1000.",
+      "The provided context does not contain information on how long you have to return your WH-1000.",
+      "Based on the provided context, there is no information about how long you have to return the WH-1000."
+    ],
+    "fixed-1000-100": [
+      "Based on the provided context, TechNova offers a 15-day return window on new products bought from techNova.com or the TechNova app, which begins on the date of delivery shown in Orders ([return-policy#1]). For refurbished and open-box products bought from the TechNova Outlet, the return window is 7 days ([return-policy#2]).",
+      "Based on the TechNova Return Policy, TechNova offers a 15-day return window on new products bought from techNova.com or the TechNova app, starting from the date of delivery shown in Orders [return-policy#1]. If you purchased a refurbished or open-box product from the TechNova Outlet, the return window is 7 days [return-policy#2].",
+      "Based on the provided context, TechNova offers a 15-day return window on new products bought from techNova.com or the TechNova app, beginning on the date of delivery shown in Orders ([return-policy#1]). \n\nIf your WH-1000 is a refurbished or open-box product bought from the TechNova Outlet, it has a 7-day return window ([return-policy#2])."
+    ]
+  }
+}

@@ -764,7 +764,6 @@ def finish(what_failed, what_changed, how_you_know):
         lines.append("  " + label + ": " + (str(value).strip() or "not filled"))
     show_markdown(opening)
     show_markdown("**Your session summary**\n\n```\n" + "\n".join(lines) + "\n```")
-    show_markdown("The reasoned solution: [AUTHOR RUN: link].")
     log_event(
         "finish",
         level=level,

@@ -40,6 +40,21 @@ class StandIn:
                             "action": action,
                         }
                     )
+                if action == "400":
+                    auth = self.headers.get("Authorization", "")
+                    payload = {
+                        "error": {
+                            "message": "API key not valid E400MARKER " + auth,
+                            "status": "API_KEY_INVALID",
+                        }
+                    }
+                    data = json.dumps(payload).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if action == "500":
                     payload = parent._echo(self)
                     data = json.dumps({"error": payload}).encode("utf-8")

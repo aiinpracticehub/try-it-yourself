@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from datetime import datetime
+from pathlib import Path
 
 from guided.setup import (
     GuidedStop,
@@ -29,6 +30,7 @@ _KEY = ""
 _PROVIDER = ""
 _TIMEOUT = 60
 _CONFIRMED = False
+RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
 _INTERRUPTED = (
     "An earlier request for this step was interrupted. Its outcome is unknown, "
     "and it used one of your six attempts. Nothing has been sent now."
@@ -543,9 +545,7 @@ def _show_answers(records):
 
 def show_recorded_run():
     require_ready()
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parent / "recorded_live_run.json"
+    path = RECORDING_PATH
     data = {}
     if path.exists():
         import json
