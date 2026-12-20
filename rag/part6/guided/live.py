@@ -58,6 +58,7 @@ _WHAT = {
 _QUESTION_LINE = "Question: How long do I have to return my WH-1000?"
 _RETURN_WINDOW = "15-day return window"
 _PROMPT_LENGTH = {"one passage": 1061, "whole library": 16124}
+RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
 
 
 def _prompt_key(messages):
@@ -513,7 +514,7 @@ def input_tokens(label: str):
 
 def show_recorded_run() -> None:
     require_ready()
-    path = Path(__file__).resolve().parent / "recorded_live_run.json"
+    path = RECORDING_PATH
     data = {}
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -528,6 +529,8 @@ def show_recorded_run() -> None:
             + data.get("model", "")
             + ", "
             + data.get("date", "")
+            + ". "
+            + str(item.get("label", ""))
             + ".\n\n"
             + str(item.get("text", ""))
         )

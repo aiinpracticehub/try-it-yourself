@@ -1,1 +1,16 @@
-{"status": "NOT RECORDED"}
+{
+  "status": "RECORDED",
+  "provider": "gemini",
+  "model": "gemini-3.5-flash-lite",
+  "date": "December 20, 2026",
+  "answers": [
+    {
+      "label": "one passage",
+      "text": "You have a **15-day return window** to return the WH-1000. \n\nPlease note that this return period begins on the **date of delivery** shown in your Orders, not the date of purchase. To be eligible, the item must be in its original packaging with all included accessories, cables, and documentation. *(Please also note that if the product has been opened, it is still eligible as long as it is undamaged and complete, but it will be subject to a 10% restocking fee deducted from your refund.)*"
+    },
+    {
+      "label": "whole library",
+      "text": "You have a **15-day return window** for new products bought from techNova.com or the TechNova app. The return period begins on the date of delivery shown in Orders. \n\n*(Note: If you purchased a refurbished or open-box product from the TechNova Outlet instead, the return window is 7 days.)*"
+    }
+  ]
+}
