@@ -3,7 +3,7 @@
 
 From rag/part6, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v2>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v3>"
 """
 
 import argparse
@@ -38,7 +38,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V2_SHA = "8ec841713ac11067870f878338f2e183de077bd62eaff5db0e499761e408a40e"
+READER_V3_SHA = "53dd1bd4449dfe5f40aeba3123a87ec38c8b523ab55098c5dbc69b335656c122"
 _NO_HISTORY = (
     "No main reference with shared history. Use a full clone "
     "made with git clone --branch part6-guided-pilot."
@@ -849,7 +849,7 @@ def main():
     _record_pair("C2", "typed confirmation uses the kernel input", check_c2())
     _record_pair("W1", "what happened prints only for the exercise prompts", check_w1(local_requests))
     _record_pair("W2", "stop point 2 has two forms", check_w2())
-    _record_pair("N1", "notebook and printed texts match reader copy v2", check_n1(args.reader_copy, reader_cells))
+    _record_pair("N1", "notebook and printed texts match reader copy v3", check_n1(args.reader_copy, reader_cells))
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -2526,7 +2526,7 @@ def check_n1(reader_path, reader_cells):
     import guided.live as live
 
     digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
-    if digest != READER_V2_SHA:
+    if digest != READER_V3_SHA:
         return False, "reader hash " + digest
     notebook = load_nb()
     if len(notebook.cells) != len(reader_cells):
