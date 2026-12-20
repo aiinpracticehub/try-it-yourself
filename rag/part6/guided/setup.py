@@ -1,0 +1,506 @@
+# AI in Practice Hub | https://aiinpracticehub.com
+"""Find the project, install its packages, and stop a cell cleanly."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import uuid
+import warnings
+from datetime import datetime, timedelta
+from pathlib import Path
+
+SOURCE_REPO = "https://github.com/gursharanmakol/rag-in-practice-samples.git"
+SOURCE_COMMIT = "9414fbb73268202b47728687d9c79fa15093ed79"
+PROJECT_NAME = "rag-in-practice-samples"
+
+_fetched = False
+_ready = False
+_project_on_path = False
+_SESSION_ID = None
+_SESSION_FOR = None
+
+# Standard v1.9 defaults. A restart continues the session only inside this window.
+_RESTART_WINDOW = timedelta(minutes=30)
+
+# Printed only by show_details(), and always as its last line.
+CONTACT_LINE = (
+    "Still stuck? Write to hello@aiinpracticehub.com. "
+    "Please leave out API keys, passwords and other private details."
+)
+_STOP_LINE = {
+    "next": "Stopped for your turn. The message above says what to do and what to run next.",
+    "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
+}
+
+
+class GuidedStop(Exception):
+    """End a cell with one message and no traceback."""
+
+    def _render_traceback_(self):
+        return [str(self)]
+
+
+def in_colab():
+    return "google.colab" in sys.modules
+
+
+def exercise_dir():
+    return Path(__file__).resolve().parent.parent
+
+
+def project_dir():
+    return exercise_dir() / ".source" / PROJECT_NAME
+
+
+def session_dir():
+    override = os.environ.get("PART6_GUIDED_SESSION_DIR", "").strip()
+    if override:
+        folder = Path(override)
+    elif in_colab():
+        folder = Path("/content/part6_session")
+    else:
+        folder = exercise_dir() / ".session"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _in_notebook():
+    """True when a kernel can draw the colored block. A plain interpreter cannot."""
+    try:
+        from IPython import get_ipython
+    except Exception:
+        return False
+    return get_ipython() is not None
+
+
+def stop(kind, text, detail=None):
+    # In a notebook the block carries the message and the stop line names
+    # its kind. Outside IPython the stop line is the whole labeled message.
+    text = scrub(text)
+    if kind == "problem":
+        shown = text.rstrip()
+        if "show_details()" not in shown:
+            shown += " For the technical detail, run show_details()."
+        logged = scrub(detail if detail else shown)
+        log_event("problem", message=shown, detail=logged)
+        if _in_notebook():
+            show_block("problem", shown)
+            raise GuidedStop(_STOP_LINE["problem"])
+        raise GuidedStop("Problem: " + shown)
+    if kind in _BLOCK:
+        if _in_notebook():
+            show_block(kind, text)
+            raise GuidedStop(_STOP_LINE[kind])
+        raise GuidedStop(_BLOCK[kind][1] + ": " + text)
+    show_plain(text)
+    raise GuidedStop(text)
+
+
+def show_plain(text):
+    print(scrub(text))
+
+
+def show_markdown(text):
+    text = scrub(text)
+    try:
+        from IPython.display import Markdown, display
+    except Exception:
+        print(text)
+        return
+    display(Markdown(text))
+
+
+# One meaning each: Note, Your turn, Problem. Success has no color.
+_BLOCK = {
+    "note": ("#B7791F", "Note"),
+    "next": ("#7F77DD", "Your turn"),
+    "problem": ("#E8593C", "Problem"),
+}
+
+
+def _secrets():
+    found = []
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PART6_GUIDED_GETPASS"):
+        secret = os.environ.get(name, "")
+        if len(secret) >= 4:
+            found.append(secret)
+    try:
+        from guided import live as live_mod
+
+        held = getattr(live_mod, "_KEY", "") or ""
+        if len(held) >= 4:
+            found.append(held)
+    except Exception:
+        pass
+    return found
+
+
+def scrub(text):
+    """Drop key values before anything is shown or written."""
+    cleaned = str(text or "")
+    for secret in _secrets():
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, "[redacted]")
+    return cleaned
+
+
+def scrub_value(value):
+    """Scrub every string in a log or request record. Other types stay as they are."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, list):
+        return [scrub_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: scrub_value(item) for key, item in value.items()}
+    return value
+
+
+def show_block(kind, text):
+    """Thin left border plus the word label. The words still carry the meaning."""
+    color, label = _BLOCK[kind]
+    show_markdown(
+        '<div style="border-left: 4px solid '
+        + color
+        + '; padding-left: 12px;">\n\n**'
+        + label
+        + ":** "
+        + text
+        + "\n\n</div>"
+    )
+
+
+def show_details() -> None:
+    """Technical detail of the last Problem in this session. Never a key."""
+    session = current_session_id()
+    for event in reversed(read_events()):
+        if event.get("event") == "problem" and event.get("session") == session:
+            show_plain(scrub(event.get("detail") or ""))
+            show_plain(CONTACT_LINE)
+            return
+    show_plain("No problem has been recorded in this session.")
+    show_plain(CONTACT_LINE)
+
+
+def current_session_id():
+    """Id for this kernel.
+
+    A new process starts a new id. The one Part 0 restart is the exception,
+    and only when that restart request is less than 30 minutes old. After
+    30 minutes the new kernel is a new session. Running Step 0.1 again in
+    the same process does not pick a new id.
+    """
+    global _SESSION_ID, _SESSION_FOR
+    folder = str(session_dir())
+    if _SESSION_ID is None or _SESSION_FOR != folder:
+        _SESSION_FOR = folder
+        _SESSION_ID = _resolve_session()
+    return _SESSION_ID
+
+
+def _restart_still_open(event):
+    """The Part 0 restart continues this session only for 30 minutes."""
+    if event.get("event") != "restart_needed" or not event.get("session"):
+        return False
+    stamp = event.get("time")
+    if not stamp:
+        return False
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError:
+        return False
+    return datetime.now() - when < _RESTART_WINDOW
+
+
+def _resolve_session():
+    events = read_events()
+    if events and _restart_still_open(events[-1]):
+        return events[-1]["session"]
+    return uuid.uuid4().hex
+
+
+def reset_kernel_for_tests():
+    """Simulate a new kernel. The notebook never calls this."""
+    global _SESSION_ID, _SESSION_FOR
+    _SESSION_ID = None
+    _SESSION_FOR = None
+
+
+def log_event(kind, **fields):
+    path = session_dir() / "part6_pilot_log.json"
+    events = []
+    if path.exists():
+        events = json.loads(path.read_text(encoding="utf-8"))
+    event = {
+        "event": kind,
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "session": current_session_id(),
+    }
+    event.update(scrub_value(fields))
+    events.append(event)
+    path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
+    return events
+
+
+def read_events():
+    path = session_dir() / "part6_pilot_log.json"
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def request_path():
+    return session_dir() / "part6_pilot_requests.json"
+
+
+def read_requests():
+    path = request_path()
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_requests(records):
+    request_path().write_text(json.dumps(scrub_value(records), indent=2) + "\n", encoding="utf-8")
+
+
+def settle_unknown():
+    """Mark a request that is still pending when a later call reads the file.
+
+    The call that writes a pending record updates that same record before it
+    returns. A later call is what finds the record still pending: the kernel
+    ended, or the reader interrupted the cell. That outcome is unknown. It
+    keeps its number and its place against the cap.
+    """
+    records = read_requests()
+    changed = False
+    for item in records:
+        if item.get("outcome") == "pending":
+            item["outcome"] = "unknown"
+            changed = True
+    if changed:
+        write_requests(records)
+    return records
+
+
+def _run(args, cwd=None):
+    return subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+
+
+def _git_ok():
+    return shutil.which("git") is not None
+
+
+def _quiet_hub():
+    if "HF_HUB_VERBOSITY" not in os.environ:
+        os.environ["HF_HUB_VERBOSITY"] = "error"
+    warnings.filterwarnings(
+        "ignore",
+        message=r"^unauthenticated requests to the HF Hub",
+    )
+    warnings.filterwarnings(
+        "ignore",
+        message=r"unauthenticated requests to the HF Hub",
+    )
+    warnings.filterwarnings("ignore", module=r"tqdm")
+
+
+def _short_commit(folder):
+    result = _run(["git", "-C", str(folder), "rev-parse", "--short", "HEAD"])
+    if result.returncode != 0:
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def get_project() -> None:
+    global _fetched, _project_on_path
+    if sys.version_info < (3, 12):
+        version = ".".join(str(part) for part in sys.version_info[:3])
+        stop(
+            "problem",
+            "This exercise needs Python 3.12 or newer, and this is Python "
+            + version
+            + ". Install a newer Python and create the virtual environment again. "
+            "Then run Step 0.1 again.",
+        )
+    if not _git_ok():
+        stop(
+            "problem",
+            "Git is not installed, and it is needed to fetch the project. "
+            "Install Git from git-scm.com. Then run Step 0.1 again.",
+        )
+    folder = project_dir()
+    if not folder.exists():
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        cloned = _run(["git", "clone", "--quiet", SOURCE_REPO, str(folder)])
+        checked = None
+        if cloned.returncode == 0:
+            checked = _run(
+                ["git", "-C", str(folder), "checkout", "--quiet", "--detach", SOURCE_COMMIT]
+            )
+        if cloned.returncode != 0 or checked is None or checked.returncode != 0:
+            detail = (cloned.stderr or "") + "\n" + ("" if checked is None else (checked.stderr or ""))
+            shutil.rmtree(folder, ignore_errors=True)
+            stop(
+                "problem",
+                "The project could not be fetched from GitHub. "
+                "Check your internet connection. Then run Step 0.1 again.",
+                detail=detail.strip(),
+            )
+    head = _run(["git", "-C", str(folder), "rev-parse", "HEAD"])
+    status = _run(["git", "-C", str(folder), "status", "--porcelain"])
+    if head.returncode != 0 or head.stdout.strip() != SOURCE_COMMIT or status.stdout.strip():
+        stop(
+            "problem",
+            "The project folder "
+            + str(folder)
+            + " is not the expected copy. Rename or remove that folder. "
+            "Then run Step 0.1 again.",
+            detail=(head.stderr or "") + "\n" + (status.stdout or "") + (status.stderr or ""),
+        )
+    # The pinned project keeps corpus, retrieval and generation in this directory.
+    project_code = str(folder / "part5")
+    if not _project_on_path:
+        sys.path.insert(0, project_code)
+        _project_on_path = True
+    _quiet_hub()
+    _fetched = True
+    exercise_commit = _short_commit(exercise_dir())
+    log_event(
+        "setup",
+        project_commit=SOURCE_COMMIT,
+        exercise_commit=exercise_commit,
+    )
+    show_plain(
+        "Project ready: rag-in-practice-samples at commit "
+        + _short_commit(folder)
+        + ", in "
+        + str(folder)
+        + "."
+    )
+    show_plain("This exercise: try-it-yourself at commit " + exercise_commit + ".")
+
+
+def _requirements():
+    path = project_dir() / "part5" / "requirements.txt"
+    rows = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, version = line.split("==", 1)
+        rows.append((name, version))
+    return rows
+
+
+def show_requirements():
+    purposes = {
+        "model2vec": "Runs the embedding model on this machine.",
+        "numpy": "Holds the vectors and does the math.",
+        "openai": "The client used only in Part 2, to call the model.",
+        "python-dotenv": "Reads settings on your own computer.",
+    }
+    lines = ["| Package | Version | Purpose |", "|---|---|---|"]
+    for name, version in _requirements():
+        lines.append("| `" + name + "` | " + version + " | " + purposes[name] + " |")
+    show_markdown("\n".join(lines))
+
+
+def _installed_line():
+    from importlib.metadata import version
+
+    parts = []
+    for name, _pinned in _requirements():
+        parts.append(name + " " + version(name))
+    return "Installed: " + ", ".join(parts) + "."
+
+
+def install_requirements():
+    global _ready
+    if not in_colab() and sys.prefix == sys.base_prefix:
+        stop(
+            "next",
+            "Create and activate a virtual environment first. "
+            "The steps are in rag/part6/README.md. Then run Steps 0.1 and 0.2 again.",
+        )
+    requirements = project_dir() / "part5" / "requirements.txt"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "-q",
+            "--no-warn-conflicts",
+            "--root-user-action=ignore",
+            "-r",
+            str(requirements),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        tail = (result.stdout + "\n" + result.stderr).splitlines()[-20:]
+        show_plain("\n".join(tail))
+        log_event("install_failed")
+        stop(
+            "problem",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            detail="\n".join(tail),
+        )
+    # model2vec 0.10.0 calls Tokenizer.get_vocab, which tokenizers 1.0 removed.
+    pinned = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "tokenizers>=0.21,<1"],
+        capture_output=True,
+        text=True,
+    )
+    if pinned.returncode != 0:
+        tail = (pinned.stdout + "\n" + pinned.stderr).splitlines()[-20:]
+        show_plain("\n".join(tail))
+        stop(
+            "problem",
+            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
+            detail="\n".join(tail),
+        )
+    show_plain(_installed_line())
+    pinned = dict(_requirements())["numpy"]
+    loaded = sys.modules.get("numpy")
+    if loaded is not None and getattr(loaded, "__version__", "") != pinned:
+        log_event("restart_needed", numpy=getattr(loaded, "__version__", ""))
+        if in_colab():
+            stop(
+                "next",
+                "Colab needs one restart to use the new numpy. Do Step 0.3. "
+                "This is expected, and you only do it once.",
+            )
+        stop("next", "Restart the kernel, then run Steps 0.1 and 0.2 again.")
+    _ready = True
+    log_event("ready")
+    show_plain("Ready. Continue with Part 1.")
+
+
+def require_ready():
+    if not _fetched or not _ready:
+        stop(
+            "next",
+            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
+            "then run this cell again.",
+        )
+    loaded = sys.modules.get("numpy")
+    pinned = dict(_requirements())["numpy"]
+    if loaded is not None and getattr(loaded, "__version__", "") != pinned:
+        stop(
+            "next",
+            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
+            "then run this cell again.",
+        )
+
+
+def mark_for_tests(fetched=None, ready=None):
+    """Test hook. The notebook never calls this."""
+    global _fetched, _ready
+    if fetched is not None:
+        _fetched = fetched
+    if ready is not None:
+        _ready = ready
