@@ -66,6 +66,14 @@ def checkpoint(n, sentence):
         )
         return
     show_markdown(
+        "Compare with your sentence: in the project's recorded results, a larger "
+        "recursive chunk size still missed the answer, while fixed-size cuts put "
+        "the policy paragraph with nearby sections and returned it in the top three. "
+        "Overlap left the answer's chunk and its score unchanged but changed what "
+        "ranked around it. If your tables differ, compare your Before and After rows "
+        "to explain what changed."
+    )
+    show_markdown(
         '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
         "**Stop point 2.** You can stop here. You changed one setting at a time "
         "and saw which change mattered. Everything so far ran on this machine.\n\n"

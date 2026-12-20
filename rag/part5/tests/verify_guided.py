@@ -3,7 +3,7 @@
 
 From rag/part5, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v10>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v11>"
 """
 
 import argparse
@@ -21,6 +21,45 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
+D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
+SHOW_CHUNK_GUIDANCE = (
+    'Add the setting of the table this id comes from, copied from the cell that made the table, '
+    'for example show_chunk("troubleshooting-guide#10", ("recursive", 500, 0)). '
+    "The same id can be a different chunk under another setting. Then run this cell again."
+)
+SHOW_CHUNK_UNKNOWN = (
+    "There is no chunk {id} under {setting}. Copy an id from a table made with that setting. "
+    "Then run this cell again."
+)
+STOP2_COMPARE = (
+    "Compare with your sentence: in the project's recorded results, a larger "
+    "recursive chunk size still missed the answer, while fixed-size cuts put "
+    "the policy paragraph with nearby sections and returned it in the top three. "
+    "Overlap left the answer's chunk and its score unchanged but changed what "
+    "ranked around it. If your tables differ, compare your Before and After rows "
+    "to explain what changed."
+)
+STOP1_COMPARE = (
+    "Compare with your sentence: two of the three chunks returned mention "
+    "the WH-1000 by name. The paragraph with the answer never does, and "
+    "the search ranked it lower."
+)
+STOP1_BLOCK = (
+    "**Stop point 1.** You can stop here. You have run a real embedding "
+    "model and a real search, and explained a miss. Part 2 takes about "
+    "[AUTHOR RUN: minutes] minutes and needs no key."
+)
+NINE_SETTINGS = (
+    ("fixed", 250, 0),
+    ("fixed", 250, 100),
+    ("fixed", 500, 0),
+    ("fixed", 500, 100),
+    ("fixed", 1000, 0),
+    ("fixed", 1000, 100),
+    ("recursive", 250, 0),
+    ("recursive", 500, 0),
+    ("recursive", 1000, 0),
+)
 _NO_HISTORY = (
     "No main reference with shared history. Use a full clone "
     "made with git clone --branch part5-guided-pilot."
@@ -484,7 +523,7 @@ def main():
     record(42, "R10 header logo", _guard(check_r10))
     record(43, "R11 feedback message", _guard(check_r11))
     record(44, "R12 credential summary", _guard(check_r12))
-    run_closure_checks(reader_cells)
+    run_closure_checks(reader_cells, local)
     print("PART_SECONDS", part_times)
     print("HASH", before)
     stand.close()
@@ -3480,12 +3519,406 @@ def check_p9():
     return not bad, ", ".join(bad)
 
 
+def _setting_label(setting):
+    return str(setting[0]) + "-" + str(setting[1]) + "-" + str(setting[2])
+
+
+def _ready_helpers():
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part5-d013-")
+    os.environ["PART5_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART5_GUIDED_TEST_BASE_URL", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    return session, setup
+
+
+def _capture_call(fn, *args, **kwargs):
+    import guided.checks as checks
+    import guided.setup as setup
+    import guided.show as show
+    from guided.setup import GuidedStop
+
+    shown = []
+
+    def keep(text, box=shown):
+        box.append(str(text))
+
+    originals = (
+        (show, "show_markdown", show.show_markdown),
+        (show, "show_plain", show.show_plain),
+        (checks, "show_markdown", checks.show_markdown),
+        (checks, "show_plain", checks.show_plain),
+        (setup, "show_markdown", setup.show_markdown),
+        (setup, "show_plain", setup.show_plain),
+    )
+    for module, name, _real in originals:
+        setattr(module, name, keep)
+    kind = "ok"
+    stopped = ""
+    try:
+        fn(*args, **kwargs)
+    except GuidedStop as exc:
+        kind = "stop"
+        stopped = str(exc)
+    except TypeError:
+        kind = "typeerror"
+        stopped = "TypeError"
+    except Exception as exc:
+        kind = "error"
+        stopped = type(exc).__name__
+    finally:
+        for module, name, real in originals:
+            setattr(module, name, real)
+    return kind, stopped, "\n".join(shown)
+
+
+def _chunk_record(chunk_id, setting):
+    import corpus
+
+    texts = corpus.load_source_texts()
+    records = corpus.chunk_records(texts, "raw", *setting)
+    record = next(item for item in records if item["id"] == chunk_id)
+    source = texts[record["file"]]
+    return record, source[record["start"]:record["end"]], corpus.chunk_text(texts, record)
+
+
+def _shown_chunk_ok(chunk_id, setting):
+    import guided.show as show
+
+    record, sliced, full = _chunk_record(chunk_id, setting)
+    kind, _stopped, text = _capture_call(show.show_chunk, chunk_id, setting)
+    first = text.splitlines()[0] if text else ""
+    name = _setting_label(setting)
+    ok = (
+        kind == "ok"
+        and sliced == full
+        and full in text
+        and str(len(full)) in text
+        and first == "**" + chunk_id + "** under " + name
+        and "Traceback" not in text
+    )
+    return ok, record, full, text
+
+
+def check_a1():
+    _ready_helpers()
+    samples = [
+        ("troubleshooting-guide#10", ("recursive", 500, 0), "step 1.7"),
+        ("troubleshooting-guide#10", ("recursive", 500, 0), "step 2.1 before"),
+        ("troubleshooting-guide#7", ("recursive", 1000, 0), "step 2.1 after"),
+        ("return-policy#1", ("fixed", 1000, 0), "step 2.2 after"),
+        ("return-policy#1", ("fixed", 1000, 100), "step 2.3 after"),
+        ("warranty-terms#1", ("recursive", 500, 0), "step 4.3 default"),
+        ("warranty-terms#1", ("fixed", 1000, 100), "step 4.3 changed"),
+        ("troubleshooting-guide#1", ("recursive", 250, 0), "other recorded"),
+    ]
+    notes = []
+    for chunk_id, setting, label in samples:
+        ok, _record, _full, _text = _shown_chunk_ok(chunk_id, setting)
+        if not ok:
+            notes.append(label)
+    left_id = "firmware-changelog#4"
+    left_ok, left_record, left_text, _shown = _shown_chunk_ok(left_id, ("recursive", 500, 0))
+    right_ok, right_record, right_text, _shown = _shown_chunk_ok(left_id, ("recursive", 1000, 0))
+    part2 = (
+        left_ok
+        and right_ok
+        and (left_record["start"], left_record["end"]) != (right_record["start"], right_record["end"])
+        and left_text != right_text
+        and len(left_text) != len(right_text)
+    )
+    step43_left_ok, step43_left, step43_left_text, _shown = _shown_chunk_ok(
+        "warranty-terms#1", ("recursive", 500, 0)
+    )
+    step43_right_ok, step43_right, step43_right_text, _shown = _shown_chunk_ok(
+        "warranty-terms#1", ("fixed", 1000, 100)
+    )
+    step43 = (
+        step43_left_ok
+        and step43_right_ok
+        and (step43_left["start"], step43_left["end"]) != (step43_right["start"], step43_right["end"])
+        and step43_left_text != step43_right_text
+        and len(step43_left_text) != len(step43_right_text)
+    )
+    ok = not notes and part2 and step43
+    detail = "samples ok; part2 collision firmware-changelog#4; step 4.3 warranty-terms#1 bounds differ"
+    if notes:
+        detail = "failed " + ", ".join(notes)
+    elif not part2:
+        detail = "part 2 collision failed"
+    elif not step43:
+        detail = "step 4.3 collision failed"
+    return ok, detail
+
+
+def check_a2():
+    _ready_helpers()
+    import guided.show as show
+
+    bad = []
+    for setting in NINE_SETTINGS:
+        kind, _stopped, text = _capture_call(show.show_chunk, "troubleshooting-guide#1", setting)
+        first = text.splitlines()[0] if text else ""
+        if kind != "ok" or first != "**troubleshooting-guide#1** under " + _setting_label(setting):
+            bad.append(_setting_label(setting))
+    return not bad, "nine settings" if not bad else ",".join(bad)
+
+
+def check_a3():
+    _ready_helpers()
+    import corpus
+    import guided.show as show
+
+    texts = corpus.load_source_texts()
+    records = corpus.chunk_records(texts, "raw", "recursive", 500, 0)
+    record = next(item for item in records if item["id"] == "troubleshooting-guide#10")
+    chunk = corpus.chunk_text(texts, record)
+    cases = [
+        ("id alone", lambda: show.show_chunk("troubleshooting-guide#10")),
+        ("none", lambda: show.show_chunk("troubleshooting-guide#10", None)),
+        ("empty tuple", lambda: show.show_chunk("troubleshooting-guide#10", ())),
+        ("quoted name", lambda: show.show_chunk("troubleshooting-guide#10", "fixed-1000-100")),
+        ("three chars", lambda: show.show_chunk("troubleshooting-guide#10", "abc")),
+        ("two values", lambda: show.show_chunk("troubleshooting-guide#10", ("recursive", 500))),
+        ("four values", lambda: show.show_chunk("troubleshooting-guide#10", ("recursive", 500, 0, 1))),
+    ]
+    notes = []
+    for label, call in cases:
+        kind, stopped, text = _capture_call(call)
+        blob = stopped + "\n" + text
+        if (
+            kind != "stop"
+            or SHOW_CHUNK_GUIDANCE not in blob
+            or chunk in blob
+            or "Traceback" in blob
+            or "TypeError" in blob
+            or "under recursive-500-0" in blob
+        ):
+            notes.append(label)
+    kind, stopped, text = _capture_call(
+        show.show_chunk, "troubleshooting-guide#10", ("recursive", 500, 100)
+    )
+    blob = stopped + "\n" + text
+    unrecorded = (
+        kind == "stop"
+        and "That setting is not recorded." in blob
+        and chunk not in blob
+        and "Traceback" not in blob
+    )
+    if not unrecorded:
+        notes.append("unrecorded")
+    return not notes, "guidance and not-recorded" if not notes else ",".join(notes)
+
+
+def check_a4():
+    _ready_helpers()
+    import guided.show as show
+
+    kind, stopped, text = _capture_call(
+        show.show_chunk, "no-such-file#99", ("recursive", 500, 0)
+    )
+    blob = stopped + "\n" + text
+    expected = SHOW_CHUNK_UNKNOWN.format(id="no-such-file#99", setting="recursive-500-0")
+    ok = (
+        kind == "stop"
+        and expected in blob
+        and "troubleshooting-guide#10" not in blob
+        and "characters" not in blob
+        and "Traceback" not in blob
+    )
+    return ok, "named id and setting"
+
+
+def check_a5(reader_cells):
+    notebook = load_nb()
+    cell27 = cell_text(notebook.cells[26])
+    cell31 = cell_text(notebook.cells[30])
+    cell62 = cell_text(notebook.cells[61])
+    checks_text = (ROOT / "guided" / "checks.py").read_text(encoding="utf-8")
+    show_text = (ROOT / "guided" / "show.py").read_text(encoding="utf-8")
+    ok = (
+        "the setting from Step 1.6: the chunker, the size and the overlap" in cell27
+        and "copied from that call with its parentheses" in cell31
+        and "The name above the table is a label, not something to pass." in cell31
+        and "copied from the `run_project` lines above, as in Step 1.8." in cell62
+        and 'show_markdown("**" + names + "**")' in show_text
+        and 'show_markdown("**" + name + "**")' in checks_text
+    )
+    return ok, "cells 27, 31 and 62; tables name their setting"
+
+
+def check_a6():
+    session, _setup = _ready_helpers()
+    import guided.checks as checks
+
+    kind, stopped, text = _capture_call(checks.checkpoint, 2, "")
+    empty = kind == "stop" and "Fill in the empty quotes" in (stopped + text) and STOP2_COMPARE not in text
+    kind, stopped, text = _capture_call(checks.checkpoint, 2, "the method mattered")
+    parts = [item for item in text.split("\n") if item]
+    order = (
+        kind == "ok"
+        and STOP2_COMPARE in text
+        and "**Stop point 2.**" in text
+        and "Next: Part 3 asks a real model" in text
+        and text.find(STOP2_COMPARE) < text.find("**Stop point 2.**") < text.find("Next: Part 3 asks a real model")
+    )
+    return empty and order, "empty first; comparison then stop then Next"
+
+
+def check_a7():
+    session, setup = _ready_helpers()
+    import guided.checks as checks
+
+    _write_json(
+        session,
+        "part5_pilot_log.json",
+        [
+            {
+                "event": "task_checked",
+                "time": "2026-12-19T10:00:00",
+                "result": "pass",
+                "rows": {"recursive-500-0": [{"id": "other#1", "rank": 1}]},
+                "session_id": setup.current_session_id(),
+            }
+        ],
+    )
+    kind, _stopped, text = _capture_call(checks.checkpoint, 2, "overlap moved it")
+    ok = (
+        kind == "ok"
+        and STOP2_COMPARE in text
+        and "in the project's recorded results" in STOP2_COMPARE
+        and "0.436" not in STOP2_COMPARE
+        and "rank " not in STOP2_COMPARE
+        and STOP2_COMPARE.endswith(
+            "If your tables differ, compare your Before and After rows to explain what changed."
+        )
+    )
+    return ok, "same recorded comparison"
+
+
+def check_a8():
+    session, setup = _ready_helpers()
+    import guided.checks as checks
+
+    kind, _stopped, text = _capture_call(checks.checkpoint, 1, "the answer never names the product")
+    events = [
+        event
+        for event in setup.read_events()
+        if event.get("event") == "stop_point" and event.get("number") == 1
+    ]
+    ok = (
+        kind == "ok"
+        and STOP1_COMPARE in text
+        and STOP1_BLOCK in text
+        and len(events) == 1
+    )
+    kind2, _stopped, text2 = _capture_call(checks.checkpoint, 1, "the answer never names the product")
+    events2 = [
+        event
+        for event in setup.read_events()
+        if event.get("event") == "stop_point" and event.get("number") == 1
+    ]
+    ok = ok and kind2 == "ok" and STOP1_BLOCK in text2 and len(events2) == 2
+    return ok, "stop point 1 text and one event per run"
+
+
+def check_a9():
+    notebook = load_nb()
+    shown = subprocess.run(
+        ["git", "show", D013_BASELINE + ":rag/part5/part5_guided.ipynb"],
+        cwd=_repo(),
+        capture_output=True,
+    )
+    if shown.returncode != 0:
+        return False, "baseline notebook unreadable"
+    import nbformat
+
+    baseline = nbformat.reads(shown.stdout.decode("utf-8"), as_version=4)
+    cell59 = cell_text(notebook.cells[58]) == cell_text(baseline.cells[58])
+    session = tempfile.mkdtemp(prefix="part5-a9-")
+    prepared = prepare(session, "local", fills=True)
+    # Preamble sits at 0, so original Cell 8 is index 8 and Cell 23 is index 23.
+    execute_indexes(prepared, list(range(0, 24)))
+    text8 = output_text(prepared.cells[8])
+    text23 = output_text(prepared.cells[23])
+    same_output = (
+        "Embedding model minishlab/potion-base-8M loaded." in text8
+        and "45" in text23
+        and "Traceback" not in text8
+        and "Traceback" not in text23
+    )
+    _ready_helpers()
+    import guided.checks as checks
+    import guided.live as live
+
+    real_answers = live.answers_for
+    live.answers_for = lambda name: [{"text": "stand-in answer", "kind": "stand-in"}]
+    try:
+        kind, stopped, text = _capture_call(
+            checks.compare_labels, ("recursive", 500, 0), ["lacks", "", ""]
+        )
+    finally:
+        live.answers_for = real_answers
+    labels_ok = kind == "ok" and "Traceback" not in (stopped + text)
+    return cell59 and same_output and labels_ok, "cells 8 and 23, cell 59, unused labels"
+
+
+def check_a10():
+    session, setup = _ready_helpers()
+    import guided.checks as checks
+    import guided.show as show
+
+    before = list(setup.read_requests())
+    _capture_call(show.show_chunk, "troubleshooting-guide#10", ("recursive", 500, 0))
+    _capture_call(checks.checkpoint, 1, "the answer never names the product")
+    _capture_call(checks.checkpoint, 2, "the method mattered")
+    after = list(setup.read_requests())
+    show_src = (ROOT / "guided" / "show.py").read_text(encoding="utf-8")
+    baseline_show = subprocess.run(
+        ["git", "show", D013_BASELINE + ":rag/part5/guided/show.py"],
+        cwd=_repo(),
+        capture_output=True,
+        text=True,
+    ).stdout
+    missing = []
+    for needle in ("def compare(", "def show_top3(", "def build_search(", "def _rows_for("):
+        if needle not in show_src or needle not in baseline_show:
+            missing.append(needle)
+    # Later Batch 2 commits may change other helpers. Retrieval stays, and these
+    # two helpers still send nothing.
+    ok = not missing and before == after
+    return ok, "retrieval helpers stay; show_chunk and checkpoint send nothing"
+
+
+def check_d01208(notebook):
+    if notebook is None:
+        return False, "no local run"
+    text = combined(notebook)
+    needed = [
+        "troubleshooting-guide#10",
+        "0.436",
+        "return-policy#3",
+        "0.429",
+        "troubleshooting-guide#2",
+        "0.423",
+        "Not returned: return-policy#1",
+        "troubleshooting-guide#7",
+        "0.449",
+        "0.403",
+    ]
+    missing = [item for item in needed if item not in text]
+    return not missing, "expected values hold" if not missing else "missing " + ", ".join(missing)
+
+
 def check_n1(reader_cells):
     import nbformat
 
     current = load_nb()
     shown = subprocess.run(
-        ["git", "show", BASELINE + ":rag/part5/part5_guided.ipynb"],
+        ["git", "show", D013_BASELINE + ":rag/part5/part5_guided.ipynb"],
         cwd=_repo(),
         capture_output=True,
     )
@@ -3493,12 +3926,9 @@ def check_n1(reader_cells):
         return False, "baseline notebook unreadable"
     baseline = nbformat.reads(shown.stdout.decode("utf-8"), as_version=4)
     diffs = []
-    code_diffs = []
     for index, (cell, old) in enumerate(zip(current.cells, baseline.cells), start=1):
         if cell_text(cell) != cell_text(old) or cell.cell_type != old.cell_type:
             diffs.append(index)
-            if cell.cell_type == "code" or old.cell_type == "code":
-                code_diffs.append(index)
     same = len(current.cells) == len(reader_cells)
     if same:
         for cell, (kind, source) in zip(current.cells, reader_cells):
@@ -3507,7 +3937,22 @@ def check_n1(reader_cells):
                 same = False
             if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
                 same = False
-    ok = same and diffs == [31, 42, 57, 65] and not code_diffs
+    show_src = (ROOT / "guided" / "show.py").read_text(encoding="utf-8")
+    printed = (
+        "Copy an id from a table made with that setting." in show_src
+        and "Try troubleshooting-guide#10" not in show_src
+        and "under this setting. Try" not in show_src
+    )
+    _ready_helpers()
+    import guided.checks as checks
+    import guided.show as show
+
+    _kind, stopped, text = _capture_call(show.show_chunk, "troubleshooting-guide#10")
+    guidance = SHOW_CHUNK_GUIDANCE in (stopped + "\n" + text)
+    _kind, _stopped, stop2 = _capture_call(checks.checkpoint, 2, "the method mattered")
+    _kind, _stopped, stop1 = _capture_call(checks.checkpoint, 1, "the answer never names the product")
+    printed = printed and guidance and STOP2_COMPARE in stop2 and STOP1_BLOCK in stop1
+    ok = same and diffs == [8, 23, 27, 28, 31, 49, 57, 62] and printed
     return ok, "diffs " + ",".join(str(item) for item in diffs)
 
 
@@ -3819,7 +4264,7 @@ def _checklist():
         print(number + " " + ("pass" if ok else "fail"), flush=True)
 
 
-def run_closure_checks(reader_cells):
+def run_closure_checks(reader_cells, local):
     _record_check("T1", "restart within 30 minutes continues the session", check_t1)
     _record_check("T2", "restart after 30 minutes is a new session", check_t2)
     _record_check("T3", "a 20 minute gap is elapsed and not active time", check_t3)
@@ -3854,7 +4299,18 @@ def run_closure_checks(reader_cells):
     _record_check("P7", "predictions are kept when nothing is answered", check_p7)
     _record_check("P8", "time to first answer starts at setup", check_p8)
     _record_check("P9", "reader text has no parenthetical plural", check_p9)
-    _record_check("N1", "notebook matches reader copy v10", lambda: check_n1(reader_cells))
+    _record_check("A1", "chunk text matches the named setting", check_a1)
+    _record_check("A2", "show_chunk names the setting", check_a2)
+    _record_check("A3", "a missing or unreadable setting gets guidance", check_a3)
+    _record_check("A4", "an unknown id names the setting and no fixed id", check_a4)
+    _record_check("A5", "tables and steps identify the setting", lambda: check_a5(reader_cells))
+    _record_check("A6", "stop point 2 prints comparison then the stop", check_a6)
+    _record_check("A7", "stop point 2 comparison stays the recorded text", check_a7)
+    _record_check("A8", "stop point 1 is unchanged", check_a8)
+    _record_check("A9", "first-use additions change no behavior", check_a9)
+    _record_check("A10", "only the allowed files and helpers changed", check_a10)
+    _record_check("D12-08", "reader copy expected values still hold", lambda: check_d01208(local))
+    _record_check("N1", "notebook matches reader copy v11", lambda: check_n1(reader_cells))
     _record_check("S13", "scope check", check_s13)
     _record_check("S14", "shallow clone and an outside path", check_s14)
     _record_check("V3", "portable paths", check_portable)

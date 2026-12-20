@@ -227,9 +227,19 @@ def show_scores(qid, chunks, scores, prediction):
     )
 
 
-def show_chunk(chunk_id, setting=("recursive", 500, 0)):
+_SHOW_CHUNK_GUIDANCE = (
+    'Add the setting of the table this id comes from, copied from the cell that made the table, '
+    'for example show_chunk("troubleshooting-guide#10", ("recursive", 500, 0)). '
+    "The same id can be a different chunk under another setting. Then run this cell again."
+)
+
+
+def show_chunk(chunk_id, setting=None):
     """Id, length and full text of one chunk. Computes no score."""
     require_ready()
+    # Shape first: a quoted name is a string, even when it has three characters.
+    if not isinstance(setting, (tuple, list)) or len(setting) != 3:
+        stop("next", _SHOW_CHUNK_GUIDANCE)
     chosen = tuple(setting)
     _check_setting(chosen)
     corpus, _evidence, _retrieval = _modules()
@@ -240,13 +250,17 @@ def show_chunk(chunk_id, setting=("recursive", 500, 0)):
             "next",
             "There is no chunk "
             + str(chunk_id)
-            + " under this setting. Try troubleshooting-guide#10. Then run this cell again.",
+            + " under "
+            + _setting_name(chosen)
+            + ". Copy an id from a table made with that setting. Then run this cell again.",
         )
     text = corpus.chunk_text(search.texts, record)
     show_markdown(
         "**"
         + str(chunk_id)
-        + "**\n\n"
+        + "** under "
+        + _setting_name(chosen)
+        + "\n\n"
         + str(len(text))
         + " characters\n\n```\n"
         + text
