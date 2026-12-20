@@ -3,11 +3,12 @@
 
 From rag/part2, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v3>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v4>"
 """
 
 import argparse
 import base64
+import getpass
 import hashlib
 import importlib.util
 import json
@@ -18,7 +19,7 @@ import sys
 import tempfile
 import textwrap
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,7 +40,29 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
+READER_V4_SHA = "d3d71c327a5535c1b7740f031049e666428599962eb99bfb0eb48308ff9099ee"
+_NO_HISTORY = (
+    "No main reference with shared history. Use a full clone "
+    "made with git clone --branch publish-part2."
+)
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
+LOG_NAME = "part2_pilot_log.json"
+REQUEST_NAME = "part2_pilot_requests.json"
+QUESTION = "How long do I have to return my WH-1000?"
+INSTRUCTION = "You are a TechNova product support assistant. Answer the customer's question."
+INTERRUPTED = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your four attempts. Nothing has been sent now."
+)
+INTERRUPTED_CAP = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your four attempts. You have used your four attempts, so "
+    "nothing can be sent. Run show_recorded_run() to see a recorded run."
+)
+PART1_STOP = (
+    "Part 2 continues from Part 1, and Part 1 has not run in this session. "
+    "Run Steps 1.1 to 1.3, then run this cell again."
+)
 # One shared exporter for every exercise. Its path is the repository root,
 # so the same check runs on Windows, macOS and Ubuntu.
 EXPORTER = ROOT.parents[1] / "tools" / "export_html.py"
@@ -381,15 +404,18 @@ def main():
 
     restart_session = tempfile.mkdtemp(prefix="part2-restart-")
     restart = prepare(restart_session, "colab", numpy_version="2.4.6", fills=False)
-    restart = execute(restart, restart_session, stop_on_error=True)
-    restart_text = combined(restart)
-    later = any(cell.get("outputs") for cell in restart.cells[6:])
-    record(
-        5,
-        "restart",
-        "Colab needs one restart to use the new numpy" in restart_text and not later,
-        restart_text[-300:],
-    )
+    try:
+        restart = execute(restart, restart_session, stop_on_error=True)
+        restart_text = combined(restart)
+        later = any(cell.get("outputs") for cell in restart.cells[6:])
+        record(
+            5,
+            "restart",
+            "Colab needs one restart to use the new numpy" in restart_text and not later,
+            restart_text[-300:],
+        )
+    except Exception as exc:
+        record(5, "restart", False, "the notebook run could not start: " + str(exc).splitlines()[0])
 
     text = combined(local) if local is not None else ""
     needed = [
@@ -412,12 +438,22 @@ def main():
     ]
     missing = [item for item in needed if item not in text]
     record(6, "printed text", local is not None and not missing, "missing " + ", ".join(missing))
-    record(13, "truthful labels", "Stand-in" in text and "live answer(s)" not in text.lower())
+    record(
+        13,
+        "truthful labels",
+        "Stand-in" in text
+        and "You received " not in text
+        and "live answer(s)" not in text.lower()
+        and "stand-in answer(s)" not in text.lower()
+        and "You saw 3 stand-in answers. No live model call was made." in text,
+    )
 
     record(7, "stops shown once", check_stops())
     record(8, "each part after part 0", check_parts(stand.url))
     record(9, "rerun", check_rerun(stand.url))
     record(10, "isolation", check_isolation())
+    scope_ok, scope_detail = check_scope()
+    record("S13scope", "scope is rag/part2 and tools", scope_ok, scope_detail)
     record(11, "request cap", check_cap())
     record(12, "zero requests in parts 0 and 1", check_outside(stand))
     record(14, "credential protection", check_credentials())
@@ -440,7 +476,24 @@ def main():
         print("PART0_SECONDS", part0)
         print("PART1_SECONDS", part1)
     check_regressions(local)
+    check_timing()
+    check_questions()
+    _record_pair("O1", "summary names a sent request that got no answer", check_o1())
+    _record_pair("O2", "a session with no request says no call was made", check_o2())
+    _record_pair("O3", "a missing recording is not a viewed run", check_o3())
+    _record_pair("C1", "a failed request stop carries no provider exception", check_c1())
+    record("C2", "existing cap and credential checks still pass", any(item[0] == 11 and item[2] for item in RESULTS) and any(item[0] == 14 and item[2] for item in RESULTS))
+    _record_pair("W1", "what happened prints only for the exercise prompts", check_w1(local_requests))
+    _record_pair("W2", "stop point 2 has two forms", check_w2())
+    _record_pair("P1", "Part 2 without Part 1 stops cleanly", check_p1(stand.url))
+    record("P2", "each part after part 0 also covers skipped Part 1", any(item[0] == 8 and item[2] for item in RESULTS))
+    _record_pair("S13", "scope passes here and in a fresh clone", check_s13_fresh())
+    _record_pair("S14", "shallow clone and an outside path fail scope", check_s14())
+    record("V3", "the test file holds no drive path and no user name", check_v3())
+    record("S13files", "portable files", check_portable())
+    _record_pair("N1", "notebook and printed texts match reader copy v4", check_n1(args.reader_copy, reader_cells))
     stand.close()
+    _checklist()
     if any(not item[2] for item in RESULTS):
         sys.exit(1)
 
@@ -523,7 +576,20 @@ def check_parts(url):
     notebook2 = execute_indexes(notebook2, indexes2)
     text2 = combined(notebook2)
     part2 = "NameError" not in text2 and "ImportError" not in text2
-    return part1 and part2
+    session3 = tempfile.mkdtemp(prefix="part2-p2-skip-")
+    notebook3 = prepare(session3, "local", test_url=url)
+    part0 = list(range(0, 6))
+    ask_at = find_prepared(notebook3, 'ask("question alone"')
+    indexes3 = [0] + [index + 1 for index in part0] + [ask_at]
+    notebook3 = execute_indexes(notebook3, indexes3)
+    text3 = output_text(notebook3.cells[ask_at])
+    skipped = (
+        PART1_STOP in text3
+        and "NameError" not in text3
+        and "Traceback" not in text3
+        and "Stopped here. See the message above." in text3
+    )
+    return part1 and part2 and skipped
 
 
 def check_rerun(url):
@@ -543,10 +609,16 @@ def check_rerun(url):
     with client.setup_kernel():
         for index, cell in enumerate(notebook.cells):
             client.execute_cell(cell, index)
-        before = (Path(session) / "part2_pilot_requests.json").read_text(encoding="utf-8")
+        request_file = Path(session) / "part2_pilot_requests.json"
+        if not request_file.exists():
+            return False
+        before = request_file.read_text(encoding="utf-8")
         for index, cell in enumerate(notebook.cells):
             client.execute_cell(cell, index)
-    after = (Path(session) / "part2_pilot_requests.json").read_text(encoding="utf-8")
+    after_file = Path(session) / "part2_pilot_requests.json"
+    if not after_file.exists():
+        return False
+    after = after_file.read_text(encoding="utf-8")
     return before == after and before.count('"outcome": "ok"') == 3
 
 
@@ -555,7 +627,6 @@ def check_isolation():
     head = subprocess.run(["git", "-C", str(project), "rev-parse", "HEAD"], capture_output=True, text=True)
     status = subprocess.run(["git", "-C", str(project), "status", "--porcelain"], capture_output=True, text=True)
     repo = ROOT.parents[1]
-    part5_clean = _part5_unchanged(repo)
     hub = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all"],
         cwd=repo,
@@ -565,53 +636,82 @@ def check_isolation():
     outside = []
     for line in hub.stdout.splitlines():
         path = line.split(maxsplit=1)[-1].replace("\\", "/")
-        if path.startswith("rag/part2/"):
+        if path.startswith("rag/part2/") or path.startswith("tools/"):
             continue
         if ".source/" in path or ".session/" in path or ".venv/" in path:
             continue
         outside.append(line)
-    return head.stdout.strip() == SOURCE and not status.stdout.strip() and part5_clean and not outside
+    return head.stdout.strip() == SOURCE and not status.stdout.strip() and not outside
 
 
-def _part5_unchanged(repo):
-    """Compare rag/part5 with the local Part 5 branch when that comparison is possible.
+def _git(repo, args):
+    return subprocess.run(args, cwd=str(repo), capture_output=True, text=True)
 
-    A fresh clone of the Part 2 publication branch has no local part5-guided-pilot
-    branch. Skip that comparison there. When the folder is absent on both sides,
-    there is nothing to compare. Any other difference still fails, and files
-    changed outside this exercise still fail in check_isolation.
+
+def check_scope(repo=None):
+    """Tracked files, shared history with main, and the working tree.
+
+    A fresh clone has origin/main and no local main. History is the diff
+    from the merge base to HEAD, so a later commit on main alone does not
+    appear. No shared history is a failure, never a skip.
     """
-    branch = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "refs/heads/part5-guided-pilot"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    if branch.returncode != 0:
-        print(
-            "Skipped the rag/part5 comparison because the local branch part5-guided-pilot does not exist.",
-            flush=True,
-        )
-        return True
-
-    def folder_at(rev):
-        listed = subprocess.run(
-            ["git", "ls-tree", "-d", rev, "--", "rag/part5"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-        )
-        return listed.returncode == 0 and bool(listed.stdout.strip())
-
-    if not folder_at("part5-guided-pilot") and not folder_at("HEAD") and not (repo / "rag" / "part5").exists():
-        return True
-    diff = subprocess.run(
-        ["git", "diff", "part5-guided-pilot", "--", "rag/part5"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-    )
-    return diff.returncode == 0 and not diff.stdout.strip()
+    repo = Path(repo) if repo is not None else ROOT.parents[1]
+    listed = _git(repo, ["git", "ls-files"])
+    if listed.returncode != 0:
+        return False, "git ls-files failed"
+    allowed = {".gitignore", "LICENSE", "README.md"}
+    bad_tracked = []
+    for line in listed.stdout.splitlines():
+        path = line.strip().replace("\\", "/")
+        if not path or path in allowed or path.startswith("rag/part2/") or path.startswith("tools/"):
+            continue
+        bad_tracked.append(path)
+    status = _git(repo, ["git", "status", "--porcelain", "--untracked-files=all"])
+    if status.returncode != 0:
+        return False, "git status failed"
+    outside = []
+    for line in status.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:].strip().replace("\\", "/")
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip()
+        if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+            path = path[1:-1]
+        if path.startswith("rag/part2/") or path.startswith("tools/"):
+            continue
+        if ".source/" in path or ".session/" in path or ".venv/" in path:
+            continue
+        outside.append(path)
+    ref = None
+    for candidate in ("refs/heads/main", "refs/remotes/origin/main"):
+        probe = _git(repo, ["git", "rev-parse", "--verify", "--quiet", candidate])
+        if probe.returncode == 0 and probe.stdout.strip():
+            ref = candidate
+            break
+    base = ""
+    if ref is not None:
+        merged = _git(repo, ["git", "merge-base", ref, "HEAD"])
+        if merged.returncode == 0:
+            base = merged.stdout.strip()
+    if ref is None or not base:
+        return False, _NO_HISTORY
+    diff = _git(repo, ["git", "diff", "--name-only", base, "HEAD"])
+    if diff.returncode != 0:
+        return False, _NO_HISTORY
+    paths = [line.strip().replace("\\", "/") for line in diff.stdout.splitlines() if line.strip()]
+    bad_hist = [path for path in paths if not (path.startswith("rag/part2/") or path.startswith("tools/"))]
+    detail = ref + ", " + str(len(paths)) + " paths"
+    problems = []
+    if bad_tracked:
+        problems.append("tracked " + ", ".join(bad_tracked))
+    if outside:
+        problems.append("working tree " + ", ".join(outside))
+    if bad_hist:
+        problems.append("history " + ", ".join(bad_hist))
+    if problems:
+        return False, detail + "; " + "; ".join(problems)
+    return True, detail
 
 
 def check_cap():
@@ -703,6 +803,7 @@ def _arm(session, url):
     os.environ["PART2_GUIDED_SESSION_DIR"] = session
     os.environ["PART2_GUIDED_TEST_BASE_URL"] = url
     os.environ["PART2_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ.pop("PART2_GUIDED_CONFIRM", None)
     setup.reset_kernel_for_tests()
     setup.mark_for_tests(fetched=True, ready=True)
     project_on_path()
@@ -910,6 +1011,7 @@ def _arm(session, url):
     os.environ["PART2_GUIDED_SESSION_DIR"] = session
     os.environ["PART2_GUIDED_TEST_BASE_URL"] = url
     os.environ["PART2_GUIDED_GETPASS"] = FAKE_KEY
+    os.environ.pop("PART2_GUIDED_CONFIRM", None)
     setup.reset_kernel_for_tests()
     setup.mark_for_tests(fetched=True, ready=True)
     project_on_path()
@@ -1164,7 +1266,7 @@ def check_r2_and_r3():
                 and "2020" not in part0_summary
                 and "EARLIER_PREDICTION" not in part0_summary
                 and "EARLIER_SENTENCE" not in part0_summary
-                and re.fullmatch(r"\d+:\d\d", ready) is not None
+                and re.fullmatch(r"\d+:\d\d elapsed", ready) is not None
                 and all(summary_field(part0_summary, label) == "not reached" for label in later_points)
                 and summary_field(part0_summary, "Live answers received in this session") == "0"
                 and summary_field(part0_summary, "Attempts used") == "3 of 4"
@@ -1187,7 +1289,7 @@ def check_r2_and_r3():
                 and summary_field(again, "Time to first model answer") == "not reached"
                 and summary_field(again, "Attempts used") == "3 of 4"
                 and "You received " not in again
-                and again.count("No model call was made in this session. 3 stored answer(s) were shown again.") == 1
+                and again.count("No model call was made in this session. 3 stored answers were shown again.") == 1
             )
             record("R2", "second session reports only its own Part 0", r2, part0_summary[-600:])
             record("R3", "stored answers are shown and not sent", r3, again[-600:])
@@ -1253,9 +1355,10 @@ def check_r5():
     if not events or events[-1].get("event") != "restart_needed" or not events[-1].get("session"):
         record("R5", "Part 0 restart continues the session", False, str(events[-1] if events else "empty"))
         return
+    restart_at = datetime.fromisoformat(events[-1]["time"])
     for event in events:
         if event.get("event") == "setup":
-            event["time"] = "2020-01-15T10:00:00"
+            event["time"] = (restart_at - timedelta(minutes=5, seconds=30)).replace(microsecond=0).isoformat(timespec="seconds")
     _write_json(session, "part2_pilot_log.json", events)
     second = prepare(session, "colab", fills=False)
     project_at = find_prepared(second, "get_project()")
@@ -1266,12 +1369,16 @@ def check_r5():
     done = read_log(session)
     sessions = {event.get("session") for event in done}
     ready = summary_field(summary, "Time to Ready")
-    minutes = int(ready.split(":")[0]) if ready not in ("", "not reached") and ":" in ready else -1
+    clock = ready.split()[0] if ready else ""
+    minutes = -1
+    if ":" in clock:
+        hours, mins = clock.split(":", 1)
+        minutes = int(hours) * 60 + int(mins)
     ok = (
         len(sessions) == 1
         and events[-1]["session"] in sessions
-        and started_clock(summary) == "2020-01-15 10:00:00"
-        and minutes > 1000
+        and minutes >= 5
+        and "elapsed" in ready
         and any(event.get("event") == "ready" and event.get("session") == events[-1]["session"] for event in done)
     )
     record("R5", "Part 0 restart continues the session", ok, summary[-400:] or output_text(second.cells[install_at])[-400:])
@@ -1721,7 +1828,7 @@ def check_r14():
                 and summary_field(summary, "Stored answers shown again") == "1"
                 and summary_field(summary, "Live answers received in this session") == "0"
                 and summary_field(summary, "Attempts used") == "3 of 4"
-                and summary.count("No model call was made in this session. 1 stored answer(s) were shown again.") == 1
+                and summary.count("No model call was made in this session. 1 stored answer was shown again.") == 1
                 and len(this_shown) == 3
                 and all("Shown again from" in text and "Nothing was sent this time." in text for text in shown_runs)
             )
@@ -1781,13 +1888,1328 @@ def check_r15():
             and "Execution level: Partial" not in summary
             and summary_field(summary, "Live answers received in this session") == "0"
             and summary_field(summary, "Stored answers shown again") == "0"
-            and re.fullmatch(r"\d+:\d\d", ready) is not None
+            and re.fullmatch(r"\d+:\d\d elapsed", ready) is not None
             and summary_field(summary, "Time to stop point 1") == "not reached"
             and "EARLIER_SENTENCE" not in summary
         )
         record("R15", name, ok, "" if ok else summary[-500:])
     except Exception as exc:
         record("R15", name, False, str(exc))
+
+
+def _messages(text):
+    return [
+        {"role": "system", "content": INSTRUCTION},
+        {"role": "user", "content": text},
+    ]
+
+
+def _pending(live, text, number=1, outcome="pending", label="question alone"):
+    return {
+        "number": number,
+        "time": "2026-12-17T10:00:00",
+        "kind": "stand-in",
+        "provider": "gemini",
+        "model": "gemini-test",
+        "outcome": outcome,
+        "prompt": live._prompt_key(_messages(text)),
+        "label": label,
+        "session": "earlier",
+    }
+
+
+def read_request_file(session):
+    path = Path(session) / REQUEST_NAME
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def minutes_of(value):
+    clock = value.split()[0]
+    if ":" not in clock:
+        return -1
+    hours, mins = clock.split(":", 1)
+    return int(hours) * 60 + int(mins)
+
+
+def _stamp(moment):
+    return moment.replace(microsecond=0).isoformat(timespec="seconds")
+
+
+def _record_pair(number, name, result):
+    ok, detail = result
+    record(number, name, ok, "" if ok else detail)
+    if ok and detail:
+        print(str(number) + " evidence " + detail, flush=True)
+
+
+def _live_record(number, outcome, session="THIS", label="question alone"):
+    return {
+        "number": number,
+        "time": "2026-12-17T12:00:0" + str(number),
+        "kind": "live",
+        "provider": "gemini",
+        "model": "gemini-test",
+        "outcome": outcome,
+        "prompt": "prompt-" + str(number),
+        "label": label,
+        "session": session,
+        "text": "answer" if outcome == "ok" else "",
+    }
+
+
+def _prepared_summary(events, requests):
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part2-prepared-")
+    os.environ["PART2_GUIDED_SESSION_DIR"] = session
+    os.environ["PART2_GUIDED_TEST_BASE_URL"] = "http://127.0.0.1:9/v1"
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = setup.current_session_id()
+    for event in events:
+        event["session"] = sid
+    for item in requests:
+        item["session"] = sid
+    _write_json(session, LOG_NAME, events)
+    _write_json(session, REQUEST_NAME, requests)
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish()
+    finally:
+        checks.show_markdown = real
+    return "\n".join(shown)
+
+
+def _finish_prepared(events, requests):
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part2-opening-")
+    os.environ["PART2_GUIDED_SESSION_DIR"] = session
+    os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = setup.current_session_id()
+    prepared_events = []
+    for event in events:
+        item = dict(event)
+        if item.get("session") == "THIS":
+            item["session"] = sid
+        prepared_events.append(item)
+    prepared_requests = []
+    for record_item in requests:
+        item = dict(record_item)
+        if item.get("session") == "THIS":
+            item["session"] = sid
+        prepared_requests.append(item)
+    if prepared_events:
+        _write_json(session, LOG_NAME, prepared_events)
+    if prepared_requests:
+        _write_json(session, REQUEST_NAME, prepared_requests)
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        checks.finish()
+    finally:
+        checks.show_markdown = real
+    return "\n".join(shown)
+
+
+def _denies_call(summary):
+    return "did not call a model" not in summary and "No model call was made" not in summary
+
+
+def check_timing():
+    record("T1", "restart within 5 minutes continues the session", check_t1())
+    record("T2", "restart after 31 minutes is a new session", check_t2())
+    record("T3", "a 20 minute gap is elapsed and not active time", check_t3())
+    record("T4", "a 10 minute gap leaves nothing out", check_t4())
+    record("T5", "a point before a gap keeps the same time", check_t5())
+    record("T6", "every time is elapsed or estimated", check_t6())
+    _record_pair("T7", "idle time before finish is left out twice", check_t7())
+    record(
+        "T8",
+        "rerun, second session and stale log still pass",
+        any(item[0] == "R1" and item[2] for item in RESULTS)
+        and any(item[0] == "R2" and item[2] for item in RESULTS)
+        and any(item[0] == "R8" and item[2] for item in RESULTS),
+    )
+
+
+def _restart_then(age_for_restart=None, backdate_setup=None):
+    session = tempfile.mkdtemp(prefix="part2-restart-case-")
+    first = prepare(session, "colab", numpy_version="2.4.6", fills=False)
+    execute_indexes(
+        first,
+        [0, find_prepared(first, "get_project()"), find_prepared(first, "install_requirements()")],
+    )
+    events = read_log(session)
+    if not events or events[-1].get("event") != "restart_needed":
+        return session, None, ""
+    if backdate_setup:
+        for event in events:
+            if event.get("event") == "setup":
+                restart = datetime.fromisoformat(events[-1]["time"])
+                event["time"] = _stamp(restart - backdate_setup)
+    if age_for_restart is not None:
+        events[-1]["time"] = _stamp(datetime.now() - age_for_restart)
+    _write_json(session, LOG_NAME, events)
+    import guided.setup as setup
+
+    setup.reset_kernel_for_tests()
+    second = prepare(session, "colab", fills=False)
+    project_at = find_prepared(second, "get_project()")
+    install_at = find_prepared(second, "install_requirements()")
+    finish_at = find_prepared(second, "finish()")
+    execute_indexes(second, [0, project_at, install_at, finish_at])
+    return session, events[-1]["session"], output_text(second.cells[finish_at])
+
+
+def check_t1():
+    import guided.setup as setup
+
+    folder = tempfile.mkdtemp(prefix="part2-window-")
+    os.environ["PART2_GUIDED_SESSION_DIR"] = folder
+    when = _stamp(datetime.now() - timedelta(minutes=5))
+    _write_json(folder, LOG_NAME, [{"event": "restart_needed", "time": when, "session": "kept-id"}])
+    setup.reset_kernel_for_tests()
+    continued = setup.current_session_id() == "kept-id"
+    session, old_id, summary = _restart_then(backdate_setup=timedelta(minutes=5, seconds=30))
+    done = read_log(session)
+    sessions = {event.get("session") for event in done}
+    ready = summary_field(summary, "Time to Ready")
+    return (
+        continued
+        and old_id is not None
+        and sessions == {old_id}
+        and minutes_of(ready) >= 5
+        and "elapsed" in ready
+        and "not reached" not in ready
+    )
+
+
+def check_t2():
+    import guided.setup as setup
+
+    folder = tempfile.mkdtemp(prefix="part2-window-closed-")
+    os.environ["PART2_GUIDED_SESSION_DIR"] = folder
+    when = _stamp(datetime.now() - timedelta(minutes=31))
+    _write_json(folder, LOG_NAME, [{"event": "restart_needed", "time": when, "session": "kept-id"}])
+    setup.reset_kernel_for_tests()
+    closed = setup.current_session_id() != "kept-id"
+    session = tempfile.mkdtemp(prefix="part2-t2-")
+    old_id = "kept-id"
+    events = [
+        {"event": "setup", "time": _stamp(datetime.now() - timedelta(minutes=40)), "session": old_id},
+        {"event": "ready", "time": _stamp(datetime.now() - timedelta(minutes=39)), "session": old_id},
+        {
+            "event": "restart_needed",
+            "time": _stamp(datetime.now() - timedelta(minutes=31)),
+            "session": old_id,
+        },
+    ]
+    _write_json(session, LOG_NAME, events)
+    notebook = prepare(session, "local", fills=False)
+    project_at = find_prepared(notebook, "get_project()")
+    finish_at = find_prepared(notebook, "finish()")
+    execute_indexes(notebook, [0, project_at, finish_at])
+    summary = output_text(notebook.cells[finish_at])
+    done = read_log(session)
+    finish = [event for event in done if event.get("event") == "finish"]
+    new_id = finish[-1].get("session") if finish else ""
+    today = datetime.now().strftime("%Y-%m-%d")
+    later = (
+        "Time to Ready",
+        "Time to first search",
+        "Time to stop point 1",
+        "Key setup time",
+        "Time to first model answer",
+        "Time to stop point 2",
+    )
+    return (
+        closed
+        and new_id
+        and new_id != old_id
+        and started_clock(summary).startswith(today)
+        and all(summary_field(summary, label) == "not reached" for label in later)
+    )
+
+
+def check_t3():
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=24))},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=23))},
+        {"event": "stop_point", "number": 1, "sentence": "the passage", "time": _stamp(base - timedelta(minutes=22))},
+        {"event": "connect", "result": "ok", "time": _stamp(base - timedelta(minutes=2))},
+        {"event": "stop_point", "number": 2, "sentence": "only the passage", "time": _stamp(base)},
+    ]
+    summary = _prepared_summary(events, [])
+    later = summary_field(summary, "Time to stop point 2")
+    closing = summary_field(summary, "Estimated active learning time")
+    return (
+        later.startswith("0:24 elapsed")
+        and "estimated active 0:04" in later
+        and "1 break of 0:20" in closing
+        and "estimated active" not in summary_field(summary, "Time to stop point 1")
+    )
+
+
+def check_t4():
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=10))},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=10))},
+        {"event": "stop_point", "number": 2, "sentence": "short gap", "time": _stamp(base)},
+    ]
+    summary = _prepared_summary(events, [])
+    stop2 = summary_field(summary, "Time to stop point 2")
+    closing = summary_field(summary, "Estimated active learning time")
+    return (
+        stop2 == "0:10 elapsed"
+        and "estimated active" not in stop2
+        and closing.endswith("(no break left out)")
+    )
+
+
+def check_t5():
+    base = datetime.now().replace(microsecond=0)
+    before = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=4))},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=3))},
+        {"event": "stop_point", "number": 1, "sentence": "the passage", "time": _stamp(base - timedelta(minutes=2))},
+    ]
+    after = before + [
+        {"event": "connect", "result": "ok", "time": _stamp(base)},
+    ]
+    first = _prepared_summary([dict(item) for item in before], [])
+    second = _prepared_summary([dict(item) for item in after], [])
+    return summary_field(first, "Time to stop point 1") == summary_field(second, "Time to stop point 1")
+
+
+def check_t6():
+    base = datetime.now().replace(microsecond=0)
+    events = [
+        {"event": "setup", "time": _stamp(base - timedelta(minutes=3))},
+        {"event": "ready", "time": _stamp(base - timedelta(minutes=2))},
+        {"event": "first_search", "time": _stamp(base - timedelta(minutes=1))},
+        {"event": "stop_point", "number": 1, "sentence": "the passage", "time": _stamp(base)},
+    ]
+    summary = _prepared_summary(events, [])
+    labels = (
+        "Time to Ready",
+        "Time to first search",
+        "Time to stop point 1",
+        "Key setup time",
+        "Time to first model answer",
+        "Time to stop point 2",
+    )
+    values = [summary_field(summary, label) for label in labels]
+    active = summary_field(summary, "Estimated active learning time")
+    labeled = all(value == "not reached" or "elapsed" in value for value in values)
+    return labeled and ("estimated" in active or "no break left out" in active)
+
+
+def check_t7():
+    import guided.checks as checks
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part2-t7-")
+    os.environ["PART2_GUIDED_SESSION_DIR"] = session
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    sid = setup.current_session_id()
+    shown = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    first = ""
+    second = ""
+    closing = ""
+    ok = False
+    try:
+        for _ in range(3):
+            # Stamp from the clock finish() will read, a few seconds into the minute
+            # so the two finish() calls stay inside the same minute.
+            while datetime.now().second < 2 or datetime.now().second > 50:
+                time.sleep(0.2)
+            now = datetime.now().replace(microsecond=0)
+            events = [
+                {"event": "setup", "time": _stamp(now - timedelta(hours=2, minutes=20)), "session": sid},
+                {"event": "ready", "time": _stamp(now - timedelta(hours=2, minutes=11)), "session": sid},
+                {
+                    "event": "stop_point",
+                    "number": 1,
+                    "sentence": "the passage",
+                    "time": _stamp(now - timedelta(hours=2, minutes=2)),
+                    "session": sid,
+                },
+            ]
+            _write_json(session, LOG_NAME, events)
+            shown.clear()
+            checks.finish()
+            first = "\n".join(shown)
+            shown.clear()
+            checks.finish()
+            second = "\n".join(shown)
+            closing = summary_field(first, "Estimated active learning time")
+            ok = (
+                closing.startswith("0:18")
+                and "1 break of 2:02" in closing
+                and summary_field(first, "Estimated active learning time")
+                == summary_field(second, "Estimated active learning time")
+                and time_lines(first) == time_lines(second)
+            )
+            if ok:
+                break
+    finally:
+        checks.show_markdown = real
+    return ok, closing + " | " + summary_field(second, "Estimated active learning time")
+
+
+def check_questions():
+    record("Q1", "unknown is reported and keeps its attempt", check_q1())
+    record("Q2", "first interrupted run sends nothing", check_q_runs(1))
+    record("Q3", "three more runs send nothing", check_q_runs(3))
+    record("Q4", "typed yes sends one request", check_q4())
+    record("Q5", "stored answer is shown and nothing is sent", check_q5())
+    record("Q6", "yes does not carry to the other step", check_q6())
+    record("Q7", "no ask and no send when the cap is used", check_q7())
+    record("Q8", "run all without input stops once", check_q8())
+    record("Q9", "timeout is a failure and never unknown", check_q9())
+    record("Q10", "no key or provider text in the new block", check_q10())
+    _record_pair("Q11", "typed confirmation uses the kernel input", check_q11())
+
+
+def check_q1():
+    session = tempfile.mkdtemp(prefix="part2-q1-")
+    live, setup = _arm(session, "http://127.0.0.1:9/v1")
+    _write_json(session, REQUEST_NAME, [_pending(live, "question alone prompt")])
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.connect_model()
+    line = live._attempts_text()
+    import guided.checks as checks
+
+    summary = []
+    checks.show_markdown = lambda text, box=summary: box.append(text)
+    checks.finish()
+    blob = "\n".join(shown + summary)
+    records = read_request_file(session)
+    return (
+        "3 of 4 attempts left." in blob
+        and "Unknown: 1." in line
+        and "Outcome unknown: 1" in blob
+        and records[0]["outcome"] == "unknown"
+        and "Answers: 0. Failed: 0. Unknown: 1." in line
+    )
+
+
+def check_q_runs(times):
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 3).start()
+    session = tempfile.mkdtemp(prefix="part2-qrun-")
+    live, _setup = _arm(session, stand.url)
+    messages = _messages("question alone prompt")
+    _write_json(session, REQUEST_NAME, [_pending(live, "question alone prompt")])
+    try:
+        texts = [_caught(live, "question alone", messages) for _ in range(times)]
+    finally:
+        stand.close()
+    return len(stand.requests) == 0 and all(INTERRUPTED in text and "Nothing was sent." in text for text in texts)
+
+
+def check_q4():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part2-q4-")
+    live, _setup = _arm(session, stand.url)
+    _write_json(session, REQUEST_NAME, [_pending(live, "question alone prompt")])
+    os.environ["PART2_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught(live, "question alone", _messages("question alone prompt"))
+        records = read_request_file(session)
+        line = live._attempts_text(records)
+    finally:
+        stand.close()
+        os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    outcomes = [item.get("outcome") for item in records]
+    return (
+        len(stand.requests) == 1
+        and outcomes.count("unknown") == 1
+        and outcomes.count("ok") == 1
+        and "Answers: 1. Failed: 0. Unknown: 1." in line
+    )
+
+
+def check_q5():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part2-q5-")
+    live, _setup = _arm(session, stand.url)
+    messages = _messages("question alone prompt")
+    _write_json(session, REQUEST_NAME, [_pending(live, "question alone prompt")])
+    os.environ["PART2_GUIDED_CONFIRM"] = "yes"
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.show_markdown = lambda text, box=shown: box.append(text)
+    try:
+        _caught(live, "question alone", messages)
+        first = len(stand.requests)
+        shown.clear()
+        _caught(live, "question alone", messages)
+        blob = "\n".join(shown)
+    finally:
+        stand.close()
+        os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    return first == 1 and len(stand.requests) == 1 and "Shown again from" in blob and "Nothing was sent this time." in blob
+
+
+def check_q6():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    session = tempfile.mkdtemp(prefix="part2-q6-")
+    live, _setup = _arm(session, stand.url)
+    first = _messages("passage prompt")
+    second = _messages("changed prompt")
+    _write_json(
+        session,
+        REQUEST_NAME,
+        [
+            _pending(live, "passage prompt", 1, label="with the passage"),
+            {
+                **_pending(live, "changed prompt", 2, label="changed passage"),
+                "prompt": live._prompt_key(second),
+                "label": "changed passage",
+            },
+        ],
+    )
+    os.environ["PART2_GUIDED_CONFIRM"] = "yes"
+    try:
+        _caught(live, "with the passage", first)
+        os.environ["PART2_GUIDED_CONFIRM"] = "no"
+        shown = []
+        live.show_plain = lambda text, box=shown: box.append(text)
+        text = _caught(live, "changed passage", second)
+        blob = text + "\n" + "\n".join(shown)
+    finally:
+        stand.close()
+        os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    records = read_request_file(session)
+    outcomes = [item.get("outcome") for item in records]
+    return (
+        len(stand.requests) == 1
+        and outcomes.count("unknown") == 2
+        and outcomes.count("ok") == 1
+        and INTERRUPTED in blob
+        and "Type yes and press Enter" in blob
+        and "Nothing was sent." in blob
+    )
+
+
+def check_q7():
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part2-q7-")
+    live, _setup = _arm(session, stand.url)
+    records = [_pending(live, "question alone prompt", 1)]
+    for number in range(2, 5):
+        records.append(
+            {
+                "number": number,
+                "time": "2026-12-17T10:00:0" + str(number),
+                "kind": "stand-in",
+                "provider": "gemini",
+                "model": "gemini-test",
+                "outcome": "error",
+                "prompt": "other-" + str(number),
+                "label": "question alone",
+                "session": "earlier",
+                "error_type": "Exception",
+            }
+        )
+    _write_json(session, REQUEST_NAME, records)
+    os.environ["PART2_GUIDED_CONFIRM"] = "yes"
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    try:
+        text = _caught(live, "question alone", _messages("question alone prompt"))
+        with_yes = text + "\n" + "\n".join(shown)
+        os.environ.pop("PART2_GUIDED_CONFIRM", None)
+        shown.clear()
+        text2 = _caught(live, "question alone", _messages("question alone prompt"))
+        without = text2 + "\n" + "\n".join(shown)
+    finally:
+        stand.close()
+        os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    return (
+        len(stand.requests) == 0
+        and INTERRUPTED_CAP in with_yes
+        and INTERRUPTED_CAP in without
+        and "Type yes and press Enter" not in with_yes
+        and "Type yes and press Enter" not in without
+    )
+
+
+def check_q8():
+    from fake_provider import StandIn
+    from nbclient import NotebookClient
+    from nbclient.exceptions import CellExecutionError
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part2-q8-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    import guided.live as live
+
+    _write_json(session, REQUEST_NAME, [_pending(live, "question alone prompt")])
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "os.environ['PART2_GUIDED_SESSION_DIR'] = r'%s'\n"
+            "os.environ['PART2_GUIDED_TEST_BASE_URL'] = r'%s'\n"
+            "os.environ.pop('PART2_GUIDED_CONFIRM', None)\n"
+            "sys.path.insert(0, r'%s')\n"
+            "import guided.live as live\n"
+            "import guided.setup as setup\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live._PROVIDER = 'gemini'\n"
+            "live._KEY = 'fixture-key-9f3c'\n" % (session, stand.url, source)
+        ),
+        new_code(
+            "messages = [\n"
+            "    {'role': 'system', 'content': %r},\n"
+            "    {'role': 'user', 'content': 'question alone prompt'},\n"
+            "]\n"
+            "live.ask('question alone', messages, 'a prediction')\n" % INSTRUCTION
+        ),
+        new_code('print("SHOULD NOT RUN")\n'),
+    ]
+    os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    client = NotebookClient(
+        notebook,
+        timeout=180,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(ROOT)}},
+        allow_errors=False,
+    )
+    stopped = False
+    try:
+        with client.setup_kernel():
+            client.execute_cell(notebook.cells[0], 0)
+            try:
+                client.execute_cell(notebook.cells[1], 1)
+            except CellExecutionError:
+                stopped = True
+    finally:
+        stand.close()
+    ask_text = output_text(notebook.cells[1])
+    return (
+        stopped
+        and len(stand.requests) == 0
+        and ask_text.count(INTERRUPTED) == 1
+        and ask_text.count("Nothing was sent.") == 1
+        and ask_text.count("Stopped here. See the message above.") == 1
+        and "Traceback" not in ask_text
+        and not notebook.cells[2].get("outputs")
+    )
+
+
+def check_q9():
+    from fake_provider import StandIn
+
+    stand = StandIn(["timeout", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part2-q9-")
+    live, _setup = _arm(session, stand.url)
+    messages = _messages("timeout prompt")
+    try:
+        first = _caught(live, "question alone", messages)
+        records = read_request_file(session)
+        shown = []
+        live.show_plain = lambda text, box=shown: box.append(text)
+        live.show_markdown = lambda text, box=shown: box.append(text)
+        second = _caught(live, "question alone", messages)
+        blob = second + "\n" + "\n".join(shown)
+        after = read_request_file(session)
+    finally:
+        stand.close()
+    return (
+        "the request timed out" in first
+        and records
+        and records[0]["outcome"] == "error"
+        and "unknown" not in [item.get("outcome") for item in records]
+        and len(stand.requests) == 2
+        and after[-1]["outcome"] == "ok"
+        and "interrupted" not in blob.lower()
+        and "Type yes" not in blob
+    )
+
+
+def check_q10():
+    session = tempfile.mkdtemp(prefix="part2-q10-")
+    live, _setup = _arm(session, "http://127.0.0.1:9/v1")
+    _write_json(session, REQUEST_NAME, [_pending(live, "confirm leak")])
+    os.environ["PART2_GUIDED_CONFIRM"] = "LEAKMARKER"
+    sent = []
+    real_send = live._send
+    live._send = lambda *args, **kwargs: sent.append("sent")
+    try:
+        text = _caught(live, "question alone", _messages("confirm leak"))
+        logged = (Path(session) / LOG_NAME).read_text(encoding="utf-8")
+        stored = (Path(session) / REQUEST_NAME).read_text(encoding="utf-8")
+        hidden = (FAKE_KEY, "fixt****9f3c", "LEAKMARKER", "Bearer ")
+        blob = text + logged + stored
+        return not sent and "Nothing was sent." in text and all(item not in blob for item in hidden)
+    finally:
+        live._send = real_send
+        os.environ.pop("PART2_GUIDED_CONFIRM", None)
+
+
+def _kernel_confirm(typed):
+    from queue import Empty
+
+    from fake_provider import StandIn
+    from jupyter_client import KernelManager
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part2-q11-")
+    source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
+    import guided.live as live
+
+    os.environ.pop("PART2_GUIDED_CONFIRM", None)
+    _write_json(session, REQUEST_NAME, [_pending(live, "question alone prompt")])
+    code = "\n".join(
+        [
+            "import os, sys",
+            "os.environ['PART2_GUIDED_SESSION_DIR'] = %r" % session,
+            "os.environ['PART2_GUIDED_TEST_BASE_URL'] = %r" % stand.url,
+            "os.environ.pop('PART2_GUIDED_CONFIRM', None)",
+            "print('CONFIRM_ABSENT' if 'PART2_GUIDED_CONFIRM' not in os.environ else 'CONFIRM_SET')",
+            "sys.path.insert(0, %r)" % str(ROOT),
+            "sys.path.insert(0, %r)" % source,
+            "import guided.live as live",
+            "import guided.setup as setup",
+            "setup.reset_kernel_for_tests()",
+            "setup.mark_for_tests(fetched=True, ready=True)",
+            "live._PROVIDER = 'gemini'",
+            "live._KEY = %r" % FAKE_KEY,
+            "messages = [",
+            "    {'role': 'system', 'content': %r}," % INSTRUCTION,
+            "    {'role': 'user', 'content': 'question alone prompt'},",
+            "]",
+            "live.ask('question alone', messages, 'because')",
+            "print('ASK_DONE')",
+        ]
+    )
+    km = KernelManager(kernel_name="python3")
+    km.start_kernel(cwd=str(ROOT))
+    kc = km.client()
+    kc.start_channels()
+    output = []
+    inputs = 0
+    try:
+        kc.wait_for_ready(timeout=60)
+        msg_id = kc.execute(code, allow_stdin=True, store_history=False)
+        deadline = time.monotonic() + 90
+        idle = False
+        while time.monotonic() < deadline and not idle:
+            try:
+                stdin = kc.get_stdin_msg(timeout=0.1)
+            except Empty:
+                stdin = None
+            if stdin and stdin.get("msg_type") == "input_request":
+                inputs += 1
+                kc.input(typed)
+            try:
+                iopub = kc.get_iopub_msg(timeout=0.1)
+            except Empty:
+                continue
+            if iopub.get("parent_header", {}).get("msg_id") != msg_id:
+                continue
+            kind = iopub.get("msg_type")
+            if kind == "stream":
+                output.append(str(iopub.get("content", {}).get("text", "")))
+            elif kind == "error":
+                output.append("\n".join(iopub.get("content", {}).get("traceback", [])))
+            elif kind == "status" and iopub.get("content", {}).get("execution_state") == "idle":
+                idle = True
+        blob = "".join(output)
+        real = "CONFIRM_ABSENT" in blob and "CONFIRM_SET" not in blob
+        return len(stand.requests), inputs, real, blob
+    finally:
+        stand.close()
+        kc.stop_channels()
+        km.shutdown_kernel(now=True)
+
+
+def check_q11():
+    yes_n, yes_in, yes_real, yes_blob = _kernel_confirm("yes")
+    no_n, no_in, no_real, _no_blob = _kernel_confirm("no")
+    empty_n, empty_in, empty_real, _empty_blob = _kernel_confirm("")
+    ok = (
+        yes_n == 1
+        and yes_in == 1
+        and yes_real
+        and no_n == 0
+        and no_in == 1
+        and no_real
+        and empty_n == 0
+        and empty_in == 1
+        and empty_real
+    )
+    detail = "yes %s/%s, other %s/%s, enter %s/%s" % (yes_n, yes_in, no_n, no_in, empty_n, empty_in)
+    if not ok:
+        detail += "\n" + yes_blob[-500:]
+    return ok, detail
+
+
+def check_o1():
+    cases = [
+        (
+            [
+                "You sent 2 requests to a model in this session, and no answer was received.",
+                "Attempts failed: 2",
+            ],
+            [],
+            [_live_record(1, "error"), _live_record(2, "error", label="with the passage")],
+        ),
+        (
+            [
+                "You sent 1 request to a model in this session, and no answer was received.",
+                "Outcome unknown: 1",
+            ],
+            [],
+            [_live_record(1, "unknown")],
+        ),
+        (
+            [
+                "You sent 1 request to a model in this session, and no answer was received. "
+                "1 stored answer was shown again.",
+                "Attempts failed: 1",
+                "Stored answers shown again: 1",
+            ],
+            [
+                {
+                    "event": "shown_again",
+                    "label": "question alone",
+                    "session": "THIS",
+                    "time": "2026-12-17T12:05:00",
+                }
+            ],
+            [
+                _live_record(1, "ok", session="earlier", label="question alone"),
+                _live_record(2, "error"),
+            ],
+        ),
+        (
+            [
+                "You received 1 live answer in this session. For 1 other request, no answer was received.",
+                "Attempts failed: 1",
+            ],
+            [],
+            [
+                _live_record(1, "ok", label="question alone"),
+                _live_record(2, "error", label="with the passage"),
+            ],
+        ),
+    ]
+    for snippets, events, requests in cases:
+        summary = _finish_prepared(events, requests)
+        if any(snippet not in summary for snippet in snippets) or not _denies_call(summary):
+            return False, summary[:800]
+    return True, cases[0][0][0]
+
+
+def check_o2():
+    summary = _finish_prepared(
+        [{"event": "setup", "session": "THIS", "time": "2026-12-17T12:00:00"}],
+        [],
+    )
+    expected = "You did not call a model. The search ran on this machine."
+    if expected not in summary:
+        return False, summary[:800]
+    return True, expected
+
+
+def check_o3():
+    import guided.checks as checks
+
+    session = tempfile.mkdtemp(prefix="part2-o3-")
+    live, _setup = _arm(session, "")
+    shown = []
+    live.show_plain = lambda text, box=shown: box.append(text)
+    live.show_recorded_run()
+    summary = []
+    real = checks.show_markdown
+    checks.show_markdown = lambda text, box=summary: box.append(text)
+    try:
+        checks.finish()
+    finally:
+        checks.show_markdown = real
+    text = "\n".join(summary)
+    viewed = [event for event in read_log(session) if event.get("event") == "recorded_run_viewed"]
+    ok = shown == ["No recorded run is available yet."] and not viewed and "You viewed a recorded run." not in text
+    return ok, "recorded events " + str(len(viewed))
+
+
+def check_c1():
+    import traceback
+
+    from fake_provider import StandIn
+    from guided.setup import GuidedStop
+
+    stand = StandIn(["401leak"]).start()
+    session = tempfile.mkdtemp(prefix="part2-c1-")
+    try:
+        live, _setup = _arm(session, stand.url)
+        try:
+            live.ask("question alone", _messages("plain python"), "because", 5)
+        except GuidedStop as exc:
+            stopped = exc
+        else:
+            return False, "no stop"
+        if stopped.__context__ is not None or stopped.__cause__ is not None:
+            return False, "context " + type(stopped.__context__).__name__
+        text = "".join(traceback.format_exception(stopped))
+        fragments = [FAKE_KEY[index:index + 6] for index in range(len(FAKE_KEY) - 5)]
+        body_words = ["bad", "Bearer", FAKE_KEY, "fixt****9f3c", "LEAKMARKER"]
+        leaked = [item for item in body_words + fragments if item and item in text]
+        if leaked:
+            return False, "leaked " + ", ".join(leaked)
+        return True, "no context and no cause"
+    finally:
+        stand.close()
+
+
+def check_w1(local_requests):
+    from fake_provider import StandIn
+    import guided.live as live
+
+    found = {}
+    for item in local_requests:
+        messages = item.get("body", {}).get("messages")
+        if not isinstance(messages, list) or len(messages) < 2:
+            continue
+        content = str(messages[1].get("content") or "")
+        if content == QUESTION:
+            found["question alone"] = messages
+        elif len(content) == 1061 and "15-day return window" in content:
+            found["with the passage"] = messages
+        elif len(content) == 1061 and "20-day return window" in content:
+            found["changed passage"] = messages
+    if set(found) != {"question alone", "with the passage", "changed passage"}:
+        return False, "prompts " + ",".join(sorted(found))
+    stand = StandIn(["ok"] * 6).start()
+    session = tempfile.mkdtemp(prefix="part2-w1-")
+    try:
+        armed, _setup = _arm(session, stand.url)
+        shown = []
+        armed.show_plain = lambda text, box=shown: box.append(text)
+        armed.show_markdown = lambda text, box=shown: box.append(text)
+        blobs = {}
+        for label in ("question alone", "with the passage", "changed passage"):
+            shown.clear()
+            armed.ask(label, found[label], "because")
+            blobs[label] = "\n".join(shown)
+        others = {}
+        for label in ("question alone", "with the passage", "changed passage"):
+            changed = [dict(item) for item in found[label]]
+            changed[1] = dict(changed[1])
+            changed[1]["content"] = "Where is the power button?"
+            shown.clear()
+            armed.ask(label, changed, "because")
+            others[label] = "\n".join(shown)
+    finally:
+        stand.close()
+    ok = all(live._WHAT[label] in blobs[label] for label in blobs) and all(
+        "What happened" not in others[label] and "Attempts used:" in others[label] for label in others
+    )
+    return ok, "changed kept the answer and omitted What happened"
+
+
+def check_w2():
+    import guided.checks as checks
+
+    session = tempfile.mkdtemp(prefix="part2-w2-")
+    _arm(session, "")
+    shown = []
+    real_md = checks.show_markdown
+    real_plain = checks.show_plain
+    checks.show_markdown = lambda text, box=shown: box.append(text)
+    checks.show_plain = lambda text, box=shown: box.append(text)
+    try:
+        checks.checkpoint(2, "Only the passage.")
+        none = "\n".join(shown)
+        shown.clear()
+        _write_json(
+            session,
+            REQUEST_NAME,
+            [
+                _live_record(1, "ok", label="question alone"),
+                _live_record(2, "ok", label="with the passage"),
+                _live_record(3, "ok", label="changed passage"),
+            ],
+        )
+        checks.checkpoint(2, "Only the passage.")
+        all_three = "\n".join(shown)
+    finally:
+        checks.show_markdown = real_md
+        checks.show_plain = real_plain
+    ok = (
+        checks._STOP2_OPEN in none
+        and checks._STOP2_SENT not in none
+        and checks._STOP2_SENT in all_three
+        and "comparing the answers is still open" not in all_three
+    )
+    return ok, "second form with no answer; first form with all three"
+
+
+def check_p1(url):
+    session = tempfile.mkdtemp(prefix="part2-p1-skip-")
+    notebook = prepare(session, "local", test_url=url)
+    part0 = [0] + [index + 1 for index in range(0, 6)]
+    ask_at = find_prepared(notebook, 'ask("question alone"')
+    execute_indexes(notebook, part0 + [ask_at])
+    text = output_text(notebook.cells[ask_at])
+    skipped = PART1_STOP in text and "NameError" not in text and "Traceback" not in text
+    names = ("question", "context", "make_prompt", "prompt_alone", "prompt_with")
+    removed_ok = True
+    detail = ""
+    part1 = [index + 1 for index in range(6, 16)]
+    for missing in names:
+        session_n = tempfile.mkdtemp(prefix="part2-p1-name-")
+        notebook_n = prepare(session_n, "local", test_url=url)
+        ask_n = find_prepared(notebook_n, 'ask("question alone"')
+        notebook_n.cells.insert(ask_n, new_code("del " + missing + "\n"))
+        execute_indexes(notebook_n, part0 + part1 + [ask_n, ask_n + 1])
+        dropped = output_text(notebook_n.cells[ask_n + 1])
+        if PART1_STOP not in dropped or "NameError" in dropped or "Traceback" in dropped:
+            removed_ok = False
+            detail = missing + " " + dropped[-300:]
+            break
+    session_ok = tempfile.mkdtemp(prefix="part2-p1-ok-")
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"]).start()
+    asked = ""
+    try:
+        notebook_ok = prepare(session_ok, "local", test_url=stand.url)
+        connect_at = find_prepared(notebook_ok, "connect_model()")
+        pred_at = find_prepared(notebook_ok, "prediction_alone =")
+        ask_ok = find_prepared(notebook_ok, 'ask("question alone"')
+        execute_indexes(notebook_ok, part0 + part1 + [connect_at, pred_at, ask_ok])
+        asked = output_text(notebook_ok.cells[ask_ok])
+        continued = "Stand-in" in asked and PART1_STOP not in asked and len(stand.requests) == 1
+    finally:
+        stand.close()
+    ok = skipped and removed_ok and continued
+    if not ok and not detail:
+        detail = text[-300:] if not skipped else asked[-300:]
+    return ok, detail or "skipped Part 1 stops; each missing name stops; Part 1 lets the request run"
+
+
+def _clone_for_scope(source, dest):
+    source = Path(source)
+    created = False
+    if _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"]).returncode != 0:
+        remote = _git(source, ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"])
+        if remote.returncode == 0 and remote.stdout.strip():
+            made = _git(source, ["git", "branch", "main", remote.stdout.strip()])
+            created = made.returncode == 0
+    try:
+        return subprocess.run(
+            ["git", "clone", "--branch", "publish-part2", str(source), str(dest)],
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if created:
+            _git(source, ["git", "branch", "-D", "main"])
+
+
+def _commit_file(repo, path, message):
+    relative = Path(path).relative_to(repo).as_posix()
+    _git(repo, ["git", "add", relative])
+    return _git(
+        repo,
+        [
+            "git",
+            "-c",
+            "user.name=Scope Check",
+            "-c",
+            "user.email=scope-check@example.com",
+            "commit",
+            "-m",
+            message,
+        ],
+    )
+
+
+def check_s13_fresh():
+    ok, detail = check_scope()
+    if not ok or "refs/" not in detail:
+        return False, detail
+    parent = Path(tempfile.mkdtemp(prefix="part2-s13-"))
+    dest = parent / "clone"
+    cloned = _clone_for_scope(ROOT.parents[1], dest)
+    if cloned.returncode != 0:
+        return False, cloned.stderr[-400:]
+    local_main = _git(dest, ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main"])
+    if local_main.returncode == 0:
+        return False, "fresh clone has local main"
+    fresh_ok, fresh_detail = check_scope(dest)
+    if not fresh_ok or "refs/remotes/origin/main" not in fresh_detail:
+        return False, fresh_detail
+    branched = _git(dest, ["git", "branch", "main", "origin/main"])
+    if branched.returncode != 0:
+        return False, branched.stderr
+    checked = _git(dest, ["git", "checkout", "main"])
+    if checked.returncode != 0:
+        return False, checked.stderr
+    only = dest / "main-only.txt"
+    only.write_text("only on main\n", encoding="utf-8")
+    committed = _commit_file(dest, only, "Commit only on main")
+    back = _git(dest, ["git", "checkout", "publish-part2"])
+    if committed.returncode != 0 or back.returncode != 0:
+        return False, (committed.stderr or "") + (back.stderr or "")
+    still_ok, still_detail = check_scope(dest)
+    if not still_ok or "main-only.txt" in still_detail or "refs/heads/main" not in still_detail:
+        return False, still_detail
+    return True, detail + "; clone " + fresh_detail
+
+
+def check_s14():
+    parent = Path(tempfile.mkdtemp(prefix="part2-s14-"))
+    shallow = parent / "shallow"
+    cloned = subprocess.run(
+        [
+            "git",
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            "publish-part2",
+            str(ROOT.parents[1]),
+            str(shallow),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if cloned.returncode != 0:
+        return False, cloned.stderr[-400:]
+    shallow_ok, shallow_detail = check_scope(shallow)
+    if shallow_ok or shallow_detail != _NO_HISTORY:
+        return False, "shallow " + shallow_detail
+    fresh = parent / "fresh"
+    cloned = _clone_for_scope(ROOT.parents[1], fresh)
+    if cloned.returncode != 0:
+        return False, cloned.stderr[-400:]
+    outside = fresh / "rag" / "part5" / "outside.txt"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("outside the exercise\n", encoding="utf-8")
+    committed = _commit_file(fresh, outside, "Add a file outside the exercise")
+    if committed.returncode != 0:
+        return False, committed.stderr
+    ok, detail = check_scope(fresh)
+    if ok or "rag/part5/outside.txt" not in detail:
+        return False, detail
+    return True, "shallow failed; named rag/part5/outside.txt"
+
+
+def _git_blob(path):
+    relative = path.relative_to(ROOT.parents[1]).as_posix()
+    result = subprocess.run(
+        ["git", "show", "HEAD:" + relative],
+        cwd=ROOT.parents[1],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        return path.read_bytes()
+    return result.stdout
+
+
+def _text_for_paths(path, data):
+    if path.suffix == ".ipynb":
+        import nbformat
+
+        notebook = nbformat.reads(data.decode("utf-8"), as_version=4)
+        return "\n".join(cell_text(cell) for cell in notebook.cells)
+    return data.decode("utf-8")
+
+
+def _path_marks(text):
+    slash = chr(92)
+    escaped = re.escape(slash)
+    cleaned = re.sub(escaped + "[n\"']", "", text).replace(slash + slash, "")
+    drive = re.search("(?<![A-Za-z])[A-Za-z]:" + escaped + "[A-Za-z]", text)
+    return slash in cleaned or drive is not None
+
+
+def _portable_names():
+    names = []
+    for name in (os.environ.get("USERNAME", ""), Path.home().name, getpass.getuser()):
+        if name and name not in names:
+            names.append(name)
+    return [name for name in names if len(name) > 3]
+
+
+def check_portable():
+    names = _portable_names()
+    windows = []
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    if "Windows (PowerShell):" in readme and "macOS and Linux:" in readme:
+        windows.append(readme.split("Windows (PowerShell):", 1)[1].split("macOS and Linux:", 1)[0])
+    bad = []
+    for path in ROOT.rglob("*"):
+        if not path.is_file() or ".venv" in path.parts or ".source" in path.parts or ".session" in path.parts:
+            continue
+        if path.suffix not in {".py", ".md", ".ipynb", ".txt", ".json", ".gitignore"} and path.name != ".gitignore":
+            continue
+        data = _git_blob(path)
+        if b"\r" in data:
+            bad.append(str(path.name) + " cr")
+        text = _text_for_paths(path, data)
+        sample = text
+        if path.name == "README.md":
+            for block in windows:
+                sample = sample.replace(block, "")
+        visible = re.sub(r"github\.com/[^/\s]+/", "github.com/", sample)
+        named = any(name in visible for name in names)
+        if path.name == "verify_guided.py":
+            if named:
+                bad.append(path.name)
+            continue
+        if _path_marks(sample) or named:
+            bad.append(path.name)
+    return not bad
+
+
+def check_v3():
+    text = Path(__file__).read_text(encoding="utf-8")
+    visible = re.sub(r"github\.com/[^/\s]+/", "github.com/", text)
+    names = _portable_names()
+    drive = "C:" + chr(92) + "Important"
+    slash_drive = "C:" + "/" + "Important"
+    if drive in visible or slash_drive in visible:
+        return False
+    return not any(name in visible for name in names)
+
+
+def _reader_sentence(line):
+    start = line.find("**")
+    return line[start:].strip() if start >= 0 else ""
+
+
+def check_n1(reader_path, reader_cells):
+    import guided.checks as checks
+    import guided.live as live
+
+    digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
+    if digest != READER_V4_SHA:
+        return False, "reader hash " + digest
+    notebook = load_nb()
+    if len(notebook.cells) != len(reader_cells):
+        return False, "cells " + str(len(notebook.cells))
+    for index, (cell, (kind, source)) in enumerate(zip(notebook.cells, reader_cells), start=1):
+        expected = "markdown" if kind == "MD" else "code"
+        if cell.cell_type != expected or cell_text(cell) != source:
+            return False, "cell " + str(index)
+        if cell.cell_type == "code" and (cell.outputs or cell.execution_count is not None):
+            return False, "outputs in cell " + str(index)
+    baseline = subprocess.run(
+        ["git", "show", "1fb811a9bfe6c874eb325197b7721a43bc143961:rag/part2/part2_guided.ipynb"],
+        cwd=ROOT.parents[1],
+        capture_output=True,
+    )
+    if baseline.returncode != 0:
+        return False, "baseline notebook missing"
+    import nbformat
+
+    old = nbformat.reads(baseline.stdout.decode("utf-8"), as_version=4)
+    differed = [
+        index
+        for index, (now, then) in enumerate(zip(notebook.cells, old.cells), start=1)
+        if cell_text(now) != cell_text(then)
+    ]
+    if differed != [17, 21]:
+        return False, "cells differed " + str(differed)
+    reader = Path(reader_path).read_text(encoding="utf-8")
+    wanted = {}
+    for line in reader.splitlines():
+        if line.startswith("[PRINTS] **What happened.** Whatever the answer says"):
+            wanted["alone"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS] **What happened.** Compare the answer"):
+            wanted["with"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS] **What happened.** This was an experiment"):
+            wanted["changed"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS, when all three prompts"):
+            wanted["sent"] = _reader_sentence(line)
+        elif line.startswith("[PRINTS, otherwise] **Stop point 2.**"):
+            wanted["open"] = _reader_sentence(line)
+    ok = (
+        wanted.get("alone") == live._WHAT["question alone"]
+        and wanted.get("with") == live._WHAT["with the passage"]
+        and wanted.get("changed") == live._WHAT["changed passage"]
+        and wanted.get("sent") == checks._STOP2_SENT
+        and wanted.get("open") == checks._STOP2_OPEN
+    )
+    return ok, "cells 17 and 21 and five printed texts"
+
+
+def _checklist():
+    by_name = {item[1]: item[2] for item in RESULTS}
+
+    def has(*names):
+        return all(by_name.get(name) for name in names)
+
+    lines = [
+        ("1", has("helpers load bare")),
+        ("2", has("notebook equals reader copy")),
+        ("3", has("reference run local", "reference run simulated colab", "rerun")),
+        ("4", has("each part after part 0")),
+        ("5", None),
+        ("6", has("A find results")),
+        ("7", has("stops shown once", "restart")),
+        ("8", has("isolation")),
+        ("9", has("request cap", "unknown is reported and keeps its attempt")),
+        ("10", has("zero requests in parts 0 and 1", "credential protection")),
+        ("11", has("truthful labels")),
+        ("12", None),
+        ("13", has("header logo line and one Logo image")),
+        ("14", None),
+        ("15", has("feedback message once, before the copyright line", "show_details is this session and ends with the contact line")),
+        ("16", has("header logo line and one Logo image")),
+        ("17", has(
+            "rerun replaces one step and keeps times",
+            "second session reports only its own Part 0",
+            "restart within 5 minutes continues the session",
+            "restart after 31 minutes is a new session",
+            "a 20 minute gap is elapsed and not active time",
+            "a 10 minute gap leaves nothing out",
+        )),
+        ("18", has(
+            "unknown is reported and keeps its attempt",
+            "typed yes sends one request",
+            "run all without input stops once",
+            "timeout is a failure and never unknown",
+        )),
+    ]
+    print("CHECKLIST", flush=True)
+    for number, ok in lines:
+        if ok is None:
+            print(number + " by review", flush=True)
+            continue
+        print(number + " " + ("pass" if ok else "fail"), flush=True)
 
 
 if __name__ == "__main__":

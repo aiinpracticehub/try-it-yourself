@@ -8,7 +8,7 @@ import subprocess
 import sys
 import uuid
 import warnings
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 SOURCE_REPO = "https://github.com/gursharanmakol/rag-in-practice-samples.git"
@@ -20,6 +20,9 @@ _ready = False
 _part5_on_path = False
 _SESSION_ID = None
 _SESSION_FOR = None
+
+# Standard v1.9 defaults. A restart continues the session only inside this window.
+_RESTART_WINDOW = timedelta(minutes=30)
 
 # Printed only by show_details(), and always as its last line.
 CONTACT_LINE = (
@@ -179,12 +182,11 @@ def show_details():
 def current_session_id():
     """Id for this kernel.
 
-    A new process starts a new id. The one Part 0 restart is the exception:
-    when the log ends in restart_needed and that event already has an id,
-    the new kernel keeps it so setup time is not split off. Running a setup
-    step again in the same process does not pick a new id. Events and
-    request records written before ids existed have none, and they stay in
-    an earlier session.
+    A new process starts a new id. The one Part 0 restart is the exception,
+    and only when that restart request is less than 30 minutes old. After
+    30 minutes the new kernel is a new session. Running Step 0.1 again in
+    the same process does not pick a new id. Events and request records
+    written before ids existed have none, and they stay in an earlier session.
     """
     global _SESSION_ID, _SESSION_FOR
     folder = str(session_dir())
@@ -194,13 +196,24 @@ def current_session_id():
     return _SESSION_ID
 
 
+def _restart_still_open(event):
+    """The Part 0 restart continues this session only for 30 minutes."""
+    if event.get("event") != "restart_needed" or not event.get("session"):
+        return False
+    stamp = event.get("time")
+    if not stamp:
+        return False
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError:
+        return False
+    return datetime.now() - when < _RESTART_WINDOW
+
+
 def _resolve_session():
     events = read_events()
-    if events:
-        last = events[-1]
-        continued = last.get("event") == "restart_needed" and last.get("session")
-        if continued:
-            return last["session"]
+    if events and _restart_still_open(events[-1]):
+        return events[-1]["session"]
     return uuid.uuid4().hex
 
 
@@ -247,6 +260,25 @@ def read_requests():
 
 def write_requests(records):
     request_path().write_text(json.dumps(scrub_value(records), indent=2) + "\n", encoding="utf-8")
+
+
+def settle_unknown():
+    """Mark a request that is still pending when a later call reads the file.
+
+    The call that writes a pending record updates that same record before it
+    returns. A later call is what finds the record still pending: the kernel
+    ended, or the reader interrupted the cell. That outcome is unknown. It
+    keeps its number and its place against the cap.
+    """
+    records = read_requests()
+    changed = False
+    for item in records:
+        if item.get("outcome") == "pending":
+            item["outcome"] = "unknown"
+            changed = True
+    if changed:
+        write_requests(records)
+    return records
 
 
 def _run(args, cwd=None):

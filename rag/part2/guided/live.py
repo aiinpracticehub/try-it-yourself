@@ -8,12 +8,16 @@ from datetime import datetime
 from pathlib import Path
 
 from guided.setup import (
+    GuidedStop,
+    _in_notebook,
     current_session_id,
     in_colab,
     log_event,
     read_events,
     read_requests,
     require_ready,
+    settle_unknown,
+    show_block,
     show_markdown,
     show_plain,
     stop,
@@ -24,6 +28,17 @@ PILOT_PROVIDER = "gemini"
 ATTEMPTS = 4
 _KEY = ""
 _PROVIDER = ""
+_CONFIRM_LINE = "Type yes and press Enter to send a new request. Press Enter alone to stop."
+_INTERRUPTED = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your four attempts. Nothing has been sent now."
+)
+_INTERRUPTED_CAP = (
+    "An earlier request for this step was interrupted. Its outcome is unknown, "
+    "and it used one of your four attempts. You have used your four attempts, so "
+    "nothing can be sent. Run show_recorded_run() to see a recorded run."
+)
+# True only for the exercise's own three prompts. Reader copy v4, word for word.
 _WHAT = {
     "question alone": (
         "**What happened.** Whatever the answer says, it did not come from "
@@ -44,6 +59,9 @@ _WHAT = {
         "the next answer can use it."
     ),
 }
+_QUESTION = "How long do I have to return my WH-1000?"
+_QUESTION_LINE = "Question: How long do I have to return my WH-1000?"
+_PROMPT_LENGTH = 1061
 
 
 def _prompt_key(messages):
@@ -51,11 +69,42 @@ def _prompt_key(messages):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _stored(prompt_key):
-    for item in read_requests():
+def _stored(records, prompt_key):
+    found = None
+    for item in records:
         if item.get("prompt") == prompt_key and item.get("outcome") == "ok":
+            found = item
+    return found
+
+
+def _unknown_for(records, prompt_key):
+    for item in records:
+        if item.get("prompt") == prompt_key and item.get("outcome") == "unknown":
             return item
     return None
+
+
+def _attempts_text(records=None):
+    if records is None:
+        records = settle_unknown()
+    answers = sum(1 for item in records if item.get("outcome") == "ok")
+    failed = sum(1 for item in records if item.get("outcome") == "error")
+    unknown = sum(1 for item in records if item.get("outcome") == "unknown")
+    return (
+        "Attempts used: "
+        + str(len(records))
+        + " of 4, across all sessions. Answers: "
+        + str(answers)
+        + ". Failed: "
+        + str(failed)
+        + ". Unknown: "
+        + str(unknown)
+        + "."
+    )
+
+
+def _attempts_line():
+    show_plain(_attempts_text())
 
 
 def connect_model(provider=None):
@@ -92,7 +141,7 @@ def connect_model(provider=None):
             )
     _KEY = key
     _PROVIDER = chosen
-    left = ATTEMPTS - len(read_requests())
+    left = ATTEMPTS - len(settle_unknown())
     model = generation.model_name(chosen)
     log_event("connect", provider=chosen, result="ok")
     if chosen == "ollama":
@@ -190,21 +239,6 @@ def _failure_detail(type_name, status):
     return type_name + " status " + str(status)
 
 
-def _attempts_line():
-    records = read_requests()
-    answers = sum(1 for item in records if item.get("outcome") == "ok")
-    failed = sum(1 for item in records if item.get("outcome") == "error")
-    show_plain(
-        "Attempts used: "
-        + str(len(records))
-        + " of 4, across all sessions. Answers: "
-        + str(answers)
-        + ". Failed: "
-        + str(failed)
-        + "."
-    )
-
-
 def _confirm_once():
     session = current_session_id()
     confirmed = any(
@@ -243,10 +277,82 @@ def _show_answer(record, again):
     show_markdown(heading + "\n\n" + record.get("text", ""))
 
 
-def _what(label):
-    text = _WHAT.get(label)
+def _user_content(messages):
+    content = ""
+    if not isinstance(messages, list):
+        return content
+    for item in messages:
+        if isinstance(item, dict) and item.get("role") == "user":
+            content = str(item.get("content") or "")
+    return content
+
+
+def _recorded_prompt(label, messages):
+    """The What happened lines describe only the exercise's own prompts."""
+    content = _user_content(messages)
+    if str(label) == "question alone":
+        return content == _QUESTION
+    lines = content.splitlines()
+    last = lines[-1] if lines else ""
+    if last != _QUESTION_LINE or len(content) != _PROMPT_LENGTH:
+        return False
+    if str(label) == "with the passage":
+        return "15-day return window" in content
+    if str(label) == "changed passage":
+        return "20-day return window" in content and "15-day" not in content
+    return False
+
+
+def _what(label, messages):
+    if not _recorded_prompt(label, messages):
+        return
+    text = _WHAT.get(str(label))
     if text:
         show_markdown(text)
+
+
+def _begin_turn(text):
+    if _in_notebook():
+        show_block("next", text)
+        return
+    show_plain("Your turn: " + text)
+
+
+def _end_turn(text):
+    show_plain("Nothing was sent.")
+    if _in_notebook():
+        raise GuidedStop("Stopped here. See the message above.")
+    raise GuidedStop(
+        "Your turn: " + text + "\nNothing was sent.\nStopped here. See the message above."
+    )
+
+
+def _reader_confirms(label):
+    """True only when the reader types yes. The typed text is never logged."""
+    test_url = os.environ.get("PART2_GUIDED_TEST_BASE_URL", "").strip()
+    if test_url and "PART2_GUIDED_CONFIRM" in os.environ:
+        show_plain(_CONFIRM_LINE)
+        confirmed = os.environ.get("PART2_GUIDED_CONFIRM", "").strip() == "yes"
+        log_event("interrupted", label=str(label), asked=True, confirmed=confirmed)
+        return confirmed
+    try:
+        from IPython import get_ipython
+
+        ipython = get_ipython()
+    except Exception:
+        ipython = None
+    if ipython is None:
+        log_event("interrupted", label=str(label), asked=False, confirmed=False)
+        return False
+    show_plain(_CONFIRM_LINE)
+    try:
+        typed = input("")
+    except Exception:
+        log_event("interrupted", label=str(label), asked=False, confirmed=False)
+        return False
+    confirmed = str(typed).strip() == "yes"
+    log_event("interrupted", label=str(label), asked=True, confirmed=confirmed)
+    return confirmed
 
 
 def ask(label, messages, prediction, _timeout=None):
@@ -262,16 +368,25 @@ def ask(label, messages, prediction, _timeout=None):
             "No model is connected. Run Step 2.1 first, or run show_recorded_run() to see a recorded run.",
         )
     prompt_key = _prompt_key(messages)
-    stored = _stored(prompt_key)
     log_event("prediction", label=str(label), text=str(prediction))
+    records = settle_unknown()
+    stored = _stored(records, prompt_key)
     if stored:
         # A stored answer is shown, not sent. It does not use an attempt.
         log_event("shown_again", label=str(label), answer_kind=stored.get("kind", ""))
         _show_answer(stored, again=True)
         _attempts_line()
-        _what(label)
+        _what(label, messages)
         return
-    if len(read_requests()) >= ATTEMPTS:
+    if _unknown_for(records, prompt_key):
+        if len(records) >= ATTEMPTS:
+            log_event("interrupted", label=str(label), asked=False, confirmed=False)
+            stop("next", _INTERRUPTED_CAP)
+        _begin_turn(_INTERRUPTED)
+        if not _reader_confirms(label):
+            _end_turn(_INTERRUPTED)
+        records = read_requests()
+    if len(records) >= ATTEMPTS:
         stop(
             "next",
             "You have used your four attempts. Run show_recorded_run() to see a recorded run.",
@@ -280,7 +395,7 @@ def ask(label, messages, prediction, _timeout=None):
 
     test_url = os.environ.get("PART2_GUIDED_TEST_BASE_URL", "").strip()
     kind = "stand-in" if test_url else "live"
-    number = len(read_requests()) + 1
+    number = len(records) + 1
     record = {
         "number": number,
         "time": datetime.now().isoformat(timespec="seconds"),
@@ -292,9 +407,12 @@ def ask(label, messages, prediction, _timeout=None):
         "label": str(label),
         "session": current_session_id(),
     }
-    records = read_requests()
+    records = list(records)
     records.append(record)
     write_requests(records)
+    # The stop is raised after this handler ends. Raised inside it, the stop
+    # would keep the provider exception, and the words in its body, as context.
+    failed = None
     try:
         text = _send(messages, test_url, _timeout)
     except Exception as exc:
@@ -306,10 +424,10 @@ def ask(label, messages, prediction, _timeout=None):
         record["error_type"] = type_name
         if status is not None:
             record["status"] = status
-        records = read_requests()
-        if records:
-            records[-1] = record
-            write_requests(records)
+        stored_records = read_requests()
+        if stored_records:
+            stored_records[-1] = record
+            write_requests(stored_records)
         log_event(
             "request",
             number=number,
@@ -320,6 +438,9 @@ def ask(label, messages, prediction, _timeout=None):
             label=str(label),
         )
         _attempts_line()
+        failed = (phrase, type_name, status)
+    if failed is not None:
+        phrase, type_name, status = failed
         stop(
             "problem",
             "The request did not get an answer: "
@@ -330,14 +451,15 @@ def ask(label, messages, prediction, _timeout=None):
         )
     record["outcome"] = "ok"
     record["text"] = text
-    records = read_requests()
-    records[-1] = record
-    write_requests(records)
+    stored_records = read_requests()
+    if stored_records:
+        stored_records[-1] = record
+        write_requests(stored_records)
     log_event("request", number=number, mode=kind, outcome="ok", label=str(label))
     _show_answer(record, again=False)
     _confirm_once()
     _attempts_line()
-    _what(label)
+    _what(label, messages)
 
 
 def _send(messages, test_url, timeout):
@@ -367,7 +489,6 @@ def show_recorded_run():
     data = {}
     if path.exists():
         data = json.loads(path.read_text(encoding="utf-8"))
-    log_event("recorded_run_viewed")
     if data.get("status") != "RECORDED":
         show_plain("No recorded run is available yet.")
         return
@@ -386,3 +507,4 @@ def show_recorded_run():
             + str(answers.get(label, ""))
         )
     show_plain("This is a recording. No request was sent from this notebook.")
+    log_event("recorded_run_viewed")

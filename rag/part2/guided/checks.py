@@ -1,15 +1,30 @@
 # AI in Practice Hub | https://aiinpracticehub.com
-"""Stop points and the summary."""
+"""Stop points, the part check, and the summary."""
+
+from datetime import datetime
 
 from guided.setup import (
     current_session_id,
     log_event,
     read_events,
-    read_requests,
     require_ready,
+    settle_unknown,
     show_markdown,
     show_plain,
     stop,
+)
+
+# A gap longer than this, between two logged moments, is left out of the estimate.
+_BREAK_SECONDS = 15 * 60
+_LIVE_LABELS = ("question alone", "with the passage", "changed passage")
+_STOP2_SENT = (
+    "**Stop point 2.** You have finished. You saw how the text given to a "
+    "real model can change its answer, with nothing else changed."
+)
+_STOP2_OPEN = (
+    "**Stop point 2.** You have finished. You built three prompts for the "
+    "same question, with only the passage changed between them. At least one "
+    "of the three answers was not received, so comparing the answers is still open."
 )
 
 
@@ -38,28 +53,104 @@ def checkpoint(n, sentence):
         "usually uses the passage it is given, but that is not guaranteed, which "
         "is why answers are checked against their sources."
     )
+    # The first form is only true once all three prompts have an answer.
+    sentence = _STOP2_SENT if _prompts_answered() else _STOP2_OPEN
     show_markdown(
         '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
-        "**Stop point 2.** You have finished. You saw how the text given to a "
-        "real model can change its answer, with nothing else changed.\n\n</div>"
+        + sentence
+        + "\n\n</div>"
     )
+
+
+def needs_part(n):
+    """Stop when Part 1's names are missing. Outside IPython this does nothing.
+
+    The notebook is the only place those names exist. This reads them and
+    creates nothing.
+    """
+    if n != 1:
+        return
+    try:
+        from IPython import get_ipython
+    except Exception:
+        return
+    ipython = get_ipython()
+    if ipython is None:
+        return
+    names = getattr(ipython, "user_ns", None)
+    if not isinstance(names, dict):
+        return
+    required = (
+        "question",
+        "context",
+        "make_prompt",
+        "prompt_alone",
+        "prompt_with",
+    )
+    if any(name not in names for name in required):
+        stop(
+            "next",
+            "Part 2 continues from Part 1, and Part 1 has not run in this session. "
+            "Run Steps 1.1 to 1.3, then run this cell again.",
+        )
 
 
 def _clock(value):
     if not value:
         return "not reached"
-    return value.replace("T", " ")
+    return str(value).replace("T", " ")
 
 
-def _span(start, end):
-    if not start or not end:
+def _parse(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _hm(seconds):
+    """Whole hours and minutes. Seconds are not shown; 20 minutes is 0:20."""
+    minutes = max(0, int(seconds) // 60)
+    hours, mins = divmod(minutes, 60)
+    return str(hours) + ":" + f"{mins:02d}"
+
+
+def _breaks(events, start, end):
+    """How many gaps longer than 15 minutes fall between start and end, and their total."""
+    if start is None or end is None or end < start:
+        return 0, 0
+    moments = []
+    for event in events:
+        when = _parse(event.get("time"))
+        if when is not None and start <= when <= end:
+            moments.append(when)
+    moments = sorted(set(moments))
+    if not moments or end > moments[-1]:
+        moments.append(end)
+    if not moments or start < moments[0]:
+        moments.insert(0, start)
+    count = 0
+    total = 0
+    for earlier, later in zip(moments, moments[1:]):
+        gap = (later - earlier).total_seconds()
+        if gap > _BREAK_SECONDS:
+            count += 1
+            total += gap
+    return count, total
+
+
+def _time_value(start, end, events):
+    if start is None or end is None:
         return "not reached"
-    from datetime import datetime
-
-    first = datetime.fromisoformat(start)
-    second = datetime.fromisoformat(end)
-    seconds = max(0, int((second - first).total_seconds()))
-    return str(seconds // 60) + ":" + f"{seconds % 60:02d}"
+    seconds = max(0, (end - start).total_seconds())
+    count, left_out = _breaks(events, start, end)
+    text = _hm(seconds) + " elapsed"
+    if count:
+        active = max(0, seconds - left_out)
+        text += ", estimated active " + _hm(active)
+    return text
 
 
 def _first(events, kind, **match):
@@ -104,34 +195,89 @@ def _shown_once(events):
     return len(seen) + unlabeled
 
 
-def _opening(live_n, shown_m, stand_n, viewed):
-    # The first sentence that is true. A stored answer is not a live call.
-    if live_n:
-        return "You received " + str(live_n) + " live answer(s) in this session."
-    if shown_m:
-        return (
-            "No model call was made in this session. "
-            + str(shown_m)
-            + " stored answer(s) were shown again."
+def _stored_sentence(count):
+    if count == 1:
+        return "1 stored answer was shown again."
+    return str(count) + " stored answers were shown again."
+
+
+def _opening(live_n, sent_n, shown_n, stand_n, viewed):
+    """One sentence for what this session did with a model.
+
+    L is live answers received, A is live requests sent, S is stored
+    answers shown again. A request that was sent is never described as
+    no call.
+    """
+    if live_n >= 1:
+        noun = "live answer" if live_n == 1 else "live answers"
+        line = "You received " + str(live_n) + " " + noun + " in this session."
+        other = sent_n - live_n
+        if other >= 1:
+            noun = "other request" if other == 1 else "other requests"
+            line += " For " + str(other) + " " + noun + ", no answer was received."
+        return line
+    if sent_n >= 1:
+        noun = "request" if sent_n == 1 else "requests"
+        line = (
+            "You sent "
+            + str(sent_n)
+            + " "
+            + noun
+            + " to a model in this session, and no answer was received."
         )
-    if stand_n:
-        return "You saw " + str(stand_n) + " stand-in answer(s). No live model call was made."
+        if shown_n >= 1:
+            line += " " + _stored_sentence(shown_n)
+        return line
+    if shown_n >= 1:
+        return "No model call was made in this session. " + _stored_sentence(shown_n)
+    if stand_n >= 1:
+        noun = "stand-in answer" if stand_n == 1 else "stand-in answers"
+        return "You saw " + str(stand_n) + " " + noun + ". No live model call was made."
     if viewed:
         return "You viewed a recorded run. No model call was made from this notebook."
     return "You did not call a model. The search ran on this machine."
 
 
+def _prompts_answered():
+    """True when all three prompts have an answer, received or shown again, in any session."""
+    labels = set()
+    for item in settle_unknown():
+        if item.get("outcome") == "ok" and item.get("label") in _LIVE_LABELS:
+            labels.add(item.get("label"))
+    for event in read_events():
+        if event.get("event") == "shown_again" and event.get("label") in _LIVE_LABELS:
+            labels.add(event.get("label"))
+    return set(_LIVE_LABELS) <= labels
+
+
+def _active_line(start, end, events):
+    if start is None or end is None:
+        return "  Estimated active learning time: not reached"
+    seconds = max(0, (end - start).total_seconds())
+    count, left_out = _breaks(events, start, end)
+    active = max(0, seconds - left_out)
+    if count == 0:
+        value = _hm(active) + " (no break left out)"
+    else:
+        noun = "break" if count == 1 else "breaks"
+        value = _hm(active) + " (" + str(count) + " " + noun + " of " + _hm(left_out) + " in total left out)"
+    return "  Estimated active learning time: " + value
+
+
 def finish():
     events = read_events()
-    requests = read_requests()
+    requests = settle_unknown()
     session = current_session_id()
     # Times, steps and "this session" counts ignore every other session.
     # Request records with no session id were written before this change.
     ours = [event for event in events if event.get("session") == session]
-    live = [item for item in requests if item.get("kind") == "live" and item.get("outcome") == "ok"]
+    received = [item for item in requests if item.get("outcome") == "ok"]
+    live = [item for item in received if item.get("kind") == "live"]
     this_live = [item for item in live if item.get("session") == session]
+    this_received = [item for item in received if item.get("session") == session]
+    this_stand = [item for item in this_received if item.get("kind") == "stand-in"]
     labels = {item.get("label") for item in live}
-    needed = {"question alone", "with the passage", "changed passage"}
+    needed = set(_LIVE_LABELS)
     stop1 = _first(ours, "stop_point", number=1)
     stop2 = _first(ours, "stop_point", number=2)
     shown_n = _shown_once(ours)
@@ -148,14 +294,13 @@ def finish():
     else:
         level = "Not yet at Search complete"
     viewed = any(event.get("event") == "recorded_run_viewed" for event in ours)
-    stand_in = [
-        item
-        for item in requests
-        if item.get("kind") == "stand-in" and item.get("outcome") == "ok" and item.get("session") == session
+    this_sent = [
+        item for item in requests if item.get("kind") == "live" and item.get("session") == session
     ]
-    opening = _opening(len(this_live), shown_n, len(stand_in), viewed)
+    opening = _opening(len(this_live), len(this_sent), shown_n, len(this_stand), viewed)
     setups = [event for event in ours if event.get("event") == "setup"]
-    start = setups[0]["time"] if setups else ""
+    start = _parse(setups[0]["time"]) if setups else None
+    now = datetime.now()
     ready = _first(ours, "ready")
     first_search = _first(ours, "first_search")
     connect = next(
@@ -163,25 +308,36 @@ def finish():
         None,
     )
     first_live = this_live[0] if this_live else None
-    answers = sum(1 for item in requests if item.get("outcome") == "ok")
+    answers = len(received)
     failed = sum(1 for item in requests if item.get("outcome") == "error")
+    unknown = sum(1 for item in requests if item.get("outcome") == "unknown")
+    ready_at = _parse(ready["time"]) if ready else None
+    search_at = _parse(first_search["time"]) if first_search else None
+    stop1_at = _parse(stop1["time"]) if stop1 else None
+    stop2_at = _parse(stop2["time"]) if stop2 else None
+    connect_at = _parse(connect["time"]) if connect else None
+    live_at = _parse(first_live.get("time")) if first_live else None
     lines = [
         "This session",
         "  Execution level: " + level,
         "  Recorded run viewed: " + ("yes" if viewed else "no"),
-        "  Started: " + _clock(start) + "   Finished: " + _clock(_now()),
-        "  Time to Ready: " + _span(start, ready["time"] if ready else ""),
-        "  Time to first search: " + _span(start, first_search["time"] if first_search else ""),
-        "  Time to stop point 1: " + _span(start, stop1["time"] if stop1 else ""),
-        "  Key setup time: " + _span(stop1["time"] if stop1 else "", connect["time"] if connect else ""),
-        "  Time to first model answer: " + _span(start, first_live["time"] if first_live else ""),
-        "  Time to stop point 2: " + _span(start, stop2["time"] if stop2 else ""),
+        "  Started: " + (_clock(setups[0]["time"]) if setups else "not reached")
+        + "   Finished: "
+        + _clock(now.isoformat(timespec="seconds")),
+        "  Time to Ready: " + _time_value(start, ready_at, ours),
+        "  Time to first search: " + _time_value(start, search_at, ours),
+        "  Time to stop point 1: " + _time_value(start, stop1_at, ours),
+        "  Key setup time: " + _time_value(stop1_at, connect_at, ours),
+        "  Time to first model answer: " + _time_value(start, live_at, ours),
+        "  Time to stop point 2: " + _time_value(start, stop2_at, ours),
         "  Live answers received in this session: " + str(len(this_live)),
         "  Stored answers shown again: " + str(shown_n),
+        _active_line(start, now, ours),
         "All sessions (the cap does not reset)",
         "  Attempts used: " + str(len(requests)) + " of 4",
         "  Answers received: " + str(answers),
         "  Attempts failed: " + str(failed),
+        "  Outcome unknown: " + str(unknown),
         "Your predictions and sentences",
         "  question alone: " + _last_text(ours, "prediction", "text", label="question alone"),
         "  with the passage: " + _last_text(ours, "prediction", "text", label="with the passage"),
@@ -191,9 +347,3 @@ def finish():
     ]
     show_markdown("**Your session summary**\n\n" + opening + "\n\n```\n" + "\n".join(lines) + "\n```")
     log_event("finish", level=level)
-
-
-def _now():
-    from datetime import datetime
-
-    return datetime.now().isoformat(timespec="seconds")
