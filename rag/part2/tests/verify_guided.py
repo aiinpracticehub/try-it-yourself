@@ -3,7 +3,7 @@
 
 From rag/part2, in the virtual environment:
 
-    python tests/verify_guided.py --reader-copy "<path to reader copy v4>"
+    python tests/verify_guided.py --reader-copy "<path to reader copy v5>"
 """
 
 import argparse
@@ -40,7 +40,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "d3d71c327a5535c1b7740f031049e666428599962eb99bfb0eb48308ff9099ee"
+READER_V5_SHA = "3d3307c374ff14da9b8d822959fadb1055379a176f146a67f04e1b31da527516"
 _NO_HISTORY = (
     "No main reference with shared history. Use a full clone "
     "made with git clone --branch publish-part2."
@@ -491,7 +491,7 @@ def main():
     _record_pair("S14", "shallow clone and an outside path fail scope", check_s14())
     record("V3", "the test file holds no drive path and no user name", check_v3())
     record("S13files", "portable files", check_portable())
-    _record_pair("N1", "notebook and printed texts match reader copy v4", check_n1(args.reader_copy, reader_cells))
+    _record_pair("N1", "notebook and printed texts match reader copy v5", check_n1(args.reader_copy, reader_cells))
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -1022,9 +1022,9 @@ def _arm(session, url):
 
 def check_what(text):
     return (
-        "a model can only decline or guess" in text
-        and "The passage is evidence the model can use, not a guarantee" in text
-        and "This was an experiment: the real policy is still 15 days." in text
+        "This prompt carried no policy text." in text
+        and "it matches the passage supplied in the prompt" in text
+        and "you changed a copy of the passage in the prompt" in text
     )
 
 
@@ -3115,7 +3115,7 @@ def check_n1(reader_path, reader_cells):
     import guided.live as live
 
     digest = hashlib.sha256(Path(reader_path).read_bytes()).hexdigest()
-    if digest != READER_V4_SHA:
+    if digest != READER_V5_SHA:
         return False, "reader hash " + digest
     notebook = load_nb()
     if len(notebook.cells) != len(reader_cells):
@@ -3141,12 +3141,12 @@ def check_n1(reader_path, reader_cells):
         for index, (now, then) in enumerate(zip(notebook.cells, old.cells), start=1)
         if cell_text(now) != cell_text(then)
     ]
-    if differed != [17, 21]:
+    if differed != [15, 17, 19, 21, 25, 32]:
         return False, "cells differed " + str(differed)
     reader = Path(reader_path).read_text(encoding="utf-8")
     wanted = {}
     for line in reader.splitlines():
-        if line.startswith("[PRINTS] **What happened.** Whatever the answer says"):
+        if line.startswith("[PRINTS] **What happened.** This prompt carried no policy text"):
             wanted["alone"] = _reader_sentence(line)
         elif line.startswith("[PRINTS] **What happened.** Compare the answer"):
             wanted["with"] = _reader_sentence(line)
@@ -3163,7 +3163,7 @@ def check_n1(reader_path, reader_cells):
         and wanted.get("sent") == checks._STOP2_SENT
         and wanted.get("open") == checks._STOP2_OPEN
     )
-    return ok, "cells 17 and 21 and five printed texts"
+    return ok, "cells and five printed texts"
 
 
 def _checklist():

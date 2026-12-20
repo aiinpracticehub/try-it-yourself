@@ -41,22 +41,23 @@ _INTERRUPTED_CAP = (
 # True only for the exercise's own three prompts. Reader copy v4, word for word.
 _WHAT = {
     "question alone": (
-        "**What happened.** Whatever the answer says, it did not come from "
-        "TechNova's policy, because the model has never seen it. With the "
-        "question alone, a model can only decline or guess."
+        "**What happened.** This prompt carried no policy text. Even if the "
+        "answer gives the correct return window, the prompt supplies no policy "
+        "evidence for it. This exercise cannot show where that answer came from."
     ),
     "with the passage": (
         "**What happened.** Compare the answer with the passage you read in "
-        "Step 1.2. If it gives the 15-day window, the model did not learn that. "
-        "It read it in the prompt. The passage is evidence the model can use, "
-        "not a guarantee: it still has what it learned in training."
+        "Step 1.2. If the answer gives the 15-day window, it matches the passage "
+        "supplied in the prompt. The passage gives the model evidence it can use, "
+        "but a matching answer alone does not prove that the model used it."
     ),
     "changed passage": (
-        "**What happened.** This was an experiment: the real policy is still "
-        "15 days. If the answer said 20 days, the model, the instruction and "
-        "the question were the same as before, and only the passage changed. "
-        "This is how a RAG system stays current: when a document is updated, "
-        "the next answer can use it."
+        "**What happened.** This was an experiment: you changed a copy of the "
+        "passage in the prompt, and the real policy is still 15 days. If the "
+        "answer said 20 days, the model, the instruction and the question were "
+        "the same as before, and only the passage changed. If a RAG system "
+        "searches an index built from the documents, that index must reflect "
+        "the updated document for the search to return the new passage."
     ),
 }
 _QUESTION = "How long do I have to return my WH-1000?"
