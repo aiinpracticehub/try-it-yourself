@@ -517,6 +517,7 @@ def main():
     _record_pair("S14", "shallow clone and an outside path fail scope", check_s14())
     record("V3", "the test file holds no drive path and no user name", check_v3())
     record("S13files", "portable files", check_portable())
+    check_pf1()
     _record_pair("N1", "notebook and printed texts match reader copy v8", check_n1(args.reader_copy, reader_cells))
     check_release()
     _record_pair("RS1", "genuine shallow clone reaches Cell 3 import", check_rs1())
@@ -3187,12 +3188,64 @@ def _path_marks(text):
     return slash in cleaned or drive is not None
 
 
+def _drive_path_in(text):
+    slash = chr(92)
+    escaped = re.escape(slash)
+    return re.search("(?<![A-Za-z])[A-Za-z]:" + escaped + "[A-Za-z]", text) is not None
+
+
+# The approved Cell 3 allowance is others.split("\0"): one backslash, then digit zero.
+_CELL3_NUL_SPLIT = 'others.split("' + chr(92) + '0")'
+
+
+def _is_part2_notebook(path):
+    try:
+        return Path(path).resolve() == NOTEBOOK.resolve()
+    except OSError:
+        return False
+
+
+def _strip_cell3_nul_split(path, cell_number, text):
+    """Drop the one approved Cell 3 split before leftover-backslash marks.
+
+    The text is returned unchanged unless the file is this part's notebook,
+    the text is Cell 3's own text, and the approved string occurs exactly once.
+    """
+    if not _is_part2_notebook(path):
+        return text
+    if cell_number != 3:
+        return text
+    if text.count(_CELL3_NUL_SPLIT) != 1:
+        return text
+    return text.replace(_CELL3_NUL_SPLIT, "", 1)
+
+
+def _notebook_marks_text(path, data):
+    import nbformat
+
+    notebook = nbformat.reads(data.decode("utf-8"), as_version=4)
+    parts = []
+    for cell_number, cell in enumerate(notebook.cells, start=1):
+        text = cell_text(cell)
+        parts.append(_strip_cell3_nul_split(path, cell_number, text))
+    return "\n".join(parts)
+
+
 def _portable_names():
     names = []
     for name in (os.environ.get("USERNAME", ""), Path.home().name, getpass.getuser()):
         if name and name not in names:
             names.append(name)
     return [name for name in names if len(name) > 3]
+
+
+def _fixture_marked(path, cell_number, text):
+    # Markdown and other non-notebook files still go through the helper, which
+    # leaves them unchanged because the file is not this part's notebook.
+    judged = _strip_cell3_nul_split(path, 3 if cell_number is None else cell_number, text)
+    visible = re.sub(r"github\.com/[^/\s]+/", "github.com/", text)
+    named = any(name in visible for name in _portable_names())
+    return _path_marks(judged) or _drive_path_in(text) or named
 
 
 def check_portable():
@@ -3221,9 +3274,56 @@ def check_portable():
             if named:
                 bad.append(path.name)
             continue
-        if _path_marks(sample) or named:
+        judged = sample
+        if path.suffix == ".ipynb":
+            judged = _notebook_marks_text(path, data)
+        # Name and drive-path checks stay on the unmodified text. The Cell 3
+        # allowance applies only before leftover-backslash marks.
+        if _path_marks(judged) or _drive_path_in(sample) or named:
             bad.append(path.name)
     return not bad
+
+
+def check_pf1():
+    slash = chr(92)
+    approved = 'p for p in others.split("' + slash + '0") if p.endswith(runnable)'
+    notebook = load_nb()
+    cell3 = cell_text(notebook.cells[2])
+    drive = "C:" + slash + "Users" + slash + "example" + slash + "notes.txt"
+    bare = "data" + slash + "chunks.txt"
+    other_split = 'items.split("' + slash + '0")'
+    markdown = ROOT / "README.md"
+    fixtures = (
+        ("a", "committed Cell 3", NOTEBOOK, 3, cell3, False),
+        ("b", "approved line as Cell 3", NOTEBOOK, 3, approved, False),
+        ("c", "Cell 3 with a drive path", NOTEBOOK, 3, approved + "\n" + drive, True),
+        ("d", "Cell 3 with a bare backslash path", NOTEBOOK, 3, approved + "\n" + bare, True),
+        ("e", "Cell 3 with items.split", NOTEBOOK, 3, approved.replace(_CELL3_NUL_SPLIT, other_split), True),
+        ("f", "Cell 3 with the approved string twice", NOTEBOOK, 3, approved + "\n" + approved, True),
+        ("g", "approved line in another cell", NOTEBOOK, 4, approved, True),
+        ("h", "approved line in Markdown", markdown, None, approved, True),
+    )
+    for letter, label, path, cell_number, text, expect_marked in fixtures:
+        marked = _fixture_marked(path, cell_number, text)
+        ok = marked is expect_marked
+        result = "marked" if marked else "no mark"
+        record("PF1", "portable-path allowance fixtures " + letter + " " + label, ok, result)
+        if ok:
+            print("PF1 evidence " + letter + " " + result, flush=True)
+    names = _portable_names()
+    if not names:
+        record(
+            "PF1",
+            "portable-path allowance fixtures i skipped: no user name on this machine",
+            True,
+            "skipped",
+        )
+        print("PF1 evidence i skipped: no user name on this machine", flush=True)
+        return
+    marked = _fixture_marked(NOTEBOOK, 3, approved + "\n" + names[0])
+    record("PF1", "portable-path allowance fixtures i user name", marked, "marked" if marked else "no mark")
+    if marked:
+        print("PF1 evidence i marked", flush=True)
 
 
 def check_v3():
