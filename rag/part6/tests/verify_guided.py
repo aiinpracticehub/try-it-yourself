@@ -45,7 +45,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "8c8d25545e82ce3c95280480ab1de38458f2ee5ef4027b7aa3cb2dbd636a2b4a"
+READER_V4_SHA = "683878d2c370ae502565180f423422da2cb1e67696d5e97d2dcd20621ef232de"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_TAG = "rag-v1.1"

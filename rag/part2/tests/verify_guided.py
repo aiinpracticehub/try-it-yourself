@@ -43,7 +43,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V6_SHA = "ee241f579cdcbf756c6bdd861a8c2ff9848d46ce01768a1893926a0e73d111b3"
+READER_V6_SHA = "cc90666cd4391a82bb200da490499aac0a53cf9e16ee50186e672a9f7d3ba272"
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
