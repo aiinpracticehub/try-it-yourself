@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from guided.setup import (
     GuidedStop,
@@ -29,7 +30,28 @@ PILOT_PROVIDER = "gemini"
 ATTEMPTS = 4
 _KEY = ""
 _PROVIDER = ""
-_CONFIRM_LINE = "Type yes and press Enter to send a new request. Press Enter alone to stop."
+_MASKS = []
+_YES_LABEL = "Type yes to continue: "
+_HIDDEN_NOTE = "What you type is hidden."
+_OPENAI_LIVE = "https://api.openai.com/v1"
+_GEMINI_LIVE = "https://generativelanguage.googleapis.com/v1beta/openai/"
+_OLLAMA_LIVE = "http://localhost:11434/v1"
+_CANCELED_CONNECT = (
+    "Canceled. This step did not ask for your key or connect to a model. Nothing was sent. "
+    "No model is connected. To try again, run this cell again. With no key, run show_recorded_run()."
+)
+_CANCELED_REQUEST = (
+    "Nothing was sent, and no attempt was used. To be asked again, run this cell again."
+)
+_NO_ATTEMPTS_CONNECT = (
+    "You have used all your attempts, so this step did not ask for a key. "
+    "Answers you already have can still be shown: run their steps. "
+    "The recorded answers need no key: run show_recorded_run()."
+)
+_NO_CONNECTION = (
+    "No model is connected, and this step has no stored answer to show. "
+    "Run Step 2.1 first, or run show_recorded_run()."
+)
 _INTERRUPTED = (
     "An earlier request for this step was interrupted. Its outcome is unknown, "
     "and it used one of your four attempts. Nothing has been sent now."
@@ -58,7 +80,13 @@ _WHAT = {
 _QUESTION_LINE = "Question: How long do I have to return my WH-1000?"
 _RETURN_WINDOW = "15-day return window"
 _PROMPT_LENGTH = {"one passage": 1061, "whole library": 16124}
+_MIXED_NOTE = (
+    "This answer came from {provider}, {model}. Another answer in this exercise came from "
+    "{other_provider}, {other_model}. The model changed too, so don't compare them as if only the prompt changed."
+)
 RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
+_TEST = {"active": False, "base_url": "", "key": "", "answers": None}
+_MIXED_SHOWN = False
 
 
 def _prompt_key(messages):
@@ -104,10 +132,137 @@ def _attempts_line():
     show_plain(_attempts_text())
 
 
+def _remember_mask(secret):
+    text = str(secret or "")
+    if len(text) < 4:
+        return
+    item = (hashlib.sha256(text.encode("utf-8")).hexdigest(), len(text))
+    if item not in _MASKS:
+        _MASKS.append(item)
+
+
+def mask_secrets(text):
+    """Replace previously entered keys by length and fingerprint. Never stores plaintext."""
+    cleaned = str(text or "")
+    if not cleaned or not _MASKS:
+        return cleaned
+    for digest, length in _MASKS:
+        if length > len(cleaned):
+            continue
+        start = 0
+        pieces = []
+        while start <= len(cleaned) - length:
+            window = cleaned[start : start + length]
+            if hashlib.sha256(window.encode("utf-8")).hexdigest() == digest:
+                pieces.append(cleaned[:start])
+                pieces.append("[redacted]")
+                cleaned = "".join(pieces) + cleaned[start + length :]
+                start = 0
+                pieces = []
+                continue
+            start += 1
+    return cleaned
+
+
+def end_connection() -> None:
+    """Drop the active key and provider. Masking fingerprints stay in this process only."""
+    global _KEY, _PROVIDER
+    if _KEY:
+        _remember_mask(_KEY)
+    _KEY = ""
+    _PROVIDER = ""
+
+
+def route_for_tests(base_url, api_key, answers):
+    """Verifier-only stand-in. Loopback URL, invented key, scripted answers.
+
+    Never reads environment variables. Never combines with a reader credential.
+    """
+    key = api_key
+    parsed = urlparse(str(base_url or ""))
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("test stand-in accepts only a local address")
+    invented = str(key or "")
+    if len(invented) < 4:
+        raise ValueError("test stand-in needs an invented key of length at least 4")
+    if answers is None:
+        scripted = None
+    elif isinstance(answers, (list, tuple)):
+        scripted = [str(item) for item in answers]
+    else:
+        raise ValueError("test stand-in needs a list of scripted answers")
+    _TEST["active"] = True
+    _TEST["base_url"] = str(base_url)
+    _TEST["key"] = invented
+    _TEST["answers"] = scripted
+
+
+def clear_test_route():
+    """Drop the stand-in, invented key, and unused answers between cases."""
+    _TEST["active"] = False
+    _TEST["base_url"] = ""
+    _TEST["key"] = ""
+    _TEST["answers"] = None
+
+
+def _import_generation():
+    previous = os.environ.get("PYTHON_DOTENV_DISABLED")
+    os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+    try:
+        import generation
+
+        return generation
+    finally:
+        if previous is None:
+            os.environ.pop("PYTHON_DOTENV_DISABLED", None)
+        else:
+            os.environ["PYTHON_DOTENV_DISABLED"] = previous
+
+
+def _provider_title(provider):
+    return {"gemini": "Gemini", "openai": "OpenAI", "ollama": "Ollama"}.get(provider, provider)
+
+
+def _read_hidden(prompt):
+    """Return typed text, or None when safe hidden input is unavailable."""
+    show_plain(_HIDDEN_NOTE)
+    if _TEST["active"] and _TEST["answers"] is not None:
+        if not _TEST["answers"]:
+            return None
+        return _TEST["answers"].pop(0)
+    try:
+        import getpass
+
+        return getpass.getpass(prompt)
+    except KeyboardInterrupt:
+        return None
+    except Exception:
+        return None
+
+
+def _accepted_yes(typed):
+    if typed is None:
+        return False
+    return str(typed).strip().casefold() == "yes"
+
+
+def confirm(text, instruction):
+    """Ask for a hidden yes. The typed text is never shown, logged, or stored."""
+    show_plain(text)
+    show_plain(instruction)
+    return _accepted_yes(_read_hidden(_YES_LABEL))
+
+
+def _ask_yes(question, instruction):
+    return confirm(question, instruction)
+
+
 def connect_model(provider: str | None = None) -> None:
     global _KEY, _PROVIDER
+    end_connection()
     require_ready()
-    import generation
+    generation = _import_generation()
 
     chosen = PILOT_PROVIDER if provider is None else provider
     if chosen == "ollama":
@@ -123,24 +278,49 @@ def connect_model(provider: str | None = None) -> None:
             "That provider is not available. Use gemini, openai, or ollama on your own computer. "
             "Then run Step 2.1 again.",
         )
+    records = settle_unknown()
+    if len(records) >= ATTEMPTS:
+        stop("next", _NO_ATTEMPTS_CONNECT)
     spec = generation.PROVIDERS[chosen]
+    model = generation.model_name(chosen)
+    title = _provider_title(chosen)
+    if chosen == "ollama":
+        question = (
+            "Connect to Ollama on this computer, model " + model + "? No API key is needed. This step sends no request."
+        )
+    else:
+        question = (
+            "Connect to "
+            + title
+            + ", model "
+            + model
+            + "? If you type yes, this step gets your API key. It sends no request."
+        )
+    if not _ask_yes(
+        question,
+        "Type yes and press Enter to continue. Press Enter alone to cancel. Type only yes here, never an API key.",
+    ):
+        stop("next", _CANCELED_CONNECT)
     key = ""
     if spec["key_env"]:
         if in_colab():
             key = _colab_secret(spec["key_env"])
+        elif _TEST["active"]:
+            key = _TEST["key"]
         else:
             key = _local_secret()
         if not key:
             stop(
                 "next",
                 "No key was entered. Run this cell again to try once more, "
-                "or run show_recorded_run(). It needs no key.",
+                "or run show_recorded_run(). It needs no key. No model is connected now.",
             )
+    _remember_mask(key)
     _KEY = key
     _PROVIDER = chosen
     left = ATTEMPTS - len(settle_unknown())
-    model = generation.model_name(chosen)
     log_event("connect", provider=chosen, result="ok")
+    extra = " The notebook asks for your yes before each request."
     if chosen == "ollama":
         show_plain(
             "Ollama is local, model "
@@ -148,6 +328,7 @@ def connect_model(provider: str | None = None) -> None:
             + ". Nothing has been sent yet. "
             + str(left)
             + " of 4 attempts left."
+            + extra
         )
         return
     show_plain(
@@ -158,6 +339,7 @@ def connect_model(provider: str | None = None) -> None:
         + ". Nothing has been sent yet. "
         + str(left)
         + " of 4 attempts left."
+        + extra
     )
 
 
@@ -174,14 +356,14 @@ def _colab_secret(name):
                 "The secret "
                 + name
                 + " exists, but this notebook cannot read it. Turn on Notebook access "
-                + "for it in Secrets, then run this cell again.",
+                + "for it in Secrets, then run this cell again. No model is connected now.",
             )
         stop(
             "next",
             "No secret named "
             + name
             + " was found. Add it in Secrets (the key icon), then run this cell again. "
-            + "No key? Run show_recorded_run() to see a recorded run.",
+            + "No key? Run show_recorded_run() to see a recorded run. No model is connected now.",
         )
     if not str(value or "").strip():
         stop(
@@ -189,15 +371,12 @@ def _colab_secret(name):
             "No secret named "
             + name
             + " was found. Add it in Secrets (the key icon), then run this cell again. "
-            + "No key? Run show_recorded_run() to see a recorded run.",
+            + "No key? Run show_recorded_run() to see a recorded run. No model is connected now.",
         )
     return str(value).strip()
 
 
 def _local_secret():
-    scripted = os.environ.get("PART6_GUIDED_GETPASS", "").strip()
-    if scripted:
-        return scripted
     import getpass
 
     value = getpass.getpass("API key: ")
@@ -271,8 +450,24 @@ def _confirm_once():
     show_plain("Connection confirmed.")
 
 
+def _other_model(record):
+    provider = str(record.get("provider") or "")
+    model = str(record.get("model") or "")
+    found = None
+    for item in settle_unknown():
+        if item.get("outcome") != "ok":
+            continue
+        other_provider = str(item.get("provider") or "")
+        other_model = str(item.get("model") or "")
+        if not other_provider or not other_model:
+            continue
+        if other_provider != provider or other_model != model:
+            found = item
+    return found
+
+
 def _show_answer(record, again):
-    import generation
+    global _MIXED_SHOWN
 
     label = "Stand-in" if record.get("kind") == "stand-in" else "Live"
     when = str(record.get("time", "")).replace("T", " ")
@@ -280,9 +475,9 @@ def _show_answer(record, again):
         "**"
         + label
         + "** "
-        + record.get("provider", _PROVIDER)
+        + str(record.get("provider") or "")
         + ", "
-        + record.get("model", generation.model_name(_PROVIDER))
+        + str(record.get("model") or "")
         + ", "
         + when
         + "."
@@ -290,6 +485,23 @@ def _show_answer(record, again):
     show_markdown(heading + "\n\n" + record.get("text", ""))
     if again:
         show_plain("Shown again from " + when + ". Nothing was sent this time.")
+    other = _other_model(record)
+    if other and not _MIXED_SHOWN:
+        show_plain(
+            _MIXED_NOTE.format(
+                provider=record.get("provider", ""),
+                model=record.get("model", ""),
+                other_provider=other.get("provider", ""),
+                other_model=other.get("model", ""),
+            )
+        )
+        _MIXED_SHOWN = True
+
+
+def reset_mixed_note():
+    """Start a new cell run for the mixed-model note. The notebook never calls this."""
+    global _MIXED_SHOWN
+    _MIXED_SHOWN = False
 
 
 def _user_content(messages):
@@ -335,45 +547,60 @@ def _end_turn(text):
     raise GuidedStop("Your turn: " + text + "\nNothing was sent.\n" + _STOP_LINE["next"])
 
 
-def _reader_confirms(label):
-    """True only when the reader types yes. The typed text is never logged."""
-    test_url = os.environ.get("PART6_GUIDED_TEST_BASE_URL", "").strip()
-    if test_url and "PART6_GUIDED_CONFIRM" in os.environ:
-        show_plain(_CONFIRM_LINE)
-        confirmed = os.environ.get("PART6_GUIDED_CONFIRM", "").strip() == "yes"
-        log_event("interrupted", label=str(label), asked=True, confirmed=confirmed)
-        return confirmed
-    try:
-        from IPython import get_ipython
+def _request_question(left):
+    generation = _import_generation()
+    model = generation.model_name(_PROVIDER)
+    title = _provider_title(_PROVIDER)
+    if _PROVIDER == "ollama":
+        question = (
+            "Send one request to Ollama on this computer, model "
+            + model
+            + "? It uses one of the "
+            + str(left)
+            + " attempts you have left."
+        )
+        if left == 1:
+            question = (
+                "Send one request to Ollama on this computer, model "
+                + model
+                + "? It uses your last attempt."
+            )
+        return question
+    question = (
+        "Send one request to "
+        + title
+        + ", model "
+        + model
+        + "? It uses one of the "
+        + str(left)
+        + " attempts you have left. Your provider may charge you for it."
+    )
+    if left == 1:
+        question = (
+            "Send one request to "
+            + title
+            + ", model "
+            + model
+            + "? It uses your last attempt. Your provider may charge you for it."
+        )
+    return question
 
-        ipython = get_ipython()
-    except Exception:
-        ipython = None
-    if ipython is None:
-        log_event("interrupted", label=str(label), asked=False, confirmed=False)
-        return False
-    show_plain(_CONFIRM_LINE)
-    try:
-        typed = input("")
-    except Exception:
-        log_event("interrupted", label=str(label), asked=False, confirmed=False)
-        return False
-    confirmed = str(typed).strip() == "yes"
-    log_event("interrupted", label=str(label), asked=True, confirmed=confirmed)
-    return confirmed
+
+def _confirm_request():
+    left = ATTEMPTS - len(settle_unknown())
+    return _ask_yes(
+        _request_question(left),
+        "Type yes and press Enter to send it. Press Enter alone to cancel.",
+    )
 
 
 def ask(label: str, messages: list, prediction: str, _timeout: float | None = None) -> None:
+    reset_mixed_note()
     require_ready()
     if not str(prediction).strip():
         stop(
             "next",
             "Write your prediction in the cell above and run that cell. Then run this cell again.",
-        )
-    if not _PROVIDER:
-        stop(
-            "next",
-            "No model is connected. Run Step 2.1 first, or run show_recorded_run() to see a recorded run.",
         )
     prompt_key = _prompt_key(messages)
     log_event("prediction", label=str(label), text=str(prediction))
@@ -386,23 +613,25 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
         _attempts_line()
         _what(label, messages)
         return
-    if _unknown_for(records, prompt_key):
-        if len(records) >= ATTEMPTS:
-            log_event("interrupted", label=str(label), asked=False, confirmed=False)
-            stop("next", _INTERRUPTED_CAP)
-        _begin_turn(_INTERRUPTED)
-        if not _reader_confirms(label):
-            _end_turn(_INTERRUPTED)
-        records = read_requests()
     if len(records) >= ATTEMPTS:
+        if _unknown_for(records, prompt_key):
+            stop("next", _INTERRUPTED_CAP)
         stop(
             "next",
             "You have used your four attempts. Run show_recorded_run() to see a recorded run.",
         )
-    import generation
+    if not _PROVIDER:
+        stop("next", _NO_CONNECTION)
+    if _unknown_for(records, prompt_key):
+        _begin_turn(_INTERRUPTED)
+        if not _confirm_request():
+            stop("next", _CANCELED_REQUEST)
+        records = read_requests()
+    elif not _confirm_request():
+        stop("next", _CANCELED_REQUEST)
+    generation = _import_generation()
 
-    test_url = os.environ.get("PART6_GUIDED_TEST_BASE_URL", "").strip()
-    kind = "stand-in" if test_url else "live"
+    kind = "stand-in" if _TEST["active"] else "live"
     number = len(records) + 1
     record = {
         "number": number,
@@ -422,40 +651,57 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     # would keep the provider exception, and the words in its body, as context.
     failed = None
     try:
-        text, tokens = _send(messages, test_url, _timeout)
+        text, tokens = _send(messages, _timeout)
     except Exception as exc:
         try:
             phrase, type_name, status = _classify(exc)
         except Exception:
             phrase, type_name, status = "the request failed", "Exception", None
-        record["outcome"] = "error"
-        record["error_type"] = type_name
-        if status is not None:
-            record["status"] = status
-        stored_records = read_requests()
-        if stored_records:
-            stored_records[-1] = record
-            write_requests(stored_records)
-        log_event(
-            "request",
-            number=number,
-            mode=kind,
-            outcome="error",
-            error_type=type_name,
-            status=status,
-            label=str(label),
-        )
-        _attempts_line()
+        try:
+            record["outcome"] = "error"
+            record["error_type"] = type_name
+            if status is not None:
+                record["status"] = status
+            stored_records = read_requests()
+            if stored_records:
+                stored_records[-1] = record
+                write_requests(stored_records)
+            log_event(
+                "request",
+                number=number,
+                mode=kind,
+                outcome="error",
+                error_type=type_name,
+                status=status,
+                label=str(label),
+            )
+            _attempts_line()
+        except Exception:
+            pass
         failed = (phrase, type_name, status)
+    finally:
+        if failed is not None:
+            end_connection()
     if failed is not None:
         phrase, type_name, status = failed
-        stop(
-            "problem",
-            "The request did not get an answer: "
-            + phrase
-            + ". It counts as one of your four attempts. The notebook may still hold this key. If you have attempts left and want to try again, check the key and your internet connection. Restart the session or kernel, run Parts 0 and 1, then run Step 2.1 and continue in order. If you have no attempts left or prefer to continue without a key, run show_recorded_run().",
-            detail=_failure_detail(type_name, status),
-        )
+        left = ATTEMPTS - len(read_requests())
+        if left <= 0:
+            message = (
+                "The request did not get an answer: "
+                + phrase
+                + ". It used your last attempt, so no new request can be sent. "
+                "The connection has ended. Answers you already have can still be shown: run their steps. "
+                "The recorded answers need no key: run show_recorded_run()."
+            )
+        else:
+            message = (
+                "The request did not get an answer: "
+                + phrase
+                + ". It used one of your attempts. The connection has ended, and the notebook no longer uses this key. "
+                "Check the key and your internet connection. Then run Step 2.1 again and come back to this step. "
+                "To go on without a key, run show_recorded_run()."
+            )
+        stop("problem", message, detail=_failure_detail(type_name, status))
     record["outcome"] = "ok"
     record["text"] = text
     if type(tokens) is int and tokens > 0:
@@ -472,14 +718,35 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     _what(label, messages)
 
 
-def _send(messages, test_url, timeout):
-    import generation
+def _live_base(provider, spec):
+    if provider == "openai":
+        return _OPENAI_LIVE
+    if provider == "gemini":
+        return _GEMINI_LIVE
+    if provider == "ollama":
+        return _OLLAMA_LIVE
+    return spec.get("base_url")
+
+
+def _send(messages, timeout):
+    generation = _import_generation()
     from openai import OpenAI
 
     spec = generation.PROVIDERS[_PROVIDER]
-    base = test_url or spec["base_url"]
+    if _TEST["active"]:
+        base = _TEST["base_url"]
+        parsed = urlparse(base)
+        host = (parsed.hostname or "").lower()
+        if host not in {"127.0.0.1", "localhost"}:
+            raise RuntimeError("test stand-in left the local address")
+    else:
+        base = _live_base(_PROVIDER, spec)
+    if _TEST["active"]:
+        api_key = _TEST["key"] or "ollama"
+    else:
+        api_key = _KEY or "ollama"
     kwargs = {
-        "api_key": _KEY or "ollama",
+        "api_key": api_key,
         "timeout": 60 if timeout is None else timeout,
         "max_retries": 0,
     }
@@ -494,21 +761,56 @@ def _send(messages, test_url, timeout):
     return text, _reported_tokens(response)
 
 
-def input_tokens(label: str):
-    """Stored input-token count for the latest answer with this label, from any session.
-
-    Sends nothing. Needs no key and no connected model.
-    """
-    latest = None
-    for item in settle_unknown():
-        if item.get("label") == label and item.get("outcome") == "ok":
-            latest = item
-    if latest is None:
+def _positive_count(record):
+    if not record:
         return None
-    value = latest.get("input_tokens")
+    value = record.get("input_tokens")
     if type(value) is int and value > 0:
         return value
     return None
+
+
+def input_tokens(prompt_rag, prompt_long):
+    """Reported counts only when both current prompts have a matching pair.
+
+    Each prompt uses the latest ok record with that prompt key, the answer
+    the step would show again. Both estimates are used unless both answers
+    exist, name the same nonempty provider and model, and both counts are
+    positive integers. Sends nothing. Needs no key and no connection.
+    """
+    records = settle_unknown()
+    rag = _stored(records, _prompt_key(prompt_rag))
+    long = _stored(records, _prompt_key(prompt_long))
+    rag_count = _positive_count(rag)
+    long_count = _positive_count(long)
+    rag_provider = str((rag or {}).get("provider") or "")
+    long_provider = str((long or {}).get("provider") or "")
+    rag_model = str((rag or {}).get("model") or "")
+    long_model = str((long or {}).get("model") or "")
+    matched = (
+        rag is not None
+        and long is not None
+        and rag_count is not None
+        and long_count is not None
+        and rag_provider
+        and rag_model
+        and rag_provider == long_provider
+        and rag_model == long_model
+    )
+    if matched:
+        note = (
+            "Both counts were reported by "
+            + rag_provider
+            + ", "
+            + rag_model
+            + ", for the prompts as they are now."
+        )
+        return rag_count, long_count, note
+    note = (
+        "Both numbers are estimates: the characters divided by four. "
+        "This notebook has no matching pair of reported counts for these prompts."
+    )
+    return None, None, note
 
 
 def show_recorded_run() -> None:
