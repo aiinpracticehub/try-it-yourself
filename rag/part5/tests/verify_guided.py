@@ -985,9 +985,11 @@ def check_attempts():
                 client.execute_cell(notebook.cells[ask_default], ask_default)
             for index in range(ask_default + 1, ask_changed + 1):
                 client.execute_cell(notebook.cells[index], index)
+            client.execute_cell(notebook.cells[connect_index], connect_index)
+            client.execute_cell(notebook.cells[ask_changed], ask_changed)
+            client.execute_cell(notebook.cells[connect_index], connect_index)
             client.execute_cell(notebook.cells[ask_changed], ask_changed)
             confirmed_text = combined(notebook)
-            client.execute_cell(notebook.cells[connect_index], connect_index)
             client.execute_cell(notebook.cells[ask_changed], ask_changed)
         server_count = len(stand.requests)
     finally:
@@ -1246,8 +1248,8 @@ def check_credentials():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live._PROVIDER = 'gemini'\n"
-            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', 'fixture-key-9f3c', ['yes'] * 8)\n"
-            "live._KEY = 'fixture-key-9f3c'\n"
+            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
             "live._CONFIRMED = True\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
             "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n" % source
@@ -2221,8 +2223,8 @@ def check_r12():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live._PROVIDER = 'gemini'\n"
-            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', 'fixture-key-9f3c', ['yes'] * 8)\n"
-            "live._KEY = 'fixture-key-9f3c'\n"
+            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
             "live._CONFIRMED = True\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
             "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n" % source
@@ -2260,8 +2262,8 @@ def check_r12():
             "from guided.checks import finish\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live._PROVIDER = 'gemini'\n"
-            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', 'fixture-key-9f3c', ['yes'] * 8)\n"
-            "live._KEY = 'fixture-key-9f3c'\n"
+            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
             "live._CONFIRMED = True\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
             "def empty(*args, **kwargs):\n"
@@ -5459,8 +5461,8 @@ def check_e400():
             "setup.get_project()\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live._PROVIDER = 'gemini'\n"
-            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', 'fixture-key-9f3c', ['yes'] * 8)\n"
-            "live._KEY = 'fixture-key-9f3c'\n"
+            "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
             "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n"
             % str(ROOT)
         )

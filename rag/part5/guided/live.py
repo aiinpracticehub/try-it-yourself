@@ -566,9 +566,13 @@ def ask_model(qid, setting, expectation, _timeout=None):
         stored = read_requests()
         stored.append(record)
         write_requests(stored)
+        failed = None
         try:
             text = _send(messages, test_url, _timeout)
         except Exception as exc:
+            # Classify here, but raise the stop only after this handler ends.
+            # Raised inside it, the stop would keep the provider exception as context.
+            phrase, type_name, status = "the request failed", "Exception", None
             try:
                 try:
                     phrase, type_name, status = _classify(exc)
@@ -594,6 +598,9 @@ def ask_model(qid, setting, expectation, _timeout=None):
             finally:
                 # Drop the key even if recording the failure itself fails.
                 end_connection()
+            failed = (phrase, type_name, status)
+        if failed is not None:
+            phrase, type_name, status = failed
             if received:
                 _show_answers(received)
             _attempts_line()
