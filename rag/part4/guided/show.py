@@ -80,7 +80,7 @@ def show_results(results: dict, chunk_by_id: dict, fact: str, prediction: str | 
                     _preview(str(chunk_by_id.get(chunk_id, ""))),
                 ]
             )
-        show_markdown("**" + str(name) + "**\n\n" + _table_md(["Rank", "Chunk", "Score", "Text"], rows))
+        show_markdown("**" + str(name) + "**\n\n" + _table_md(["Rank", "Chunk", "Score", "Start of text"], rows))
 
     holders = [chunk_id for chunk_id, text in chunk_by_id.items() if fact in text]
     if len(holders) != 1:

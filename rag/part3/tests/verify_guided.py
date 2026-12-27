@@ -56,7 +56,7 @@ PART1_STOP = (
 PREDICTION_STOP = (
     "Write your prediction in the cell above and run that cell. Then run this cell again."
 )
-EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
+EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it."
 PART0_STOP = (
     "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, then run this cell again."
 )
@@ -601,8 +601,8 @@ def check_reference(notebook, first, second, other):
         "(43, 256)",
         WHAT_21,
         WHAT_23,
-        "Compare with your sentence: none of the four has to run again on the documents when a question arrives.",
-        "Compare with your sentence: parsing, chunking, embedding and storing happen once, when the documents are prepared.",
+        "None of the four has to run again on the documents when a question arrives.",
+        "Parsing, chunking, embedding and storing happen once, when the documents are prepared.",
         "**Stop point 1.**",
         "**Stop point 2.**",
         "**Your session summary**",
@@ -750,7 +750,7 @@ def _check_restart():
     problems = stop_problems(
         text,
         "Colab needs one restart to use the new numpy. Do Step 0.3. "
-        "This is expected, and you only do it once.",
+        "This is expected. You may see it again in a new runtime.",
         "next",
     )
     record(16, "restart stop", not problems and not later, " ".join(problems) + "\n" + text[-500:])
@@ -2312,13 +2312,13 @@ def check_s14():
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_NAME = "rag-v1.0"
+RELEASE_NAME = "rag-v1.2"
 RELEASE_HOME = "try-it-yourself-" + RELEASE_NAME
 RELEASE_README_BASE = "43df72e6fef51d591c549d563c5eb21dd2b1ddd1"
-RELEASE_CLONE = "git clone --branch rag-v1.0 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_NOTE = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.0."
+    "That is expected: you have the fixed release rag-v1.2."
 )
 RENDERED = []
 
@@ -2438,7 +2438,7 @@ def _run_release_cell(
             release_part = _release_home(content) / "rag" / "part3"
             probe.append(
                 any(
-                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.0/rag/part3")
+                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.2/rag/part3")
                     or Path(item).resolve() == release_part.resolve()
                     for item in sys.path
                 )

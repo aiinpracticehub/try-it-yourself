@@ -66,7 +66,7 @@ EMPTY_PREDICTION = (
     "Write your prediction in the cell above and run that cell. "
     "Then run this cell again."
 )
-EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
+EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it."
 YOUR_TURN_STOP = "Stopped for your turn. The message above says what to do and what to run next."
 PROBLEM_STOP = "Stopped by a problem. The message above says how to fix it and what to run again."
 FILLS = {
@@ -1077,8 +1077,8 @@ def check_printed(notebook):
         "['return-policy.md']",
         WHAT_23,
         WHAT_24,
-        "Compare with your sentence: the index holds one embedding",
-        "Compare with your sentence: the first search used an index",
+        "The index holds one embedding",
+        "The first search used an index",
         "**Stop point 1.**",
         "It needs no API key.",
         "**Stop point 2.**",
@@ -2173,11 +2173,11 @@ def save_executed(notebook):
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_PART = "rag/part8"
-RELEASE_TAG = "rag-v1.0"
-RELEASE_CLONE = "git clone --branch rag-v1.0 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_TAG = "rag-v1.2"
+RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_NOTE = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.0."
+    "That is expected: you have the fixed release rag-v1.2."
 )
 RELEASE_BASE = "f27973a0dc1ccc9b43f5a81e9677beb1a4bcf964"
 PROBLEM_LINE = "Stopped by a problem. The message above says how to fix it and what to run again."
@@ -2200,7 +2200,7 @@ def _cell3_without_fetch():
 
 
 def _make_release_repo(root):
-    """A temporary repository from HEAD, tagged rag-v1.0 and served as a bundle."""
+    """A temporary repository from HEAD, tagged rag-v1.2 and served as a bundle."""
     src = os.path.join(root, "src")
     _release_sh("git", "clone", "-q", str(ROOT.parents[1]), src)
     for key, value in (("user.email", "release-check@example.com"), ("user.name", "Release Check")):
@@ -2304,7 +2304,7 @@ def _run_release_cell(content, bundle, marker, preload_guided_from=None, fail_ls
             lines.extend(exc._render_traceback_())
         if probe is not None:
             probe.append(any(
-                item.replace("\\", "/").endswith("try-it-yourself-rag-v1.0/rag/part8")
+                item.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part8")
                 for item in sys.path
             ))
     finally:

@@ -6,8 +6,7 @@ from guided.setup import log_event, require_ready, show_markdown, stop
 _FIRST_SEARCH = False
 _HOLIDAY = "## Holiday Returns"
 _EMPTY_PREDICTION = (
-    "Write your prediction in the cell above and run that cell. "
-    "Then run this cell again."
+    "Find **Predict** in the text of this step. Write your prediction in the code cell below that text and run it. Then run this cell again."
 )
 _WHAT_HAPPENED = {
     "2.3": (
@@ -78,6 +77,6 @@ def show_hits(index, texts, hits, prediction=None):
         step = "2.4" if holiday else "2.3"
         log_event("prediction", step=step, text=str(prediction).strip())
     _record_first_search()
-    _table(["Rank", "Chunk", "Score", "Text"], rows)
+    _table(["Rank", "Chunk", "Score", "Start of text"], rows)
     if prediction is not None:
         show_markdown(_WHAT_HAPPENED[step])

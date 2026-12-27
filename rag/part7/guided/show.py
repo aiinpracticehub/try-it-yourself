@@ -66,8 +66,7 @@ def _require_prediction(prediction):
     if prediction is not None and not str(prediction).strip():
         stop(
             "next",
-            "Write your prediction in the cell above and run that cell. "
-            "Then run this cell again.",
+            "Find **Predict** in the text of this step. Write your prediction in the code cell below that text and run it. Then run this cell again.",
         )
 
 

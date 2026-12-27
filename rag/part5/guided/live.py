@@ -431,9 +431,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
             + str(number)
             + " did not get an answer: "
             + phrase
-            + ". It counts as one of your six. Check the key and your connection. "
-            "Then run this step again to send the attempts this setting has left, "
-            "or run show_recorded_run() and go to Part 4.",
+            + ". It counts as one of your six attempts. The notebook may still hold this key. If you have attempts left for this setting and want to try again, check the key and your internet connection. Restart the session or kernel, run Part 0, then run Step 3.1 and continue from Step 3.2. Steps 3.3 and 3.6 can send more requests if attempts remain for that setting. If you have no attempts left or prefer to continue without a key, run show_recorded_run(), then go to Part 4.",
             detail=_failure_detail(type_name, status),
         )
     _show_answers(received)
@@ -478,7 +476,7 @@ def _attempts_line():
     show_plain(
         "Attempts used: "
         + str(len(records))
-        + " of 6, across all sessions. Answers: "
+        + " of 6. A restart keeps this count. Answers: "
         + str(answers)
         + ". Failed: "
         + str(failed)
@@ -570,5 +568,5 @@ def show_recorded_run():
                 + ".\n\n"
                 + text
             )
-    show_plain("This is a recording. No request was sent from this notebook. Continue with Part 4.")
+    show_plain("These answers were recorded earlier. Showing them sent no request to a model. Continue with Part 4.")
     log_event("recorded_run_viewed")

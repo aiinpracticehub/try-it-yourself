@@ -8,6 +8,7 @@ from guided.setup import (
     require_ready,
     session_events,
     show_markdown,
+    show_plain,
     stop,
 )
 
@@ -58,22 +59,38 @@ def checkpoint(n: int, sentence: str) -> None:
     """Record one stop-point sentence and show the comparison."""
     require_ready()
     if not str(sentence).strip():
-        stop("next", "Fill in the empty quotes in this cell, then run it again.")
+        stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_markdown(
-            "Compare with your sentence: the keyword search matches words, and \"money back\" shares no word with the chunk about refunds. The semantic search matches meaning, and every warranty chunk is about the warranty, so the one that names the SB-300 did not stand out."
+            "The keyword search matches words, and \"money back\" shares no word with the chunk about refunds. The semantic search matches meaning, and every warranty chunk is about the warranty, so the one that names the SB-300 did not stand out."
+        )
+        show_markdown(
+            "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
         )
         _stop_block(
-            "**Stop point 1.** You can stop here. You have run a semantic search and a keyword search on the same documents and seen each one miss a chunk the other finds. Part 2 combines the two lists and checks what that does. It needs no API key."
+            "**Stop point 1.** This is a good place to pause. You have run a semantic search and a keyword search on the same documents and seen each one miss a chunk the other finds.
+
+**Going on now?** Continue with Part 2. It combines the two lists, which are still in memory, and checks what that does. It needs no API key.
+
+**Coming back later?** The index and both result lists are lost when this session ends or restarts. Run Part 0, then Part 1, to build them again. If a prediction box in Part 1 is empty, fill it in before you run the cell under it. Then continue with Part 2. You don't need to answer the Stop point 1 question again. Saving your own copy of the notebook keeps the text you typed. It does not keep the index or the lists, even if you still see old results on the page."
         )
         return
     if n == 2:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_markdown(
-            "Compare with your sentence: combining can help when both searches return the chunk, even if one ranks it low, because the chunk collects an amount from each list. That does not guarantee a better place, or a place in the top 3: a chunk that both searches rank in the middle can still finish above it. A chunk that only one search returns can be passed by chunks that both return, whatever the reason they matched. Here the keyword list for the money-back question was noise: its chunks matched \"can\", \"get\" or \"back\". Leave the one word \"can\" out of the keyword search and the refund rule stays third. So the failure is real for this search as built, and a better keyword list would have avoided it. Before adopting a combined search, run a set of questions through the old setup and the new one, and count how often the chunk each question needs is in the top 3."
+            "Combining can help when both searches return the chunk, even if one ranks it low, because the chunk collects an amount from each list. That does not guarantee a better place, or a place in the top 3: a chunk that both searches rank in the middle can still finish above it. A chunk that only one search returns can be passed by chunks that both return, whatever the reason they matched. Here the keyword list for the money-back question was noise: its chunks matched \"can\", \"get\" or \"back\". Leave the one word \"can\" out of the keyword search and the refund rule stays third. So the failure is real for this search as built, and a better keyword list would have avoided it. Before adopting a combined search, run a set of questions through the old setup and the new one, and count how often the chunk each question needs is in the top 3."
+        )
+        show_markdown(
+            "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
         )
         _stop_block(
-            "**Stop point 2.** You have finished. You ran two searches on the same documents, saw each miss a chunk the other found, and combined them: that fixed one question and broke the other. Two questions are an illustration, not a measurement."
+            "**Stop point 2.** This is the end of the exercise. You ran two searches on the same documents, saw each miss a chunk the other found, and combined them: that fixed one question and broke the other. Two questions are an illustration, not a measurement. Before you leave, run the last cell. It prints your session summary, which covers only this session."
         )
         return
     return

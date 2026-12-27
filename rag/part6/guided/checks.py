@@ -18,13 +18,10 @@ from guided.setup import (
 _BREAK_SECONDS = 15 * 60
 _LIVE_LABELS = ("one passage", "whole library")
 _STOP2_SENT = (
-    "**Stop point 2.** You have finished. You sent the same question to the same model "
-    "two ways, and worked out how each grows with the questions and with the library."
+    "**Stop point 2.** This is the end of the exercise. This notebook has an answer to each of the two prompts, and Step 2.4 shows how each prompt grows with the questions and with the library. Compare the two answers directly only if they name the same provider and model. Before you leave, run the last cell. It prints your session summary."
 )
 _STOP2_OPEN = (
-    "**Stop point 2.** You have finished. You built two prompts for the same question "
-    "and worked out how each grows with the questions and with the library. At least one "
-    "of the two answers was not received, so comparing the answers is still open."
+    "**Stop point 2.** This is the end of the exercise. Step 2.4 shows how each prompt grows with the questions and with the library. This notebook has not received an answer of its own to both prompts. The recorded answers cover both: run `show_recorded_run()` if you have not read them. It needs no key. Before you leave, run the last cell. It prints your session summary."
 )
 
 
@@ -41,10 +38,7 @@ def checkpoint(n: int, sentence: str) -> None:
             "sent with it anyway."
         )
         show_markdown(
-            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
-            "**Stop point 1.** You can stop here. You have built a RAG prompt and a "
-            "long-context prompt for the same question and measured both. Part 2 sends them "
-            "to a real model. It needs your own API key.\n\n</div>"
+            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 1.** This is a good place to pause. You have built a RAG prompt and a long-context prompt for the same question and measured both.\n\n**Going on now?** Continue with Part 2. The prompts are still in memory. You can read two recorded answers with no API key, or ask a real model with your own key. Step 2.4 needs no key.\n\n**Coming back later?** The prompts and their sizes are lost when this session ends or restarts. Run Part 0 again. That is enough to read the recorded answers. For Step 2.4 or your own live answers, run Part 1 again too. You don\'t need to answer the Stop point 1 question again.\n\n</div>'
         )
         return
     show_plain(
@@ -239,7 +233,7 @@ def _opening(live_n, sent_n, shown_n, stand_n, viewed):
         noun = "stand-in answer" if stand_n == 1 else "stand-in answers"
         return "You saw " + str(stand_n) + " " + noun + ". No live model call was made."
     if viewed:
-        return "You viewed a recorded run. No model call was made from this notebook."
+        return "You viewed recorded answers. No model call was made in this session."
     return "You did not call a model. The search ran on this machine."
 
 
@@ -324,7 +318,7 @@ def finish() -> None:
         _field("Live answers received in this session", str(len(this_live))),
         _field("Stored answers shown again", str(shown_n)),
         _active_line(start, now, ours),
-        "  All sessions (the cap does not reset)",
+        "  Attempt record (a restart keeps it)",
         _field("Attempts used", str(len(requests)) + " of 4"),
         _field("Answers received", str(answers)),
         _field("Attempts failed", str(failed)),

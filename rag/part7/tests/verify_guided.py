@@ -62,7 +62,7 @@ PART1_STOP = (
 PREDICTION_STOP = (
     "Write your prediction in the cell above and run that cell. Then run this cell again."
 )
-EMPTY_SENTENCE = "Fill in the empty quotes in this cell, then run it again."
+EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it."
 PART0_STOP = (
     "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, then run this cell again."
 )
@@ -871,7 +871,7 @@ def check_e10(probe):
 def check_e11():
     """Reader copy equality for the notebook is check 2. These two texts must match it too."""
     whats = [item for item in PRINTS if item.startswith("**What happened.**")]
-    compares = [item for item in PRINTS if item.startswith("Compare with your sentence:")]
+    compares = [item for item in PRINTS if item.startswith("The number hides") or item.startswith("An average says")]
     from guided.checks import _COMPARE_2
     from guided.show import WHAT_21
 
@@ -922,7 +922,7 @@ def check_restart():
     problems = stop_problems(
         text,
         "Colab needs one restart to use the new numpy. Do Step 0.3. "
-        "This is expected, and you only do it once.",
+        "This is expected. You may see it again in a new runtime.",
         "next",
     )
     record("16 restart stop", not problems and not later, " ".join(problems))
@@ -1792,17 +1792,17 @@ def dash_scan():
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.0"
+RELEASE_TAG = "rag-v1.2"
 RELEASE_PART = "rag/part7"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
 BASE_README_COMMIT = "4d23ab9f683cdbadb3a02025a4f5271fcc72d850"
-RELEASE_CLONE = "git clone --branch rag-v1.0 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.0."
+    "That is expected: you have the fixed release rag-v1.2."
 )
 
 
@@ -1820,7 +1820,7 @@ def release_cell3_source():
 
 
 def make_release_repo(root):
-    """A temporary repository of HEAD, tagged rag-v1.0, plus two later commits."""
+    """A temporary repository of HEAD, tagged rag-v1.2, plus two later commits."""
     src = os.path.join(root, "src")
     head = release_git("git", "-C", str(REPO), "rev-parse", "HEAD")
     os.makedirs(src)
@@ -1939,7 +1939,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.0/rag/part7")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part7")
                     for path in sys.path
                 )
             )
@@ -1979,7 +1979,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.0")
+    return os.path.join(content, "try-it-yourself-rag-v1.2")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):

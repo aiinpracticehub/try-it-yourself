@@ -408,7 +408,7 @@ def install_requirements():
             stop(
                 "next",
                 "Colab needs one restart to use the new numpy. Do Step 0.3. "
-                "This is expected, and you only do it once.",
+                "This is expected. You may see it again in a new runtime.",
             )
         stop("next", "Restart the kernel, then run Steps 0.1 and 0.2 again.")
     _ready = True

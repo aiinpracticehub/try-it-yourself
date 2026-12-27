@@ -8,6 +8,7 @@ from guided.setup import (
     read_events,
     require_ready,
     show_markdown,
+    show_plain,
     stop,
 )
 
@@ -26,12 +27,12 @@ _PART1_NAMES = (
 
 _COMPARE = {
     1: (
-        "Compare with your sentence: the index holds one embedding for each chunk, "
+        "The index holds one embedding for each chunk, "
         "made from the documents as they were when you ran Step 1.1. It does not "
         "watch the files. It is a snapshot."
     ),
     2: (
-        "Compare with your sentence: the first search used an index built before the "
+        "The first search used an index built before the "
         "rule was added, so the rule had no embedding to find. Rebuilding the index "
         "from the current documents fixed it. The search itself never changed."
     ),
@@ -39,14 +40,12 @@ _COMPARE = {
 
 _STOP_POINT = {
     1: (
-        "**Stop point 1.** You can stop here. You have built a real search index and "
-        "searched it. Part 2 changes a document and shows what the snapshot does then. "
-        "It needs no API key."
+        "**Stop point 1.** This is a good place to pause. You have built a real search index and searched it.\n\n**Going on now?** Continue with Part 2. It changes a document and shows what the snapshot does then. The index is still in memory, and Part 2 needs no API key.\n\n**Coming back later?** The index is lost when this session ends or restarts. Run Part 0, then Part 1, to build it again. Then continue with Part 2. You don't need to answer the Stop point 1 question again. Saving your own copy of the notebook keeps the text you typed. It does not keep the index, even if you still see old results on the page."
     ),
     2: (
-        "**Stop point 2.** You have finished. You saw a search return results from an "
+        "**Stop point 2.** This is the end of the exercise. You saw a search return results from an "
         "old snapshot, found the changed document by its fingerprint and rebuilt the "
-        "index. The holiday rule was an experiment: TechNova's documents are unchanged."
+        "index. The holiday rule was an experiment: TechNova's documents are unchanged. Before you leave, run the last cell. It prints your session summary, which covers only this session."
     ),
 }
 
@@ -75,9 +74,15 @@ def needs_part(n):
 def checkpoint(n, sentence):
     require_ready()
     if not str(sentence).strip():
-        stop("next", "Fill in the empty quotes in this cell, then run it again.")
+        stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")
     log_event("stop_point", number=n, sentence=str(sentence))
+    show_markdown("**Your answer**")
+    show_plain(str(sentence))
+    show_markdown("**Example answer**")
     show_markdown(_COMPARE[n])
+    show_markdown(
+        "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
+    )
     show_markdown(
         '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
         + _STOP_POINT[n]

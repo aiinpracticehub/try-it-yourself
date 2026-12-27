@@ -59,9 +59,7 @@ def checkpoint(n, sentence):
             "the search ranked it lower."
         )
         show_markdown(
-            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
-            "**Stop point 1.** You can stop here. You have run a real embedding "
-            "model and a real search, and explained a miss. Part 2 needs no key.\n\n</div>"
+            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 1.** This is a good place to pause. You have run a real embedding model and a real search, and explained a miss.\n\n**Going on now?** Continue with Part 2. It needs no key.\n\n**Coming back later?** The loaded model and the searches are lost when this session ends or restarts. Run Part 0 again, then go straight to Part 2. You don\'t need to run Part 1 again.\n\n</div>'
         )
         return
     show_markdown(
@@ -73,14 +71,10 @@ def checkpoint(n, sentence):
         "to explain what changed."
     )
     show_markdown(
-        '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
-        "**Stop point 2.** You can stop here. You changed one setting at a time "
-        "and saw which change mattered. Everything so far ran on this machine.\n\n"
-        "</div>"
+        '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 2.** This is a good place to pause. You changed one setting at a time and saw which change mattered. Everything so far ran on this machine.\n\n**Coming back later?** Run Part 0 again, then go to Part 3 or Part 4. You don\'t need to run Parts 1 and 2 again.\n\n</div>'
     )
     show_markdown(
-        "Next: Part 3 asks a real model and needs your own API key. With no key "
-        "or little time, go to Part 4. It needs no key."
+        "**Going on now?** Part 3 shows how a real model answers. You can read recorded answers with no key, or ask with your own. With little time, go to Part 4. It needs no key."
     )
 
 
@@ -223,10 +217,9 @@ def run_project(setting):
     if "Generator:" not in output or "disabled" not in output.split("Generator:", 1)[1].splitlines()[0]:
         stop(
             "problem",
-            "The project's command ran with a model provider turned on, and this step is search only. "
-            "Its output is not shown. Remove the file .env from "
+            "The program did not confirm that model providers were off. It may have sent requests, so its output is hidden. Check your provider's usage records if available. Before trying again, check "
             + str(work_part5)
-            + ", then run this step again.",
+            + " for a .env file. If one is present, move it to a private folder outside this exercise. Then run Step 4.2 again.",
             detail="Exit code: " + str(result.returncode),
         )
     name = setting[0] + "-" + str(setting[1]) + "-" + str(setting[2])
@@ -342,7 +335,7 @@ def check_task():
     added = [event for event in read_events() if event["event"] == "q5_added"]
     expected = added[-1]["requests"] if added else 0
     if len(read_requests()) == expected:
-        show_plain("No model requests were made in Part 4.")
+        show_plain("Part 4 added no request to your attempt record.")
     _CHECK_PASSED = True
     log_event("task_checked", result="pass", rows=stored)
 
@@ -586,11 +579,11 @@ def _opening(live_n, sent_n, shown_n, stand_n, viewed, any_sent):
         return line
     if stand_n >= 1:
         noun = "stand-in answer" if stand_n == 1 else "stand-in answers"
-        return "You saw " + str(stand_n) + " " + noun + ". No live model call was made."
+        return "You saw " + str(stand_n) + " " + noun + ". The notebook's attempt record shows no live request for this session."
     if shown_n >= 1 and not any_sent:
-        return "No model call was made in this session. " + _stored_sentence(shown_n)
+        return "The notebook's attempt record shows no live request for this session. " + _stored_sentence(shown_n)
     if viewed and not any_sent:
-        return "You viewed a recorded run. No model call was made from this notebook."
+        return "You viewed recorded answers. The notebook's attempt record shows no live request for this session."
     if any_sent:
         noun = "request" if any_sent == 1 else "requests"
         return (
@@ -600,7 +593,7 @@ def _opening(live_n, sent_n, shown_n, stand_n, viewed, any_sent):
             + noun
             + " to a model in this session, and no answer was received."
         )
-    return "You did not call a model. The search ran on this machine."
+    return "The notebook's attempt record shows no live request for this session."
 
 
 def _first(events, kind, **match):
@@ -736,7 +729,7 @@ def finish(what_failed, what_changed, how_you_know):
         + ("yes" if review else "no"),
         "  Explain-back lines filled: " + str(filled) + " of 3",
         "  Estimated active learning time: " + _active_value(start, now, events),
-        "All sessions (the cap does not reset)",
+        "Attempt record (a restart keeps it)",
         "  Attempts used: " + str(len(requests)) + " of 6",
         "  Answers received: " + str(answers),
         "  Attempts failed: " + str(failed),

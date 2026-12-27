@@ -18,39 +18,43 @@ from guided.setup import (
 _BREAK_SECONDS = 15 * 60
 _LIVE_LABELS = ("question alone", "with the passage", "changed passage")
 _STOP2_SENT = (
-    "**Stop point 2.** You have finished. You saw how the text given to a "
-    "real model can change its answer, with nothing else changed."
+    "**Stop point 2.** This is the end of the exercise. This notebook has an answer to each of the three prompts. Compare them directly only if they name the same provider and model. Then the policy text is the only thing you changed between them. Before you leave, run the last cell. It prints your session summary."
 )
 _STOP2_OPEN = (
-    "**Stop point 2.** You have finished. You built three prompts for the "
-    "same question, with only the passage changed between them. At least one "
-    "of the three answers was not received, so comparing the answers is still open."
+    "**Stop point 2.** This is the end of the exercise. This notebook has not received an answer of its own to all three prompts. The recorded answers cover all three: run `show_recorded_run()` if you have not read them. It needs no key. Before you leave, run the last cell. It prints your session summary."
 )
 
 
 def checkpoint(n, sentence):
     require_ready()
     if not str(sentence).strip():
-        stop("next", "Fill in the empty quotes in this cell, then run it again.")
+        stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_plain(
-            "Compare with your sentence: the two prompts have the same instruction "
+            "The two prompts have the same instruction "
             "and the same question. The second also carries the passage with "
             "TechNova's 15-day return window. That passage is the only difference."
         )
         show_markdown(
-            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n'
-            "**Stop point 1.** You can stop here. You have run a real search and "
-            "built the two prompts a RAG system chooses between. Part 2 sends them "
-            "to a real model. It needs your own API key.\n\n</div>"
+            "**Compare the two.** Which idea is in both answers? What did the example add? "
+            "A different answer can be sound too."
+        )
+        show_markdown(
+            '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 1.** This is a good place to pause. You have run a real search and built the two prompts a RAG system chooses between.\n\n**Going on now?** Continue with Part 2. The prompts are still in memory. You can read three recorded answers with no API key, or ask a real model with your own key.\n\n**Coming back later?** The prompts are lost when this session ends or restarts. Run Part 0 again. That is enough to read the recorded answers. For Step 2.4 or your own live answers, run Part 1 again too. You don\'t need to answer the Stop point 1 question again.\n\n</div>'
         )
         return
+    show_markdown("**Your answer**")
+    show_plain(str(sentence))
+    show_markdown("**Example answer**")
     show_plain(
-        "Compare with your sentence: the model, the instruction and the question "
-        "were the same in all three requests. Only the passage changed. A model "
-        "usually uses the passage it is given, but that is not guaranteed, which "
-        "is why answers are checked against their sources."
+        "The instruction and the question were the same in all three requests. The policy text changed: none, then the real passage, then the changed copy. The model was the same too, if all three answers name the same provider and model. A model usually uses the passage it is given, but that is not guaranteed, which is why answers are checked against their sources."
+    )
+    show_markdown(
+        "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
     )
     # The first form is only true once all three prompts have an answer.
     sentence = _STOP2_SENT if _prompts_answered() else _STOP2_OPEN
@@ -233,7 +237,7 @@ def _opening(live_n, sent_n, shown_n, stand_n, viewed):
         noun = "stand-in answer" if stand_n == 1 else "stand-in answers"
         return "You saw " + str(stand_n) + " " + noun + ". No live model call was made."
     if viewed:
-        return "You viewed a recorded run. No model call was made from this notebook."
+        return "You viewed recorded answers. No model call was made in this session."
     return "You did not call a model. The search ran on this machine."
 
 
@@ -332,7 +336,7 @@ def finish():
         "  Live answers received in this session: " + str(len(this_live)),
         "  Stored answers shown again: " + str(shown_n),
         _active_line(start, now, ours),
-        "All sessions (the cap does not reset)",
+        "Attempt record (a restart keeps it)",
         "  Attempts used: " + str(len(requests)) + " of 4",
         "  Answers received: " + str(answers),
         "  Attempts failed: " + str(failed),

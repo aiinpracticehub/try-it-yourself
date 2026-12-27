@@ -45,19 +45,19 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "683878d2c370ae502565180f423422da2cb1e67696d5e97d2dcd20621ef232de"
+READER_V4_SHA = "b0a83d31c18e91079935eeaa5e66debb03fbfe4161ef0fdb6c76afb05d1c526d"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.1"
+RELEASE_TAG = "rag-v1.2"
 RELEASE_PART = "rag/part6"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
-RELEASE_CLONE = "git clone --branch rag-v1.1 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.1."
+    "That is expected: you have the fixed release rag-v1.2."
 )
 REPO = ROOT.parents[1]
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
@@ -834,7 +834,7 @@ def main():
         "**Stop point 2.**",
         "**Your session summary**",
         "Attempts used:",
-        "across all sessions",
+        "A restart keeps this count",
         "Unknown:",
         "Input tokens reported by the provider:",
         "You saw 2 stand-in answers. No live model call was made.",
@@ -2875,7 +2875,7 @@ def release_cell3_source():
 
 
 def make_release_repo(root):
-    """A temporary repository of HEAD, tagged rag-v1.1, plus two later commits."""
+    """A temporary repository of HEAD, tagged rag-v1.2, plus two later commits."""
     src = os.path.join(root, "src")
     head = release_git("git", "-C", str(REPO), "rev-parse", "HEAD")
     os.makedirs(src)
@@ -2996,7 +2996,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.1/rag/part6")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part6")
                     for path in sys.path
                 )
             )
@@ -3036,7 +3036,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.1")
+    return os.path.join(content, "try-it-yourself-rag-v1.2")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):
@@ -3609,7 +3609,7 @@ def check_rc3():
             and shown_plain == ["This is a recording. No request was sent from this notebook."]
             and len(events) == 1
             and len(stand.requests) == 0
-            and "You viewed a recorded run. No model call was made from this notebook." in summary_text
+            and "You viewed recorded answers. No model call was made in this session." in summary_text
         )
         return ok, "blocks %s events %s requests %s" % (len(shown_md), len(events), len(stand.requests))
     finally:

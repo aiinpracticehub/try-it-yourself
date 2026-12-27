@@ -8,6 +8,7 @@ from guided.setup import (
     require_ready,
     session_events,
     show_markdown,
+    show_plain,
     stop,
 )
 
@@ -48,35 +49,42 @@ def needs_part(n):
 def checkpoint(n, sentence):
     require_ready()
     if not str(sentence).strip():
-        stop("next", "Fill in the empty quotes in this cell, then run it again.")
+        stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_markdown(
-            "Compare with your sentence: none of the four has to run again on the "
+            "None of the four has to run again on the "
             "documents when a question arrives. The document embeddings are already "
             "stored in the index, and each question searches that same index. The "
             "question itself is embedded when it is asked, a separate step that Part 2 "
             'runs, so an answer of "embed, for the question" is right about that step.'
         )
+        show_markdown(
+            "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
+        )
         _stop_block(
-            "**Stop point 1.** You can stop here. You have prepared five real "
-            "documents for search: parsed, chunked, embedded and stored. Part 2 "
-            "needs no key. In a new "
-            "session, run Parts 0 and 1 again first, because this index is held in memory."
+            "**Stop point 1.** This is a good place to pause. You have prepared five real documents for search: parsed, chunked, embedded and stored.\n\n**Going on now?** Continue with Part 2. The index is still in memory, and Part 2 needs no key.\n\n**Coming back later?** The index is lost when this session ends or restarts. Run Part 0, then Part 1, to build it again. Then continue with Part 2. You don't need to answer the Stop point 1 question again. Saving your own copy of the notebook keeps the text you typed. It does not keep the index, even if you still see old results on the page."
         )
         return
     if n == 2:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_markdown(
-            "Compare with your sentence: parsing, chunking, embedding and storing "
+            "Parsing, chunking, embedding and storing "
             "happen once, when the documents are prepared. For every question, the "
             "system embeds the question, searches the stored index and assembles a "
             "prompt. A model then generates the answer from that prompt, which this "
             "exercise does not run."
         )
+        show_markdown(
+            "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
+        )
         _stop_block(
-            "**Stop point 2.** You have finished. You ran the preparation and the "
-            "retrieval of a RAG pipeline and saw what each step produces. Generation "
-            "is the one step you did not run."
+            "**Stop point 2.** This is the end of the exercise. You ran the preparation and the retrieval of a RAG pipeline and saw what each step produces. Generation is the one step you did not run. Before you leave, run the last cell. It prints your session summary, which covers only this session."
         )
         return
     return

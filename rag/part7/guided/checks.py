@@ -8,6 +8,7 @@ from guided.setup import (
     require_ready,
     session_events,
     show_markdown,
+    show_plain,
     stop,
 )
 
@@ -28,7 +29,7 @@ _PART1_NAMES = (
 )
 
 _COMPARE_1 = (
-    "Compare with your sentence: the number hides Q1, the return question. Its chunk is not "
+    "The number hides Q1, the return question. Its chunk is not "
     "missing: one chunk holds the full answer, and the search ranks it 25th, outside the top 10 "
     "as well. Recall at 10 is no higher than recall at 3, which says the same thing. That decides "
     "the fix. A reranker is a second step that reorders the candidates the search hands it, so it "
@@ -38,12 +39,13 @@ _COMPARE_1 = (
     "the search method."
 )
 _STOP_1 = (
-    "**Stop point 1.** You can stop here. You have measured one search setting with three "
-    "numbers and read it question by question. Part 2 changes how the documents are cut and "
-    "measures again with the same questions. It needs no API key."
+    "**Stop point 1.** This is a good place to pause. You have measured one search setting with three "
+    "numbers and read it question by question.\n\n"
+    "**Going on now?** Continue with Part 2. It changes how the documents are cut and measures again with the same questions. Your first measurements are still in memory, and it needs no API key.\n\n"
+    "**Coming back later?** The index and your first measurements are lost when this session ends or restarts. Run Part 0, then Part 1, to make them again. If a prediction box in Part 1 is empty, fill it in before you run the cell under it. Then continue with Part 2. You don't need to answer the Stop point 1 question again. Saving your own copy of the notebook keeps the text you typed. It does not keep the index or the measurements, even if you still see old results on the page."
 )
 _COMPARE_2 = (
-    "Compare with your sentence: an average says that something changed, not what. In Step 1.4, "
+    "An average says that something changed, not what. In Step 1.4, "
     "75% looked acceptable, and only the row for Q1 showed a chunk ranked 25th, far outside the "
     "cutoff. In Step 2.1, the rows showed which two questions missed and that the question being "
     "fixed was still outside the top 10. The two misses were not alike. Q3 lost a fact that no "
@@ -54,9 +56,9 @@ _COMPARE_2 = (
     "average only tells you whether to look."
 )
 _STOP_2 = (
-    "**Stop point 2.** You have finished. You measured three chunking settings with the same "
+    "**Stop point 2.** This is the end of the exercise. You measured three chunking settings with the same "
     "four questions, read each result question by question, and saw one change that looked like "
-    "progress on one question and was a step back overall."
+    "progress on one question and was a step back overall. Before you leave, run the last cell. It prints your session summary, which covers only this session."
 )
 
 
@@ -92,14 +94,26 @@ def checkpoint(n: int, sentence) -> None:
     """Record one stop-point sentence and show that stop's explanation."""
     require_ready()
     if not str(sentence).strip():
-        stop("next", "Fill in the empty quotes in this cell, then run it again.")
+        stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_markdown(_COMPARE_1)
+        show_markdown(
+            "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
+        )
         _stop_block(_STOP_1)
         return
     if n == 2:
+        show_markdown("**Your answer**")
+        show_plain(str(sentence))
+        show_markdown("**Example answer**")
         show_markdown(_COMPARE_2)
+        show_markdown(
+            "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
+        )
         _stop_block(_STOP_2)
         return
     return

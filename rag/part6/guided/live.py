@@ -50,8 +50,8 @@ _WHAT = {
     "whole library": (
         "**What happened.** This time the model received all five documents for the same "
         "question, about 15 times as much text, with the return rule among everything "
-        "this question does not need. Compare the two answers yourself. Then compare "
-        "the two input token counts, if the provider reported them: the difference is "
+        "this question does not need. Compare the two answers yourself. If both name the same provider and model, compare "
+        "the two input token counts too, if the provider reported them: the difference is "
         "what sending everything added to this one request."
     ),
 }
@@ -90,7 +90,7 @@ def _attempts_text(records=None):
     return (
         "Attempts used: "
         + str(len(records))
-        + " of 4, across all sessions. Answers: "
+        + " of 4. A restart keeps this count. Answers: "
         + str(answers)
         + ". Failed: "
         + str(failed)
@@ -453,8 +453,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
             "problem",
             "The request did not get an answer: "
             + phrase
-            + ". It counts as one of your four attempts. Check the key and your connection. "
-            + "Then run this step again, or run show_recorded_run().",
+            + ". It counts as one of your four attempts. The notebook may still hold this key. If you have attempts left and want to try again, check the key and your internet connection. Restart the session or kernel, run Parts 0 and 1, then run Step 2.1 and continue in order. If you have no attempts left or prefer to continue without a key, run show_recorded_run().",
             detail=_failure_detail(type_name, status),
         )
     record["outcome"] = "ok"
@@ -534,5 +533,5 @@ def show_recorded_run() -> None:
             + ".\n\n"
             + str(item.get("text", ""))
         )
-    show_plain("This is a recording. No request was sent from this notebook.")
+    show_plain("These answers were recorded earlier. Showing them sent no request to a model.")
     log_event("recorded_run_viewed")

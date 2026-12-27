@@ -43,7 +43,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V6_SHA = "cc90666cd4391a82bb200da490499aac0a53cf9e16ee50186e672a9f7d3ba272"
+READER_V6_SHA = "523438b2bcc1d56c1e1c525271c4dc494e2be2c5ca39ca9bc5f57a802c2efe3d"
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
@@ -458,7 +458,7 @@ def main():
         "**Stop point 2.**",
         "**Your session summary**",
         "Attempts used:",
-        "across all sessions",
+        "A restart keeps this count",
         "15-day",
         "Search complete",
     ]
@@ -541,7 +541,7 @@ def check_stops():
     notebook.cells = [
         new_code(
             'from guided.setup import stop\n'
-            'stop("next", "Fill in the empty quotes in this cell, then run it again.")\n'
+            'stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")\n'
         ),
         new_code('print("SHOULD NOT RUN")\n'),
     ]
@@ -566,7 +566,7 @@ def check_stops():
     text = output_text(notebook.cells[0])
     later = bool(notebook.cells[1].get("outputs"))
     yours = (
-        text.count("Fill in the empty quotes in this cell, then run it again.") == 1
+        text.count("There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.") == 1
         and text.count(STOP_LINE["next"]) == 1
         and "Traceback" not in text
         and not later
@@ -2821,7 +2821,7 @@ def check_o3():
     ok = (
         shown[-1:] == ["No recorded run is available yet."]
         and not viewed
-        and "You viewed a recorded run." not in text
+        and "You viewed recorded answers." not in text
         and sent == 0
     )
     return ok, "recorded events " + str(len(viewed)) + " requests " + str(sent)
@@ -3426,16 +3426,16 @@ def check_n1(reader_path, reader_cells):
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.1"
+RELEASE_TAG = "rag-v1.2"
 RELEASE_PART = "rag/part2"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
-RELEASE_CLONE = "git clone --branch rag-v1.1 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.1."
+    "That is expected: you have the fixed release rag-v1.2."
 )
 BASE_README_COMMIT = "6364822817846fccf592f472def6bab12da0d93f"
 RECORDING_LABELS = ("question alone", "with the passage", "changed passage")
@@ -3472,7 +3472,7 @@ def release_cell3_source():
 
 
 def make_release_repo(root):
-    """A temporary repository of HEAD, tagged rag-v1.1, plus two later commits."""
+    """A temporary repository of HEAD, tagged rag-v1.2, plus two later commits."""
     src = os.path.join(root, "src")
     repo = str(ROOT.parents[1])
     head = release_git("git", "-C", repo, "rev-parse", "HEAD")
@@ -3594,7 +3594,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.1/rag/part2")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part2")
                     for path in sys.path
                 )
             )
@@ -3634,7 +3634,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.1")
+    return os.path.join(content, "try-it-yourself-rag-v1.2")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):
@@ -4241,7 +4241,7 @@ def check_rc3():
         and shown_plain == ["This is a recording. No request was sent from this notebook."]
         and len(viewed) == 1
         and sent == 0
-        and "You viewed a recorded run. No model call was made from this notebook." in text
+        and "You viewed recorded answers. No model call was made in this session." in text
     )
     return ok, "blocks " + str(len(shown_md)) + " requests " + str(sent)
 

@@ -26,7 +26,7 @@ BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
 D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
 COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
 RUN1 = "c55b2b40adc5ab29d72d6fd6b70b5320bbbd28ad"
-READER_V14 = "13eaf527c8f4c8cb0f719665be28964d41c643afdd7e964c22d26dcfb1cd83b3"
+READER_V14 = "7776c5cef1451bf05e76ba3eabd29df6e5aa88e9e99e9a948b3476e7b57ae778"
 UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
 RELEASE_CELLS = [3, 6, 10, 28, 42, 43]
 RELEASE_CODE_CELLS = [3, 10, 28, 43]
@@ -57,8 +57,8 @@ STOP1_COMPARE = (
     "the search ranked it lower."
 )
 STOP1_BLOCK = (
-    "**Stop point 1.** You can stop here. You have run a real embedding "
-    "model and a real search, and explained a miss. Part 2 needs no key."
+    "**Stop point 1.** This is a good place to pause. You have run a real embedding "
+    "model and a real search, and explained a miss."
 )
 NINE_SETTINGS = (
     ("fixed", 250, 0),
@@ -1681,7 +1681,7 @@ def check_r2():
         and "You received " not in text
         and "Attempts used: 6 of 6" in text
         and "Answers received: 6" in text
-        and "You did not call a model. The search ran on this machine." in text
+        and "The notebook's attempt record shows no live request for this session." in text
     )
     if not ok:
         print("R2", started)
@@ -1724,13 +1724,13 @@ def check_r3():
             and all(item.get("session_id") == "earlier-session" for item in records)
             and shown.count("Shown again from ") == 6
             and "Nothing was sent this time." in shown
-            and "Attempts used: 6 of 6, across all sessions. Answers: 6. Failed: 0." in shown
+            and "Attempts used: 6 of 6, A restart keeps this count. Answers: 6. Failed: 0." in shown
             and "Traceback" not in shown
             and "Live answers received in this session: 0" in text
             and "Stored answers shown again: 6" in text
             and "Time to first model answer: not reached" in text
             and "You received " not in text
-            and "No model call was made in this session. 6 stored answers were shown again." in text
+            and "The notebook's attempt record shows no live request for this session. 6 stored answers were shown again." in text
         )
         if not ok:
             print("R3 server", len(stand.requests), "records", len(records))
@@ -1788,7 +1788,7 @@ def check_r4():
         ok = (
             len(stand.requests) == 0
             and len(saved) == 6
-            and "Attempts used: 6 of 6, across all sessions. Answers: 0. Failed: 6." in ask
+            and "Attempts used: 6 of 6, A restart keeps this count. Answers: 0. Failed: 6." in ask
             and "Shown again" not in ask
             and "continue with Step 3.5" in ask
             and "Type yes" not in ask
@@ -3145,7 +3145,7 @@ def check_o1():
     ]
     for expected, events, requests in cases:
         summary = _finish_prepared(events, requests)
-        denies = "did not call a model" in summary or "No model call was made" in summary
+        denies = "did not call a model" in summary or "No model call was made" in summary or "no live request" not in summary
         if expected not in summary or denies:
             return False, summary[:500]
     return True, cases[0][0]
@@ -3156,7 +3156,7 @@ def check_o2():
         [{"event": "setup", "session_id": "THIS", "time": "2026-12-17T12:00:00"}],
         [],
     )
-    expected = "You did not call a model. The search ran on this machine."
+    expected = "The notebook's attempt record shows no live request for this session."
     return expected in summary, expected if expected in summary else summary[:400]
 
 
@@ -3281,7 +3281,7 @@ def check_p1():
             and "Stored answers shown again: 3" in text
             and "Live answers received in this session: 0" in text
             and "Attempts used: 3 of 6" in text
-            and "No model call was made in this session. 3 stored answers were shown again." in text
+            and "The notebook's attempt record shows no live request for this session. 3 stored answers were shown again." in text
         )
         return ok, "stored line"
     finally:
@@ -4632,16 +4632,16 @@ def _checklist():
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.1"
+RELEASE_TAG = "rag-v1.2"
 RELEASE_PART = "rag/part5"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
-RELEASE_CLONE = "git clone --branch rag-v1.1 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.1."
+    "That is expected: you have the fixed release rag-v1.2."
 )
 SCAN_PATTERNS = (
     ("AIza", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
@@ -4790,7 +4790,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.1/rag/part5")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part5")
                     for path in sys.path
                 )
             )
@@ -4830,7 +4830,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.1")
+    return os.path.join(content, "try-it-yourself-rag-v1.2")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):
@@ -5348,7 +5348,7 @@ def check_rc3():
             shown == expected
             and len(viewed) == 1
             and len(stand.requests) == 0
-            and "You viewed a recorded run. No model call was made from this notebook." in finish_text
+            and "You viewed recorded answers. The notebook's attempt record shows no live request for this session." in finish_text
             and "Recorded run viewed: yes" in finish_text
         )
         return ok, "blocks " + str(len(shown) - 1)
@@ -5414,7 +5414,7 @@ def check_e400():
             and records[0].get("outcome") == "error"
             and records[0].get("status") == 400
             and "text" not in records[0]
-            and "Attempts used: 1 of 6, across all sessions. Answers: 0. Failed: 1." in text
+            and "Attempts used: 1 of 6, A restart keeps this count. Answers: 0. Failed: 1." in text
             and len(stand.requests) == 1
             and not leaked
         )
