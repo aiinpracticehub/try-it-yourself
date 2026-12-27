@@ -8,6 +8,7 @@ From rag/part6, in the virtual environment:
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import importlib
 import importlib.util
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import types
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -951,6 +953,7 @@ def main():
     _record_pair("E400", "gemini HTTP 400 is a generic error", check_e400())
     _record_pair("GREP", "no author-run or helpers placeholder", check_placeholders())
     check_phase2()
+    check_corrections()
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -1052,9 +1055,8 @@ def check_credentials():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "key = open(r'%s', encoding='utf-8').read().strip()\n"
-            "live.route_for_tests(r'%s', key, ['yes'])\n"
-            "live._PROVIDER = 'gemini'\n"
-            "live._KEY = key\n"
+            "live.route_for_tests(r'%s', key, ['yes', 'yes'])\n"
+            "live.connect_model()\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
             "live.ask('one passage', messages, 'because', _timeout=5)\n"
             % (str(ROOT), source, str(key_path), stand.url)
@@ -1557,9 +1559,8 @@ def check_q8():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live.route_for_tests(r'%s', 'fixture-key-9f3c', [])\n"
-            "live._PROVIDER = 'gemini'\n"
-            "live._KEY = 'fixture-key-9f3c'\n" % (session, str(ROOT), source, stand.url)
+            "live.route_for_tests(r'%s', 'fixture-key-9f3c', ['yes'])\n"
+            "live.connect_model()\n" % (session, str(ROOT), source, stand.url)
         ),
         new_code(
             "messages = [\n"
@@ -2716,9 +2717,9 @@ def _kernel_confirm(typed):
             "import guided.setup as setup",
             "setup.reset_kernel_for_tests()",
             "setup.mark_for_tests(fetched=True, ready=True)",
+            "live.route_for_tests(%r, %r, ['yes'])" % (stand.url, FAKE_KEY),
+            "live.connect_model()",
             "live.route_for_tests(%r, %r, None)" % (stand.url, FAKE_KEY),
-            "live._PROVIDER = 'gemini'",
-            "live._KEY = %r" % FAKE_KEY,
             "messages = [",
             "    {'role': 'system', 'content': %r}," % INSTRUCTION,
             "    {'role': 'user', 'content': 'one passage prompt'},",
@@ -3756,9 +3757,8 @@ def check_e400():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "key = open(r'%s', encoding='utf-8').read().strip()\n"
-            "live.route_for_tests(r'%s', key, ['yes'])\n"
-            "live._PROVIDER = 'gemini'\n"
-            "live._KEY = key\n"
+            "live.route_for_tests(r'%s', key, ['yes', 'yes'])\n"
+            "live.connect_model()\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
             "live.ask('one passage', messages, 'because', _timeout=5)\n"
             % (str(ROOT), source, str(key_path), stand.url)
@@ -4024,8 +4024,8 @@ def check_phase2():
     live, _setup = _arm(session, "")
     live.end_connection()
     live.clear_test_route()
-    live._PROVIDER = "openai"
-    live._KEY = FAKE_KEY
+    with _reader_types():
+        live.connect_model("openai")
     previous = os.environ.get("OPENAI_BASE_URL")
     os.environ["OPENAI_BASE_URL"] = "https://evil.example/v1"
     real_openai = None
@@ -4040,7 +4040,7 @@ def check_phase2():
 
         openai.OpenAI = FakeClient
         try:
-            live._send(_messages("url check"), 1)
+            live._send(_messages("url check"), 1, "openai", "fixture-model")
         except Exception:
             pass
         openai.OpenAI = RealOpenAI
@@ -4056,6 +4056,884 @@ def check_phase2():
         else:
             os.environ["OPENAI_BASE_URL"] = previous
         live.end_connection()
+
+
+# Correction checks. Invented keys, loopback servers and mock transports only.
+
+_FIXED = {
+    "openai": "https://api.openai.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "ollama": "http://localhost:11434/v1",
+}
+_KEY_LABEL = "API key: "
+
+
+class _Listener:
+    """A loopback server that keeps every request. It can answer with a redirect."""
+
+    def __init__(self, redirect=""):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        hits = self.hits = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                hits.append({"headers": headers, "body": body.decode("utf-8", "replace")})
+                data = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+                if redirect:
+                    data = b""
+                    self.send_response(307)
+                    self.send_header("Location", redirect)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST
+
+            def log_message(self, fmt, *args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d/v1" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@contextlib.contextmanager
+def _swap(target, name, value):
+    previous = getattr(target, name)
+    setattr(target, name, value)
+    try:
+        yield
+    finally:
+        setattr(target, name, previous)
+
+
+@contextlib.contextmanager
+def _env(**values):
+    saved = {name: os.environ.get(name) for name in values}
+    try:
+        for name, value in values.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        yield
+    finally:
+        _restore_env(saved)
+
+
+def _typed(reply):
+    """Replace getpass. reply(label) returns the typed text or raises."""
+    import getpass
+
+    return _swap(getpass, "getpass", lambda prompt="", stream=None: reply(prompt))
+
+
+def _reader_types(key=FAKE_KEY):
+    return _typed(lambda label: key if label == _KEY_LABEL else "yes")
+
+
+def _raising(kind):
+    def reply(*args, **kwargs):
+        raise kind()
+
+    return reply
+
+
+def _echoing(label):
+    """The standard library fallback: it warns, then would read with echo."""
+    import getpass
+
+    return getpass.fallback_getpass(label)
+
+
+def _fresh():
+    import guided.live as live
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part6-fix-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    _poison_shortcuts()
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    live.clear_test_route()
+    live.end_connection()
+    return live, setup, session
+
+
+def _stand_in(live, url, answers=("yes",)):
+    """Register a stand-in and connect to it."""
+    live.route_for_tests(url, FAKE_KEY, ["yes"])
+    live.connect_model()
+    live.route_for_tests(url, FAKE_KEY, None if answers is None else list(answers))
+
+
+def _raised(call):
+    """What the call raised, or None. An interrupt is caught here too."""
+    try:
+        call()
+    except BaseException as exc:
+        return exc
+    return None
+
+
+def _ask_once(live, text="correction question"):
+    return _raised(lambda: live.ask("one passage", _messages(text), "because", 5))
+
+
+def _idle(live):
+    return not live._KEY and not live._PROVIDER and getattr(live, "_CONNECTION", None) is None
+
+
+def _stopped(error, words):
+    return type(error).__name__ == "GuidedStop" and words in str(error)
+
+
+def _summary(problems, passed):
+    return not problems, "; ".join(problems) if problems else passed
+
+
+def fix_route():
+    slash = chr(92)
+    live, _setup, _session = _fresh()
+    good = (
+        "http://127.0.0.1:9/v1",
+        "http://localhost/v1",
+        "  HTTPS://LocalHost:65535/v1/a-b_c.d~e  ",
+        "http://127.0.0.1:1",
+    )
+    bad = (
+        "",
+        "127.0.0.1:9",
+        "ftp://127.0.0.1/v1",
+        "http://example.invalid/v1",
+        "http://127.0.0.2/v1",
+        "http://[::1]/v1",
+        "http://127.0.0.1.example.invalid/v1",
+        "http://user@127.0.0.1/v1",
+        "http://127.0.0.1@example.invalid/v1",
+        "http://127.0.0.1" + slash + "@example.invalid/v1",
+        "http://example.invalid" + slash + "@127.0.0.1/v1",
+        "http://127.0.0.1:0/v1",
+        "http://127.0.0.1:65536/v1",
+        "http://127.0.0.1:/v1",
+        "http://127.0.0.1:9x/v1",
+        "http://127.0.0.1/v 1",
+        "http://127.0.0.1/v1\n.example.invalid",
+        "http://127.0.0.1/v1?next=example.invalid",
+        "http://127.0.0.1/v1#part",
+    )
+    problems = []
+    for url in good:
+        if _raised(lambda: live.route_for_tests(url, FAKE_KEY, ("yes",))) is not None:
+            problems.append("refused " + repr(url))
+        elif live._TEST["base_url"] != url.strip() or live._TEST["answers"] != ["yes"]:
+            problems.append("stored wrongly " + repr(url))
+    _stand_in(live, good[0])
+
+    def state():
+        return (dict(live._TEST), live._PROVIDER, live._KEY, id(getattr(live, "_CONNECTION", None)))
+
+    before = state()
+    refused = [(url, FAKE_KEY, []) for url in bad]
+    refused += [(good[0], "abc", []), (good[0], None, []), (good[0], FAKE_KEY, "yes")]
+    for arguments in refused:
+        error = _raised(lambda: live.route_for_tests(*arguments))
+        if type(error) is not ValueError or state() != before:
+            problems.append("accepted or changed state " + repr(arguments[0]) + " " + repr(arguments[2]))
+            break
+    live.clear_test_route()
+    return _summary(problems, "%s accepted, %s refused, state unchanged" % (len(good), len(refused)))
+
+
+def fix_send_state():
+    live, _setup, session = _fresh()
+    stand, second = _Listener(), _Listener()
+    changes = (
+        ("remote address", "base_url", "http://example.invalid/v1"),
+        ("query in address", "base_url", stand.url + "?x=1"),
+        ("other local address", "base_url", second.url),
+        ("other key", "key", "other-fixture-key"),
+        ("short key", "key", "ab"),
+        ("stand-in gone", "active", False),
+    )
+    problems = []
+    try:
+        for name, field, value in changes:
+            live, _setup, session = _fresh()
+            _stand_in(live, stand.url)
+            live._TEST[field] = value
+            outside = len(_OUTSIDE)
+            with _typed(lambda label: "yes"):
+                error = _ask_once(live)
+            if not (
+                _stopped(error, "No model is connected")
+                and _idle(live)
+                and not read_request_file(session)
+                and not stand.hits
+                and not second.hits
+                and len(_OUTSIDE) == outside
+            ):
+                problems.append(
+                    "%s: hits %s attempts %s outside %s"
+                    % (name, len(stand.hits) + len(second.hits), len(read_request_file(session)), _OUTSIDE[outside:])
+                )
+            stand.hits.clear()
+            second.hits.clear()
+    finally:
+        stand.close()
+        second.close()
+    return _summary(problems, "%s changed states sent nothing and used no attempt" % len(changes))
+
+
+def fix_switches():
+    reader_key = "reader-fixture-key-41"
+    stand = _Listener()
+    problems = []
+    try:
+        live, _setup, session = _fresh()
+        with _reader_types(reader_key):
+            live.connect_model()
+        live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+        if not _idle(live):
+            problems.append("live connection survived a new stand-in")
+        _ask_once(live)
+        if stand.hits or read_request_file(session):
+            problems.append("live connection sent to the stand-in")
+
+        live, _setup, session = _fresh()
+        with _reader_types(reader_key):
+            live.connect_model()
+        live._TEST.update(active=True, base_url=stand.url, key=FAKE_KEY, answers=[])
+        live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+        if not _idle(live):
+            problems.append("repeating the stand-in kept a live connection")
+
+        live, _setup, session = _fresh()
+        _stand_in(live, stand.url, ())
+        live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+        if live._PROVIDER != "gemini" or live._TEST["answers"] != ["yes"]:
+            problems.append("same stand-in did not keep its own connection")
+        for name, change in (
+            ("new address", lambda: live.route_for_tests(stand.url + "/b", FAKE_KEY, [])),
+            ("new key", lambda: live.route_for_tests(stand.url, "other-fixture-key", [])),
+            ("cleared stand-in", live.clear_test_route),
+        ):
+            live.clear_test_route()
+            live.end_connection()
+            _stand_in(live, stand.url)
+            change()
+            if not _idle(live):
+                problems.append(name + " kept the connection")
+
+        live, _setup, session = _fresh()
+        _stand_in(live, stand.url)
+        live.clear_test_route()
+        outside = len(_OUTSIDE)
+        with _reader_types(reader_key):
+            error = _ask_once(live)
+        if not _stopped(error, "No model is connected") or len(_OUTSIDE) != outside or read_request_file(session):
+            problems.append("stand-in connection reached a live address " + str(_OUTSIDE[outside:]))
+        if any(reader_key in json.dumps(hit) for hit in stand.hits):
+            problems.append("reader key reached the stand-in")
+    finally:
+        stand.close()
+    return _summary(problems, "both directions, new address, new key and clear end the connection")
+
+
+def fix_colab():
+    live, _setup, _session = _fresh()
+    reads = []
+
+    def secret(*args, **kwargs):
+        reads.append("read")
+        return "colab-reader-secret"
+
+    google = types.ModuleType("google")
+    colab = types.ModuleType("google.colab")
+    userdata = types.ModuleType("google.colab.userdata")
+    userdata.get = secret
+    google.colab = colab
+    colab.userdata = userdata
+    names = ("google", "google.colab", "google.colab.userdata")
+    saved = {name: sys.modules.get(name) for name in names}
+    stand = _Listener()
+    try:
+        sys.modules.update(zip(names, (google, colab, userdata)))
+        with _env(GEMINI_API_KEY="env-reader-secret"), _typed(secret):
+            live.route_for_tests(stand.url, FAKE_KEY, ["yes", "yes"])
+            live.connect_model()
+            held = live._KEY
+            error = _ask_once(live)
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+        stand.close()
+    sent = [hit["headers"].get("authorization") for hit in stand.hits]
+    ok = error is None and not reads and held == FAKE_KEY and sent == ["Bearer " + FAKE_KEY]
+    return ok, "secret reads %s, requests %s, held key is the invented one %s" % (len(reads), len(sent), held == FAKE_KEY)
+
+
+def fix_environment_headers():
+    import httpx2
+
+    stand = _Listener()
+    hidden = {
+        "OPENAI_CUSTOM_HEADERS": "Authorization: Bearer env-reader-secret\nX-Reader: env-reader-header",
+        "OPENAI_ORG_ID": "env-reader-org",
+        "OPENAI_PROJECT_ID": "env-reader-project",
+        "OPENAI_ADMIN_KEY": "env-reader-admin",
+    }
+    captured = []
+
+    def answer(transport, request):
+        captured.append(dict(request.headers))
+        return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]}, request=request)
+
+    problems = []
+    try:
+        with _env(**hidden):
+            live, _setup, _session = _fresh()
+            _stand_in(live, stand.url)
+            _ask_once(live)
+            live, _setup, _session = _fresh()
+            with _reader_types():
+                live.connect_model()
+                with _swap(httpx2.HTTPTransport, "handle_request", answer):
+                    _ask_once(live)
+            live, _setup, _session = _fresh()
+            with _reader_types():
+                live.connect_model("openai")
+                with _swap(httpx2.HTTPTransport, "handle_request", answer):
+                    _ask_once(live)
+            if any(os.environ.get(name) != value for name, value in hidden.items()):
+                problems.append("environment not restored")
+    finally:
+        stand.close()
+    own = captured[1:]
+    captured = captured[:1]
+    if not (
+        len(own) == 1
+        and own[0].get("openai-organization") == "env-reader-org"
+        and own[0].get("openai-project") == "env-reader-project"
+        and own[0].get("x-reader") == "env-reader-header"
+    ):
+        problems.append("live openai lost its own settings")
+    for name, headers in (("stand-in", [hit["headers"] for hit in stand.hits]), ("gemini", captured)):
+        if len(headers) != 1:
+            problems.append(name + " requests " + str(len(headers)))
+        elif headers[0].get("authorization") != "Bearer " + FAKE_KEY or "env-reader" in json.dumps(headers[0]):
+            found = sorted(key for key, value in headers[0].items() if "env-reader" in value)
+            problems.append(name + " received environment values in " + ", ".join(found))
+    return _summary(problems, "stand-in and gemini got the connection's key only; openai kept its settings")
+
+
+def fix_proxy():
+    stand, proxy = _Listener(), _Listener()
+    address = proxy.url[: -len("/v1")]
+    try:
+        with _env(HTTP_PROXY=address, HTTPS_PROXY=address, ALL_PROXY=address, NO_PROXY=None):
+            live, _setup, _session = _fresh()
+            _stand_in(live, stand.url)
+            error = _ask_once(live)
+    finally:
+        stand.close()
+        proxy.close()
+    ok = error is None and len(stand.hits) == 1 and not proxy.hits
+    return ok, "stand-in requests %s, proxy requests %s" % (len(stand.hits), len(proxy.hits))
+
+
+def fix_interrupted_send():
+    problems = []
+    cases = (
+        ("interrupted send", "_send", KeyboardInterrupt, "unknown"),
+        ("saving the answer", "write_requests", OSError, "unknown"),
+        ("showing the answer", "show_markdown", OSError, "ok"),
+    )
+    stand = _Listener()
+    try:
+        for name, target, kind, outcome in cases:
+            live, setup, session = _fresh()
+            _stand_in(live, stand.url)
+            real = getattr(live, target)
+            calls = []
+
+            def fault(*args, target=target, kind=kind, real=real, calls=calls, **kwargs):
+                calls.append(True)
+                if target == "write_requests" and len(calls) == 1:
+                    return real(*args, **kwargs)
+                raise kind()
+
+            with _swap(live, target, fault):
+                error = _ask_once(live)
+            connected = live._PROVIDER == "gemini" and live._KEY == FAKE_KEY
+            outcomes = [item.get("outcome") for item in setup.settle_unknown()]
+            if type(error) is not kind or not connected or outcomes != [outcome]:
+                problems.append(
+                    "%s: raised %s, connected %s, outcomes %s" % (name, type(error).__name__, connected, outcomes)
+                )
+    finally:
+        stand.close()
+    return _summary(problems, "connection kept; an unsaved outcome is unknown and counted")
+
+
+def fix_consent():
+    stand = _Listener()
+
+    def reconnect(live):
+        live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+        live.connect_model()
+
+    changes = (
+        ("model", lambda live: os.environ.__setitem__("GEMINI_MODEL", "another-model")),
+        ("provider", lambda live: setattr(live, "_PROVIDER", "openai")),
+        ("connection", reconnect),
+        ("stand-in key", lambda live: live.route_for_tests(stand.url, "other-fixture-key", [])),
+    )
+    problems = []
+    try:
+        for name, change in changes:
+            with _env(GEMINI_MODEL=None):
+                live, _setup, session = _fresh()
+                _stand_in(live, stand.url)
+                real = live._read_hidden
+                fired = []
+
+                def during(prompt, live=live, change=change, real=real, fired=fired):
+                    typed = real(prompt)
+                    if not fired:
+                        fired.append(True)
+                        change(live)
+                    return typed
+
+                with _swap(live, "_read_hidden", during):
+                    error = _ask_once(live)
+                if not (
+                    _stopped(error, "No model is connected")
+                    and _idle(live)
+                    and not stand.hits
+                    and not read_request_file(session)
+                ):
+                    problems.append(
+                        "%s changed after the question: requests %s attempts %s"
+                        % (name, len(stand.hits), len(read_request_file(session)))
+                    )
+                stand.hits.clear()
+    finally:
+        stand.close()
+    return _summary(problems, "model, provider, connection and key changes sent nothing")
+
+
+def fix_live_address():
+    import openai
+
+    problems = []
+    for provider, address in _FIXED.items():
+        seen = []
+        reply = types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="ok"))], usage=None
+        )
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                seen.append(kwargs)
+                completions = types.SimpleNamespace(create=lambda **sent: reply)
+                self.chat = types.SimpleNamespace(completions=completions)
+
+        live, _setup, _session = _fresh()
+        with _env(OPENAI_BASE_URL="https://conflict.invalid/v1"), _reader_types():
+            live.connect_model(provider)
+            with _swap(openai, "OpenAI", FakeClient):
+                error = _raised(lambda: live.ask("one passage", _messages("address"), "because"))
+        if error is not None or len(seen) != 1:
+            problems.append(provider + " did not send " + repr(error))
+            continue
+        kwargs = seen[0]
+        client = kwargs.get("http_client")
+        if not (
+            kwargs.get("base_url") == address
+            and kwargs.get("max_retries") == 0
+            and kwargs.get("timeout") == 60
+            and kwargs.get("api_key") == ("ollama" if provider == "ollama" else FAKE_KEY)
+            and isinstance(client, openai.DefaultHttpxClient)
+            and client.follow_redirects is False
+            and client.trust_env is (provider != "ollama")
+            and client.is_closed
+        ):
+            problems.append(
+                "%s address %s retries %s own client %s"
+                % (provider, kwargs.get("base_url"), kwargs.get("max_retries"), client is not None)
+            )
+    return _summary(problems, "three fixed addresses, no retry, no redirect, client closed")
+
+
+def _failed_once(live, session, error):
+    records = read_request_file(session)
+    return (
+        _stopped(error, "The request did not get an answer: the request failed. It used one of your attempts.")
+        and _idle(live)
+        and [item.get("outcome") for item in records] == ["error"]
+    )
+
+
+def fix_redirect():
+    import httpx2
+
+    target = _Listener()
+    first = _Listener(redirect=target.url + "/chat/completions")
+    problems = []
+    try:
+        live, _setup, session = _fresh()
+        _stand_in(live, first.url, ("yes", "yes"))
+        error = _ask_once(live)
+        if target.hits or len(first.hits) != 1 or not _failed_once(live, session, error):
+            problems.append("stand-in: second server requests %s" % len(target.hits))
+        again = _ask_once(live)
+        if not _stopped(again, "No model is connected") or len(first.hits) != 1:
+            problems.append("stand-in: a request was sent again")
+    finally:
+        first.close()
+        target.close()
+    for provider, address in _FIXED.items():
+        urls = []
+
+        def answer(transport, request, urls=urls):
+            urls.append(str(request.url))
+            if len(urls) == 1:
+                headers = {"Location": "https://elsewhere.invalid/v1/chat/completions"}
+                return httpx2.Response(307, headers=headers, request=request)
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "ok"}}]}, request=request)
+
+        live, _setup, session = _fresh()
+        with _reader_types():
+            live.connect_model(provider)
+            with _swap(httpx2.HTTPTransport, "handle_request", answer):
+                error = _ask_once(live)
+        expected = [address.rstrip("/") + "/chat/completions"]
+        if urls != expected or not _failed_once(live, session, error):
+            problems.append(provider + " destinations " + str(urls))
+    return _summary(problems, "one request each, counted as failed, connection ended")
+
+
+def fix_dotenv():
+    live, _setup, _session = _fresh()
+    folder = tempfile.mkdtemp(prefix="part6-dotenv-")
+    project = ROOT / ".source" / "rag-in-practice-samples" / "part5"
+    shutil.copy(project / "generation.py", folder)
+    Path(folder, ".env").write_text(
+        "OPENAI_BASE_URL=https://dotenv.invalid/v1\nPART6_DOTENV_PROBE=loaded\n", encoding="utf-8"
+    )
+    saved = sys.modules.pop("generation", None)
+    sys.path.insert(0, folder)
+    problems = []
+    try:
+        for previous in (None, "0"):
+            sys.modules.pop("generation", None)
+            with _env(PYTHON_DOTENV_DISABLED=previous, PART6_DOTENV_PROBE=None):
+                module = live._import_generation()
+                if Path(module.__file__).resolve().parent != Path(folder).resolve():
+                    problems.append("fixture module was not imported")
+                if os.environ.get("PART6_DOTENV_PROBE") is not None:
+                    problems.append(".env was loaded")
+                if os.environ.get("PYTHON_DOTENV_DISABLED") != previous:
+                    problems.append("earlier value not restored " + repr(previous))
+    finally:
+        sys.path.remove(folder)
+        sys.modules.pop("generation", None)
+        if saved is not None:
+            sys.modules["generation"] = saved
+        shutil.rmtree(folder, ignore_errors=True)
+    return _summary(problems, ".env not loaded; earlier value and absence restored")
+
+
+def fix_hidden_consent():
+    import io
+    import warnings
+
+    refusals = (
+        ("echo warning", _echoing),
+        ("end of input", _raising(EOFError)),
+        ("input error", _raising(OSError)),
+        ("interrupt", _raising(KeyboardInterrupt)),
+        ("blank", lambda label: ""),
+        ("y", lambda label: "y"),
+        ("no", lambda label: "no"),
+    )
+    stand = _Listener()
+    problems = []
+    try:
+        for name, reply in refusals:
+            live, _setup, session = _fresh()
+            _stand_in(live, stand.url, None)
+            keyboard = io.StringIO("yes\n")
+            filters = list(warnings.filters)
+            with _swap(sys, "stdin", keyboard), _typed(reply):
+                error = _ask_once(live)
+                send_ok = (
+                    _stopped(error, CANCELED_REQUEST)
+                    and not stand.hits
+                    and not read_request_file(session)
+                    and keyboard.tell() == 0
+                )
+                error = _raised(live.connect_model)
+                connect_ok = _stopped(error, "Canceled.") and _idle(live) and keyboard.tell() == 0
+            if not send_ok:
+                problems.append(name + " did not cancel the request")
+            if not connect_ok:
+                problems.append(name + " did not cancel the connection")
+            if warnings.filters != filters:
+                problems.append(name + " left the warning filters changed")
+            stand.hits.clear()
+        live, _setup, _session = _fresh()
+        _stand_in(live, stand.url, None)
+        with _typed(lambda label: "  YeS "):
+            error = _ask_once(live)
+        if error is not None or len(stand.hits) != 1:
+            problems.append("a trimmed mixed-case yes did not send once")
+    finally:
+        stand.close()
+    return _summary(problems, "only yes authorizes; echo fallback is never read")
+
+
+def fix_hidden_key():
+    import io
+    import warnings
+
+    refusals = (
+        ("echo warning", _echoing),
+        ("end of input", _raising(EOFError)),
+        ("input error", _raising(OSError)),
+        ("interrupt", _raising(KeyboardInterrupt)),
+        ("blank", lambda label: "   "),
+    )
+    problems = []
+    for name, entry in refusals:
+        live, _setup, session = _fresh()
+        with _reader_types():
+            live.connect_model()
+        keyboard = io.StringIO("echoed-fixture-key\n")
+        filters = list(warnings.filters)
+
+        def reply(label, entry=entry):
+            return entry(label) if label == _KEY_LABEL else "yes"
+
+        with _swap(sys, "stdin", keyboard), _typed(reply):
+            error = _raised(live.connect_model)
+        if not (
+            _stopped(error, "No key was entered.")
+            and _idle(live)
+            and keyboard.tell() == 0
+            and warnings.filters == filters
+            and not read_request_file(session)
+        ):
+            problems.append(name + " gave " + type(error).__name__ + ", connected " + str(bool(live._PROVIDER)))
+    return _summary(problems, "unavailable key entry stops with no connection and no attempt")
+
+
+def fix_connect_failure():
+    key = "reader-fixture-key-77"
+    problems = []
+    for name, kind in (("log", OSError), ("display", KeyboardInterrupt), ("count", RuntimeError)):
+        live, setup, _session = _fresh()
+        real_log, real_show, real_count = live.log_event, live.show_plain, live.settle_unknown
+        counts = []
+
+        def log(event, **fields):
+            if event == "connect":
+                raise OSError()
+            return real_log(event, **fields)
+
+        def show(text):
+            if str(text).startswith("Key found"):
+                raise KeyboardInterrupt()
+            real_show(text)
+
+        def count():
+            counts.append(True)
+            if len(counts) == 2:
+                raise RuntimeError()
+            return real_count()
+
+        target, fault = {"log": ("log_event", log), "display": ("show_plain", show), "count": ("settle_unknown", count)}[name]
+        with _reader_types(key):
+            with _swap(live, target, fault):
+                error = _raised(live.connect_model)
+            left = not _idle(live)
+            masked = key not in setup.scrub("x " + key)
+            again = _raised(live.connect_model)
+        if type(error) is not kind or left or not masked or again is not None or live._PROVIDER != "gemini":
+            problems.append("%s failure: raised %s, still connected %s" % (name, type(error).__name__, left))
+    return _summary(problems, "failure propagates, no active key, key stays masked, reconnect works")
+
+
+def fix_record_failure():
+    from fake_provider import StandIn
+
+    problems = []
+    cases = (("log", OSError), ("log", KeyboardInterrupt), ("write", OSError))
+    for name, kind in cases:
+        stand = StandIn(["401"]).start()
+        try:
+            live, setup, session = _fresh()
+            _stand_in(live, stand.url)
+            real_log, real_write = live.log_event, live.write_requests
+            writes = []
+
+            def log(event, kind=kind, **fields):
+                if event == "request":
+                    raise kind()
+                return real_log(event, **fields)
+
+            def write(records, kind=kind):
+                writes.append(True)
+                if len(writes) == 2:
+                    raise kind()
+                real_write(records)
+
+            target, fault = ("log_event", log) if name == "log" else ("write_requests", write)
+            with _swap(live, target, fault):
+                error = _ask_once(live)
+            attempts = len(read_request_file(session))
+            if not (
+                type(error) is kind
+                and error.__context__ is None
+                and _idle(live)
+                and attempts == 1
+                and FAKE_KEY not in setup.scrub(FAKE_KEY)
+            ):
+                problems.append(
+                    "%s %s: raised %s, still connected %s, attempts %s"
+                    % (name, kind.__name__, type(error).__name__, not _idle(live), attempts)
+                )
+        finally:
+            stand.close()
+    return _summary(problems, "recording failure propagates, connection ended, attempt counted")
+
+
+def fix_setup_resets():
+    key = "reader-fixture-key-88"
+    problems = []
+    for clear_fetch in (True, False):
+        live, setup, _session = _fresh()
+        with _reader_types(key):
+            live.connect_model()
+        setup.reset_for_new_setup(clear_fetch=clear_fetch)
+        if not _idle(live) or key in setup.scrub(key):
+            problems.append("reset with clear_fetch " + str(clear_fetch))
+        setup.mark_for_tests(fetched=True, ready=True)
+    return _summary(problems, "both resets end the connection and keep masking")
+
+
+def fix_masking():
+    """In a child process with a time limit, so a loop that never ends is a failure."""
+    script = textwrap.dedent(
+        """
+        import guided.live as live
+        import guided.setup as setup
+
+        def only(keys, text, expected):
+            live._MASKS.clear()
+            for key in keys:
+                live._remember_mask(key)
+            shown = live.mask_secrets(text)
+            print(("ok " if shown == expected else "BAD ") + "%s %r" % (keys, shown), flush=True)
+
+        mark = "[redacted]"
+        only(["redacted"], "a redacted b redacted", "a " + mark + " b " + mark)
+        only([mark], "x" + mark + "y", "x" + mark + "y")
+        only(["dact"], "dactdact", mark + mark)
+        only(["[red"], "[red [red", mark + " " + mark)
+        old, new = "old-fixture-key-aa", "new-fixture-key-bb"
+        only([old, new, "acte"], old + " " + new + " acte " + old, " ".join([mark] * 4))
+        only(["fixture-abc", "fixture-abcdef"], "fixture-abcdef fixture-abc", mark + " " + mark)
+        live._MASKS.clear()
+        live._KEY = "redacted"
+        live._remember_mask(live._KEY)
+        shown = setup.scrub("key redacted")
+        print(("ok " if "key " in shown and shown.count("redacted") == 1 else "BAD ") + repr(shown))
+        plain = repr(live._MASKS)
+        print("BAD plaintext" if "redacted" in plain else "ok fingerprints only")
+        """
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=30
+        )
+    except subprocess.TimeoutExpired as exc:
+        done = exc.stdout or b""
+        done = done.decode("utf-8", "replace") if isinstance(done, bytes) else done
+        return False, "did not finish in 30 seconds; cases finished: " + str(done.count("\n"))
+    lines = result.stdout.splitlines()
+    bad = [line for line in lines if not line.startswith("ok ")]
+    ok = result.returncode == 0 and len(lines) == 8 and not bad
+    return ok, "8 masking cases" if ok else "; ".join(bad) + result.stderr[-300:]
+
+
+_OUTSIDE = []
+
+
+@contextlib.contextmanager
+def _loopback_only():
+    """Refuse and note any request that would leave this computer. No proxy either."""
+    import httpx2
+
+    real = httpx2.HTTPTransport.handle_request
+
+    def guard(transport, request):
+        if request.url.host not in ("127.0.0.1", "localhost"):
+            _OUTSIDE.append(str(request.url))
+            raise httpx2.ConnectError("outside this computer", request=request)
+        return real(transport, request)
+
+    proxies = {name: None for name in list(os.environ) if name.upper().endswith("_PROXY")}
+    with _env(**proxies), _swap(httpx2.HTTPTransport, "handle_request", guard):
+        yield
+
+
+def check_corrections():
+    import guided.live as live
+
+    checks = (
+        ("R2T1", "stand-in takes only a local address; a refusal changes nothing", fix_route),
+        ("R2T2", "a changed stand-in at send time sends nothing", fix_send_state),
+        ("R2T3", "a change of mode, address or key ends the connection", fix_switches),
+        ("R2T4", "a stand-in gets no reader secret in simulated colab", fix_colab),
+        ("R2T5", "client environment settings are not sent", fix_environment_headers),
+        ("R2T6", "a proxy setting does not carry a stand-in request", fix_proxy),
+        ("R2C1", "one yes covers one provider, model and connection", fix_consent),
+        ("R2C2", "live requests use the fixed address with no retry or redirect", fix_live_address),
+        ("R2C3", "a redirect is a failed attempt and reaches no second address", fix_redirect),
+        ("R2C4", "project import leaves .env and its setting alone", fix_dotenv),
+        ("R2H1", "consent needs hidden input and a typed yes", fix_hidden_consent),
+        ("R2H2", "key entry needs hidden input", fix_hidden_key),
+        ("R2F1", "a failed connection leaves no active key", fix_connect_failure),
+        ("R2F2", "a failed failure record ends the connection", fix_record_failure),
+        ("R2F3", "both setup resets end the connection", fix_setup_resets),
+        ("R2F4", "an interrupted or unsaved answer keeps the connection", fix_interrupted_send),
+        ("R2M1", "key masking finishes and covers old and active keys", fix_masking),
+    )
+    with _loopback_only(), _typed(_raising(EOFError)):
+        for number, name, check in checks:
+            try:
+                result = check()
+            except BaseException as exc:
+                result = (False, type(exc).__name__ + " " + str(exc)[:300])
+            _record_pair(number, name, result)
+            live.clear_test_route()
+            live.end_connection()
 
 
 if __name__ == "__main__":

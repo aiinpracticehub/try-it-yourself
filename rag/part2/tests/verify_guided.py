@@ -8,6 +8,7 @@ From rag/part2, in the virtual environment:
 
 import argparse
 import base64
+import contextlib
 import getpass
 import hashlib
 import importlib
@@ -20,8 +21,10 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import types
+import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -555,6 +558,7 @@ def main():
     _record_pair("E400", "Gemini HTTP 400 is a generic problem", check_e400())
     _record_pair("placeholders", "no author-run or helpers placeholder", check_placeholders())
     check_phase2()
+    check_corrections()
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -827,8 +831,7 @@ def check_credentials():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live.route_for_tests(r'%s', 'fixture-key-' + '9f3c', ['yes'] * 8)\n"
-            "live._PROVIDER = 'gemini'\n"
-            "live._KEY = 'fixture-key-' + '9f3c'\n"
+            "live._open_connection('gemini', 'fixture-key-' + '9f3c')\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
             "live.ask('question alone', messages, 'because', _timeout=5)\n"
             % (source, stand.url)
@@ -874,8 +877,7 @@ def _arm(session, url):
     live.clear_test_route()
     if url:
         live.route_for_tests(url, FAKE_KEY, ["yes"] * 20)
-    live._PROVIDER = "gemini"
-    live._KEY = FAKE_KEY
+    live._open_connection("gemini", FAKE_KEY)
     return live, setup
 
 
@@ -1084,8 +1086,7 @@ def _arm(session, url):
     live.clear_test_route()
     if url:
         live.route_for_tests(url, FAKE_KEY, ["yes"] * 20)
-    live._PROVIDER = "gemini"
-    live._KEY = FAKE_KEY
+    live._open_connection("gemini", FAKE_KEY)
     return live, setup
 
 
@@ -2576,8 +2577,7 @@ def check_q8():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live.route_for_tests(r'%s', 'fixture-key-9f3c', [])\n"
-            "live._PROVIDER = 'gemini'\n"
-            "live._KEY = 'fixture-key-9f3c'\n" % (session, stand.url, source, stand.url)
+            "live._open_connection('gemini', 'fixture-key-9f3c')\n" % (session, stand.url, source, stand.url)
         ),
         new_code(
             "messages = [\n"
@@ -2701,8 +2701,7 @@ def _kernel_confirm(typed):
             "setup.reset_kernel_for_tests()",
             "setup.mark_for_tests(fetched=True, ready=True)",
             "live.route_for_tests(%r, %r, None)" % (stand.url, FAKE_KEY),
-            "live._PROVIDER = 'gemini'",
-            "live._KEY = %r" % FAKE_KEY,
+            "live._open_connection('gemini', %r)" % FAKE_KEY,
             "messages = [",
             "    {'role': 'system', 'content': %r}," % INSTRUCTION,
             "    {'role': 'user', 'content': 'question alone prompt'},",
@@ -4362,8 +4361,7 @@ def check_e400():
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
             "live.route_for_tests(r'%s', 'fixture-key-' + '9f3c', ['yes'] * 8)\n"
-            "live._PROVIDER = 'gemini'\n"
-            "live._KEY = 'fixture-key-' + '9f3c'\n"
+            "live._open_connection('gemini', 'fixture-key-' + '9f3c')\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'How long do I have to return my WH-1000?'}]\n"
             "live.ask('question alone', messages, 'because', _timeout=5)\n"
             % (source, stand.url)
@@ -4631,8 +4629,7 @@ def check_phase2():
 
         setup.begin_part0()
         setup.mark_for_tests(fetched=False, ready=False)
-        live._PROVIDER = "gemini"
-        live._KEY = FAKE_KEY
+        live._open_connection("gemini", FAKE_KEY)
         blocked = _caught(live, "question alone", _messages("after failed setup"))
         setup_ok = len(stand.requests) == 0 and "Part 0 is not finished" in blocked
         record("P2B3", "failed setup blocks a later send", setup_ok, blocked[-200:])
@@ -4669,8 +4666,7 @@ def check_phase2():
                 raise RuntimeError("mock send")
 
         live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
-        live._PROVIDER = "openai"
-        live._KEY = FAKE_KEY
+        live._open_connection("openai", FAKE_KEY)
         import openai
 
         real_openai = openai.OpenAI
@@ -4706,8 +4702,7 @@ def check_phase2():
         record("P2H2", "test route stays loopback and dotenv switch is restored", url_ok, str(captured.get("base_url")))
 
         live.clear_test_route()
-        live._PROVIDER = "openai"
-        live._KEY = FAKE_KEY
+        live._open_connection("openai", FAKE_KEY)
         captured.clear()
         openai.OpenAI = FakeClient
         try:
@@ -4799,6 +4794,692 @@ def check_phase2():
         live._local_secret = real_local
         live.clear_test_route()
         stand.close()
+
+
+# RRC-001 corrections. In this process, with invented keys, mocks and loopback
+# servers only. The connections are made with connect_model, as a reader does.
+CR_READER = "reader-invented-key-51d2"
+CR_ENV = "env-invented-key-77aa"
+CR_FOREIGN = "https://example.invalid/v1"
+CR_LIVE = {
+    "openai": "https://api.openai.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "ollama": "http://localhost:11434/v1",
+}
+
+
+class _Catcher:
+    """A loopback server that keeps each request whole and can redirect."""
+
+    def __init__(self, status=200, location=""):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8", "replace")
+                headers = {key.lower(): value for key, value in self.headers.items()}
+                seen.append({"path": self.path, "headers": headers, "body": body})
+                data = b""
+                if status == 200:
+                    data = b'{"choices":[{"message":{"content":"caught"}}]}'
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST
+
+            def log_message(self, fmt, *args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:" + str(self.server.server_address[1]) + "/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@contextlib.contextmanager
+def _cr_env(values):
+    """Set or, for None, remove variables. The earlier environment comes back."""
+    saved = dict(os.environ)
+    for name, value in values.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+@contextlib.contextmanager
+def _cr_swap(owner, name, value):
+    real = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, real)
+
+
+def _cr_typed(reply):
+    """Real hidden input, replaced. reply(label) returns the text or raises."""
+    return _cr_swap(getpass, "getpass", lambda prompt="", *args, **kwargs: reply(str(prompt)))
+
+
+def _cr_reader(label):
+    return CR_READER if "API key" in label else "yes"
+
+
+@contextlib.contextmanager
+def _cr_client(error=None):
+    """A fake SDK client. Yields one dictionary of arguments for each client made."""
+    import openai
+
+    calls = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+            self.chat = self
+            self.completions = self
+
+        def create(self, **kwargs):
+            calls[-1]["model"] = kwargs.get("model")
+            if error is not None:
+                raise error
+            message = types.SimpleNamespace(content="faked")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+    with _cr_swap(openai, "OpenAI", Client):
+        yield calls
+
+
+@contextlib.contextmanager
+def _cr_wire(status, location):
+    """A mock transport under the real SDK client. No request leaves the process."""
+    import httpx2
+
+    seen = []
+
+    def handle(transport, request):
+        seen.append(str(request.url))
+        return httpx2.Response(status, headers={"location": location})
+
+    with _cr_swap(httpx2.HTTPTransport, "handle_request", handle):
+        yield seen
+
+
+def _cr_reset():
+    import guided.live as live
+    import guided.setup as setup
+
+    session = tempfile.mkdtemp(prefix="part2-cr-")
+    os.environ["PART2_GUIDED_SESSION_DIR"] = session
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    live.clear_test_route()
+    live.end_connection()
+    return live, setup, session
+
+
+def _cr_stop(action):
+    from guided.setup import GuidedStop
+
+    try:
+        action()
+    except GuidedStop as exc:
+        return str(exc)
+    return ""
+
+
+def _cr_ask(live, text="one request"):
+    return _cr_stop(lambda: live.ask("question alone", _messages(text), "because", _timeout=5))
+
+
+def _cr_test_connection(live, url, provider="gemini"):
+    live.route_for_tests(url, FAKE_KEY, ["yes"] * 8)
+    live.connect_model(provider)
+
+
+def _cr_live_connection(live, provider="gemini"):
+    live.clear_test_route()
+    with _cr_typed(_cr_reader):
+        live.connect_model(provider)
+
+
+def _cr_addresses():
+    live, _setup, _session = _cr_reset()
+    accepted = (
+        "http://127.0.0.1:9/v1",
+        "http://localhost",
+        "HTTPS://LocalHost:65535/v1/",
+        "  http://127.0.0.1:1/a-b_c.d~e/v1  ",
+    )
+    refused = (
+        "http://user@127.0.0.1:9/v1",
+        "http://user:word@localhost/v1",
+        "http://127.0.0.1:9@example.invalid/v1",
+        "http://example.invalid\\@127.0.0.1:9/v1",
+        "http://127.0.0.1:9\\@example.invalid/v1",
+        "http://127.0.0.1:0/v1",
+        "http://127.0.0.1:65536/v1",
+        "http://127.0.0.1:/v1",
+        "http://localhost:port/v1",
+        "http://127.0.0.1:9/v1?next=x",
+        "http://127.0.0.1:9/v1#x",
+        "http://127.0.0.1:9/v 1",
+        "http://127.0.0.1:9/v\t1",
+        "http://localhost.example.invalid/v1",
+        "http://127.0.0.1.example.invalid/v1",
+        "http://127.0.0.2/v1",
+        "http://0.0.0.0:9/v1",
+        "http://[::1]:9/v1",
+        "https://example.invalid/v1",
+        "ftp://127.0.0.1/v1",
+        "127.0.0.1:9/v1",
+        "",
+        None,
+    )
+    wrong = []
+    for url in accepted:
+        try:
+            live.route_for_tests(url, FAKE_KEY, [])
+        except ValueError:
+            wrong.append("refused " + repr(url))
+    live.clear_test_route()
+    others = [(url, FAKE_KEY, []) for url in refused]
+    others += [(accepted[0], "abc", []), (accepted[0], "", [])]
+    others += [(accepted[0], FAKE_KEY, "yes"), (accepted[0], FAKE_KEY, {"yes": 1})]
+    for arguments in others:
+        try:
+            live.route_for_tests(*arguments)
+        except ValueError:
+            pass
+        else:
+            wrong.append("accepted " + repr(arguments[0]) + " " + repr(arguments[2]))
+        live.clear_test_route()
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_refused_keeps_state():
+    live, _setup, session = _cr_reset()
+    with _Catcher() as stand:
+        _cr_test_connection(live, stand.url)
+        before = json.dumps(live._TEST, sort_keys=True)
+        for arguments in ((CR_FOREIGN, FAKE_KEY, []), (stand.url, "abc", []), (stand.url, FAKE_KEY, "no")):
+            try:
+                live.route_for_tests(*arguments)
+            except ValueError:
+                pass
+        same = json.dumps(live._TEST, sort_keys=True) == before
+        connected = live.current_secret() == FAKE_KEY
+        _cr_ask(live)
+        sent = len(stand.requests)
+    ok = same and connected and sent == 1
+    return ok, "route same %s, connected %s, sent %d" % (same, connected, sent)
+
+
+def _cr_invalid_at_send():
+    wrong = []
+    for field, value in (("url", CR_FOREIGN), ("url", "http://127.0.0.1:9/other"), ("key", "another-invented-key")):
+        live, _setup, session = _cr_reset()
+        _cr_test_connection(live, "http://127.0.0.1:9/v1")
+        live._TEST[field] = value
+        with _cr_client() as calls:
+            text = _cr_ask(live)
+        used = len(read_request_file(session))
+        if calls or used or live.current_secret() or "No model is connected" not in text:
+            wrong.append("%s=%s clients %d attempts %d" % (field, value, len(calls), used))
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_mode_switch():
+    wrong = []
+
+    def dropped(name, live, session):
+        with _cr_typed(_cr_reader), _cr_client() as calls:
+            text = _cr_ask(live)
+        used = len(read_request_file(session))
+        if calls or used or live.current_secret() or "No model is connected" not in text:
+            wrong.append("%s: clients %d attempts %d" % (name, len(calls), used))
+
+    live, _setup, session = _cr_reset()
+    _cr_live_connection(live)
+    live.route_for_tests("http://127.0.0.1:9/v1", FAKE_KEY, ["yes"] * 4)
+    dropped("live then test", live, session)
+    changes = (
+        ("test then live", lambda: live.clear_test_route()),
+        ("other address", lambda: live.route_for_tests("http://127.0.0.1:10/v1", FAKE_KEY, ["yes"])),
+        ("other key", lambda: live.route_for_tests("http://127.0.0.1:9/v1", "another-invented-key", ["yes"])),
+    )
+    for name, change in changes:
+        live, _setup, session = _cr_reset()
+        _cr_test_connection(live, "http://127.0.0.1:9/v1")
+        change()
+        dropped(name, live, session)
+    live, _setup, session = _cr_reset()
+    with _Catcher() as stand:
+        _cr_test_connection(live, stand.url)
+        live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+        _cr_ask(live)
+        if len(stand.requests) != 1:
+            wrong.append("same route did not keep the test connection")
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_reader_secrets():
+    """Simulated Colab, reader and environment secrets, and a proxy setting."""
+    lookups = []
+    prompts = []
+    google = types.ModuleType("google")
+    colab = types.ModuleType("google.colab")
+    userdata = types.ModuleType("google.colab.userdata")
+    userdata.get = lambda name: lookups.append(name) or CR_READER
+    google.colab = colab
+    colab.userdata = userdata
+    fakes = {"google": google, "google.colab": colab, "google.colab.userdata": userdata}
+    saved = {name: sys.modules.get(name) for name in fakes}
+
+    def typed(label):
+        prompts.append(label)
+        return _cr_reader(label)
+
+    try:
+        sys.modules.update(fakes)
+        with _Catcher() as stand, _Catcher() as proxy:
+            environment = {
+                "OPENAI_API_KEY": CR_ENV,
+                "GEMINI_API_KEY": CR_ENV,
+                "OPENAI_ORG_ID": "org-" + CR_ENV,
+                "OPENAI_PROJECT_ID": "proj-" + CR_ENV,
+                "HTTP_PROXY": proxy.url[:-3],
+                "NO_PROXY": None,
+            }
+            # Set after the first request: it would replace the Authorization header.
+            headers = "Authorization: Bearer " + CR_ENV + "\nX-Reader: " + CR_ENV
+            with _cr_env(environment), _cr_typed(typed):
+                live, _setup, session = _cr_reset()
+                live.connect_model("gemini")
+                live.route_for_tests(stand.url, FAKE_KEY, ["yes"] * 8)
+                stale = _cr_ask(live)
+                early = len(stand.requests) + len(proxy.requests)
+                prompts.clear()
+                lookups.clear()
+                os.environ["OPENAI_CUSTOM_HEADERS"] = headers
+                live.connect_model("gemini")
+                _cr_ask(live, "second request")
+                environment["OPENAI_CUSTOM_HEADERS"] = headers
+                restored = all(os.environ.get(k) == v for k, v in environment.items())
+            caught = list(stand.requests)
+            proxied = list(proxy.requests)
+            through_proxy = len(proxied)
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+    received = json.dumps(caught + proxied)
+    ok = (
+        "No model is connected" in stale
+        and early == 0
+        and len(caught) == 1
+        and through_proxy == 0
+        and "x-reader" not in received
+        and not lookups
+        and not prompts
+        and restored
+        and CR_READER not in received
+        and CR_ENV not in received
+        and caught[0]["headers"].get("authorization") == "Bearer " + FAKE_KEY
+    )
+    return ok, "sent before reconnect %d, stand %d, proxy %d, secrets read %d, reader key %s, env value %s" % (
+        early,
+        len(caught),
+        through_proxy,
+        len(lookups),
+        CR_READER in received,
+        CR_ENV in received,
+    )
+
+
+def _cr_one_consent():
+    wrong = []
+    with _Catcher() as stand, _Catcher() as other, _cr_env({"GEMINI_MODEL": None, "OPENAI_MODEL": None}):
+        for change in ("none", "model", "new connection", "provider", "address"):
+            live, _setup, session = _cr_reset()
+            live.route_for_tests(stand.url, FAKE_KEY, None)
+            with _cr_typed(lambda label: "yes"):
+                live.connect_model("gemini")
+            asked = []
+            shown = []
+
+            def during(label):
+                if asked:
+                    return "yes"
+                asked.append(label)
+                if change == "model":
+                    os.environ["GEMINI_MODEL"] = "changed-model"
+                elif change == "new connection":
+                    live.connect_model("gemini")
+                elif change == "provider":
+                    live.connect_model("openai")
+                elif change == "address":
+                    live.route_for_tests(other.url, FAKE_KEY, None)
+                return "yes"
+
+            before = len(stand.requests) + len(other.requests)
+            with _cr_typed(during), _cr_swap(live, "show_plain", shown.append):
+                text = _cr_ask(live)
+            os.environ.pop("GEMINI_MODEL", None)
+            sent = len(stand.requests) + len(other.requests) - before
+            used = len(read_request_file(session))
+            if change == "none":
+                body = json.loads(stand.requests[-1]["body"]) if sent == 1 else {}
+                named = "model " + str(body.get("model")) + "?"
+                if sent != 1 or not any(named in line for line in shown):
+                    wrong.append("control: sent %d" % sent)
+            elif sent or used or live.current_secret() or "No model is connected" not in text:
+                wrong.append("%s: sent %d attempts %d" % (change, sent, used))
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_redirect_loopback():
+    wrong = []
+    for status in (301, 302, 303, 307, 308):
+        with _Catcher() as second, _Catcher(status, second.url + "/chat/completions") as first:
+            live, _setup, session = _cr_reset()
+            _cr_test_connection(live, first.url)
+            text = _cr_ask(live)
+            outcomes = [item.get("outcome") for item in read_request_file(session)]
+            ok = (
+                len(first.requests) == 1
+                and not second.requests
+                and outcomes == ["error"]
+                and not live.current_secret()
+                and "The request did not get an answer: the request failed" in text
+            )
+            if not ok:
+                wrong.append("%d: first %d second %d %s" % (status, len(first.requests), len(second.requests), outcomes))
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_redirect_live():
+    wrong = []
+    with _cr_env({"HTTP_PROXY": None, "HTTPS_PROXY": None, "ALL_PROXY": None}):
+        for provider, base in CR_LIVE.items():
+            live, _setup, session = _cr_reset()
+            _cr_live_connection(live, provider)
+            with _cr_typed(_cr_reader), _cr_wire(307, CR_FOREIGN + "/chat/completions") as seen:
+                text = _cr_ask(live)
+            expected = [base.rstrip("/") + "/chat/completions"]
+            outcomes = [item.get("outcome") for item in read_request_file(session)]
+            ok = (
+                seen == expected
+                and outcomes == ["error"]
+                and not live.current_secret()
+                and "The request did not get an answer" in text
+            )
+            if not ok:
+                wrong.append(provider + " " + " then ".join(seen))
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_live_addresses():
+    """Every provider, with OPENAI_BASE_URL and a disposable .env that disagree."""
+    fixture = Path(tempfile.mkdtemp(prefix="part2-cr-env-"))
+    project = ROOT / ".source" / "rag-in-practice-samples" / "part5"
+    shutil.copyfile(project / "generation.py", fixture / "generation.py")
+    lines = ["OPENAI_BASE_URL=" + CR_FOREIGN]
+    lines += [name + "_MODEL=from-dotenv" for name in ("OPENAI", "GEMINI", "OLLAMA")]
+    (fixture / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    saved_module = sys.modules.pop("generation", None)
+    saved_path = list(sys.path)
+    wrong = []
+    try:
+        clean = {"OPENAI_MODEL": None, "GEMINI_MODEL": None, "OLLAMA_MODEL": None}
+        with _cr_env(dict(clean, OPENAI_BASE_URL=CR_FOREIGN)):
+            for prior in (None, "0"):
+                for provider, base in CR_LIVE.items():
+                    with _cr_env({"PYTHON_DOTENV_DISABLED": prior}):
+                        live, _setup, _session = _cr_reset()
+                        sys.path.insert(0, str(fixture))
+                        sys.modules.pop("generation", None)
+                        _cr_live_connection(live, provider)
+                        with _cr_typed(_cr_reader), _cr_client() as calls:
+                            _cr_ask(live)
+                        loaded = Path(sys.modules["generation"].__file__).parent
+                        call = calls[0] if calls else {}
+                        http = call.get("http_client")
+                        ok = (
+                            len(calls) == 1
+                            and loaded.resolve() == fixture.resolve()
+                            and call.get("base_url") == base
+                            and call.get("api_key") == ("ollama" if provider == "ollama" else CR_READER)
+                            and call.get("max_retries") == 0
+                            and http is not None
+                            and http.follow_redirects is False
+                            # Ollama stays on this computer: no proxy setting applies.
+                            and http.trust_env is (provider != "ollama")
+                            and call.get("model") != "from-dotenv"
+                            and os.environ.get("PYTHON_DOTENV_DISABLED") == prior
+                            and not any(os.environ.get(name) for name in clean)
+                        )
+                        if not ok:
+                            wrong.append(
+                                "%s prior %s base %s redirects %s"
+                                % (provider, prior, call.get("base_url"), getattr(http, "follow_redirects", "default"))
+                            )
+    finally:
+        sys.path[:] = saved_path
+        sys.modules.pop("generation", None)
+        if saved_module is not None:
+            sys.modules["generation"] = saved_module
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_hidden_confirmation():
+    live, _setup, _session = _cr_reset()
+    echoed = []
+
+    def visible(label):
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+        echoed.append(label)
+        return "yes"
+
+    def raising(kind):
+        def reply(label):
+            raise kind()
+
+        return reply
+
+    cases = [("echo warning", visible, False), ("mixed case", lambda label: "  YeS ", True)]
+    cases += [(repr(text), lambda label, text=text: text, False) for text in ("", "y", "no", "yes please")]
+    cases += [(kind.__name__, raising(kind), False) for kind in (EOFError, OSError, KeyboardInterrupt)]
+    wrong = []
+    before = list(warnings.filters)
+    for name, reply, expected in cases:
+        with _cr_typed(reply), _cr_swap(live, "show_plain", lambda text: None):
+            try:
+                got = live.confirm("question", "instruction")
+            except (Exception, KeyboardInterrupt) as exc:
+                got = "raised " + type(exc).__name__
+        if got is not expected:
+            wrong.append(name + " gave " + str(got))
+    if echoed:
+        wrong.append("visible input was read")
+    if list(warnings.filters) != before:
+        wrong.append("warning filters changed")
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_hidden_key():
+    echoed = []
+
+    def visible(label):
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+        echoed.append(label)
+        return CR_READER
+
+    def raising(kind):
+        def reply(label):
+            raise kind()
+
+        return reply
+
+    cases = [("echo warning", visible), ("blank", lambda label: "   ")]
+    cases += [(kind.__name__, raising(kind)) for kind in (EOFError, OSError, KeyboardInterrupt)]
+    wrong = []
+    for name, entry in cases:
+        live, _setup, session = _cr_reset()
+        _cr_live_connection(live)
+        with _cr_typed(lambda label: entry(label) if "API key" in label else "yes"):
+            try:
+                text = _cr_stop(lambda: live.connect_model("gemini"))
+            except (Exception, KeyboardInterrupt) as exc:
+                text = "raised " + type(exc).__name__
+        if "No key was entered" not in text or live.current_secret() or read_request_file(session):
+            wrong.append(name + ": " + (text[:60] or "connected"))
+    if echoed:
+        wrong.append("visible input was read")
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_connect_cleanup():
+    def failing(kind, needle, real):
+        def call(*args, **kwargs):
+            if needle in str(args[0]):
+                raise kind("planted")
+            return real(*args, **kwargs)
+
+        return call
+
+    wrong = []
+    for name, needle in (("log_event", "connect"), ("show_plain", "Nothing has been sent yet")):
+        for kind in (RuntimeError, KeyboardInterrupt):
+            live, setup, _session = _cr_reset()
+            planted = failing(kind, needle, getattr(live, name))
+            raised = False
+            with _cr_swap(live, name, planted):
+                try:
+                    _cr_live_connection(live)
+                except kind:
+                    raised = True
+            left = bool(live.current_secret() or live._PROVIDER)
+            masked = setup.scrub("x " + CR_READER + " x") == "x [redacted] x"
+            _cr_live_connection(live)
+            again = live.current_secret() == CR_READER
+            if not raised or left or not masked or not again:
+                wrong.append(
+                    "%s %s: raised %s, left %s, masked %s, reconnect %s"
+                    % (name, kind.__name__, raised, left, masked, again)
+                )
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_failed_record_cleanup():
+    wrong = []
+    for name, kind in (
+        ("write_requests", OSError),
+        ("write_requests", KeyboardInterrupt),
+        ("log_event", OSError),
+        ("log_event", KeyboardInterrupt),
+        ("_attempts_line", KeyboardInterrupt),
+    ):
+        live, _setup, session = _cr_reset()
+        _cr_test_connection(live, "http://127.0.0.1:9/v1")
+        real = getattr(live, name)
+        calls = []
+
+        def planted(*args, **kwargs):
+            # Fail only while the failed request is being recorded.
+            calls.append(1)
+            if name == "write_requests" and len(calls) == 1:
+                return real(*args, **kwargs)
+            if name == "log_event" and args[0] != "request":
+                return real(*args, **kwargs)
+            raise kind("planted")
+
+        with _cr_swap(live, name, planted), _cr_client(error=RuntimeError("fake send")):
+            try:
+                text = _cr_ask(live)
+            except (OSError, KeyboardInterrupt) as exc:
+                # The failure to record surfaces, without the provider error behind it.
+                text = "surfaced" if exc.__context__ is None else "chained"
+        outcomes = [item.get("outcome") for item in read_request_file(session)]
+        reported = text == "surfaced"
+        if not reported or live.current_secret() or live._PROVIDER or len(outcomes) != 1 or "ok" in outcomes:
+            wrong.append("%s %s: connected %s %s" % (name, kind.__name__, bool(live._PROVIDER), outcomes))
+    return not wrong, "; ".join(wrong)
+
+
+def _cr_setup_resets():
+    live, setup, session = _cr_reset()
+    with _Catcher() as stand:
+        _cr_test_connection(live, stand.url)
+        _cr_ask(live, "first")
+        wrong = []
+        for reset in (setup.begin_part0, setup.begin_install):
+            live.connect_model("gemini")
+            reset()
+            if live.current_secret() or live._PROVIDER:
+                wrong.append(reset.__name__ + " kept the connection")
+            setup.mark_for_tests(fetched=True, ready=True)
+        live.connect_model("gemini")
+        _cr_ask(live, "second")
+        used = len(read_request_file(session))
+        if len(stand.requests) != 2 or used != 2:
+            wrong.append("sent %d attempts %d" % (len(stand.requests), used))
+    return not wrong, "; ".join(wrong)
+
+
+def check_corrections():
+    import guided.live as live
+
+    cases = (
+        ("CR1", "only an exact local test address is accepted", _cr_addresses),
+        ("CR2", "a refused test route changes nothing", _cr_refused_keeps_state),
+        ("CR3", "a changed or invalid route at send time sends nothing", _cr_invalid_at_send),
+        ("CR4", "a change of mode, address or key ends the connection", _cr_mode_switch),
+        ("CR5", "no reader or environment secret reaches the stand-in", _cr_reader_secrets),
+        ("CR6", "one yes covers one provider, model and connection", _cr_one_consent),
+        ("CR7", "a redirect is not followed by the stand-in route", _cr_redirect_loopback),
+        ("CR8", "a redirect is not followed by any live route", _cr_redirect_live),
+        ("CR9", "live addresses are fixed and .env stays unread", _cr_live_addresses),
+        ("CR10", "confirmation needs hidden input and a typed yes", _cr_hidden_confirmation),
+        ("CR11", "key entry that cannot be hidden reads nothing", _cr_hidden_key),
+        ("CR12", "a failure while connecting leaves no connection", _cr_connect_cleanup),
+        ("CR13", "a failure while recording leaves no connection", _cr_failed_record_cleanup),
+        ("CR14", "both setup steps end the connection", _cr_setup_resets),
+    )
+    for number, name, case in cases:
+        session = os.environ.get("PART2_GUIDED_SESSION_DIR")
+        try:
+            ok, detail = case()
+        except (Exception, KeyboardInterrupt) as exc:
+            ok, detail = False, type(exc).__name__ + ": " + str(exc)[:400]
+        finally:
+            live.clear_test_route()
+            live.end_connection()
+            if session is not None:
+                os.environ["PART2_GUIDED_SESSION_DIR"] = session
+        record(number, name, ok, "" if ok else detail)
 
 
 if __name__ == "__main__":

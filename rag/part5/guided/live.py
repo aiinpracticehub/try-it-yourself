@@ -4,9 +4,10 @@
 import hashlib
 import json
 import os
+import re
+import warnings
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from guided.setup import (
     GuidedStop,
@@ -34,7 +35,16 @@ _TIMEOUT = 60
 _CONFIRMED = False
 _ENDED_KEYS = []
 _TEST_ROUTE = None
+# Set when a connection is made: live mode, or the test route it belongs to.
+_CONNECTION = None
 _MIXED_NOTE_SHOWN = False
+# The only addresses a test stand-in may have. Matched against the whole address.
+_LOCAL_URL = re.compile(
+    "https?://(?:localhost|127[.]0[.]0[.]1)(?::([0-9]{1,5}))?(?:/[A-Za-z0-9._~/-]*)?",
+    re.ASCII | re.IGNORECASE,
+)
+# SDK settings that add headers from the environment. Only a live OpenAI connection keeps them.
+_SDK_HEADER_ENV = ("OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
 RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
 _INTERRUPTED = (
     "An earlier request for this step was interrupted. Its outcome is unknown, "
@@ -85,39 +95,67 @@ def ended_key_fingerprints():
 
 def end_connection():
     """Drop the active key and provider. Keep only a fingerprint for later masking."""
-    global _KEY, _PROVIDER, _CONFIRMED
+    global _KEY, _PROVIDER, _CONFIRMED, _CONNECTION
     if _KEY:
         _ENDED_KEYS.append((len(_KEY), hashlib.sha256(_KEY.encode("utf-8")).hexdigest()))
     _KEY = ""
     _PROVIDER = ""
     _CONFIRMED = False
+    _CONNECTION = None
+
+
+def _local_url(url):
+    match = _LOCAL_URL.fullmatch(url)
+    if match is None:
+        return False
+    port = match.group(1)
+    return port is None or 1 <= int(port) <= 65535
+
+
+def _connection_record():
+    """What a connection made now belongs to: the test route, or live mode."""
+    if _TEST_ROUTE is None:
+        return {"mode": "live"}
+    return {"mode": "test", "url": _TEST_ROUTE["url"], "key": _TEST_ROUTE["key"]}
+
+
+def _connection_matches_route():
+    if _CONNECTION is None or _CONNECTION != _connection_record():
+        return False
+    if _CONNECTION["mode"] == "live":
+        return True
+    return _local_url(_CONNECTION["url"]) and len(_CONNECTION["key"]) >= 4
 
 
 def route_for_tests(base_url, api_key, answers):
     """Verifier-only stand-in. Loopback URL, invented key, scripted answers.
 
     Never reads environment variables. Never combines with a reader credential.
+    A new or different route ends the current connection.
     """
     global _TEST_ROUTE
     url = str(base_url or "").strip()
     key = str(api_key or "")
-    parsed = urlparse(url)
-    parsed.port  # Raises ValueError when the port is not a number in range.
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"} or host not in {"127.0.0.1", "localhost"}:
+    if not _local_url(url):
         raise ValueError("test route must be a loopback address")
     if len(key) < 4:
         raise ValueError("test key must be an invented fixture")
     # None keeps real hidden input so the stdin confirmation check can still run.
-    if answers is not None and not isinstance(answers, list):
+    if answers is not None and not isinstance(answers, (list, tuple)):
         raise ValueError("test answers must be a list")
-    stored = None if answers is None else list(answers)
+    stored = None if answers is None else [str(answer) for answer in answers]
     _TEST_ROUTE = {"url": url, "key": key, "answers": stored}
+    # Only a test connection for this same address and key is kept.
+    if _CONNECTION != _connection_record():
+        end_connection()
 
 
 def clear_test_route():
     global _TEST_ROUTE
+    if _TEST_ROUTE is None:
+        return
     _TEST_ROUTE = None
+    end_connection()
 
 
 def _next_test_answer():
@@ -131,22 +169,28 @@ def _next_test_answer():
     return answers.pop(0)
 
 
+def _hidden_input(label):
+    """Hidden input only. None means it was canceled or could not be hidden."""
+    import getpass
+
+    with warnings.catch_warnings():
+        # getpass warns before it falls back to visible input. Fail there instead.
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(label)
+        except (KeyboardInterrupt, Exception):
+            return None
+
+
 def confirm(text, instruction):
     """Ask for a hidden yes. Unavailable safe input counts as cancellation."""
     show_plain(text)
     show_plain(instruction)
     show_plain(_HIDDEN_LINE)
-    scripted = _next_test_answer()
-    if scripted is not None:
-        typed = scripted
-    else:
-        try:
-            import getpass
-
-            typed = getpass.getpass(_YES_LABEL)
-        except (KeyboardInterrupt, EOFError, Exception):
-            return False
-    return str(typed).strip().casefold() == "yes"
+    typed = _next_test_answer()
+    if typed is None:
+        typed = _hidden_input(_YES_LABEL)
+    return typed is not None and str(typed).strip().casefold() == "yes"
 
 
 def _provider_label(name):
@@ -176,7 +220,7 @@ def requests_for(name):
 
 
 def connect_model(provider=None):
-    global _KEY, _PROVIDER
+    global _KEY, _PROVIDER, _CONNECTION
     end_connection()
     require_ready()
     generation = _import_generation()
@@ -217,10 +261,13 @@ def connect_model(provider=None):
             + model
             + "? If you type yes, this step gets your API key. It sends no request."
         )
-    if not confirm(
+    connection = _connection_record()
+    agreed = confirm(
         question,
         "Type yes and press Enter to continue. Press Enter alone to cancel. Type only yes here, never an API key.",
-    ):
+    )
+    # A yes does not carry over to a route that changed while it was typed.
+    if not agreed or connection != _connection_record():
         stop(
             "next",
             _CANCELED
@@ -229,8 +276,8 @@ def connect_model(provider=None):
     spec = generation.PROVIDERS[chosen]
     key = ""
     if spec["key_env"]:
-        if _TEST_ROUTE is not None:
-            key = _TEST_ROUTE["key"]
+        if connection["mode"] == "test":
+            key = connection["key"]
         elif in_colab():
             key = _colab_secret(spec["key_env"])
         else:
@@ -240,27 +287,33 @@ def connect_model(provider=None):
                 "next",
                 "No key was entered. Run this cell again to try once more, or go to Part 4. It needs no key. No model is connected now.",
             )
-    _KEY = key
-    _PROVIDER = chosen
-    log_event("connect", provider=chosen, result="ok")
-    if chosen == "ollama":
+    try:
+        _KEY = key
+        _PROVIDER = chosen
+        _CONNECTION = connection
+        log_event("connect", provider=chosen, result="ok")
+        if chosen == "ollama":
+            show_plain(
+                "Ollama is local, model "
+                + model
+                + ". Nothing has been sent yet. "
+                + str(left)
+                + " of 6 attempts left. The notebook asks for your yes before each request."
+            )
+            return
         show_plain(
-            "Ollama is local, model "
+            "Key found for "
+            + chosen
+            + ", model "
             + model
             + ". Nothing has been sent yet. "
             + str(left)
             + " of 6 attempts left. The notebook asks for your yes before each request."
         )
-        return
-    show_plain(
-        "Key found for "
-        + chosen
-        + ", model "
-        + model
-        + ". Nothing has been sent yet. "
-        + str(left)
-        + " of 6 attempts left. The notebook asks for your yes before each request."
-    )
+    except BaseException:
+        # A connection that did not finish is not left behind.
+        end_connection()
+        raise
 
 
 def _colab_secret(name):
@@ -297,9 +350,7 @@ def _colab_secret(name):
 
 
 def _local_secret():
-    import getpass
-
-    value = getpass.getpass("API key: ")
+    value = _hidden_input("API key: ")
     return str(value or "").strip()
 
 
@@ -476,6 +527,19 @@ def _reader_confirms(name):
     )
 
 
+def _require_connection(answered):
+    """Stop, sending nothing, unless the connection still fits the test route or live mode."""
+    if _PROVIDER and _connection_matches_route():
+        return
+    end_connection()
+    if answered:
+        stop(
+            "next",
+            "No model is connected, so no new request was sent. To ask for another answer, run Step 3.1, then run this cell again. You decide before each request.",
+        )
+    stop("next", "No model is connected. Run Step 3.1 first, or run show_recorded_run() and go to Part 4.")
+
+
 def _cap_follow_up(name, answers):
     """What a step with no attempts left still tells the reader. Sends nothing."""
     count = len(answers)
@@ -516,13 +580,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
         if len(step_records) >= 3:
             _cap_follow_up(name, had)
         return
-    if not _PROVIDER:
-        if had:
-            stop(
-                "next",
-                "No model is connected, so no new request was sent. To ask for another answer, run Step 3.1, then run this cell again. You decide before each request.",
-            )
-        stop("next", "No model is connected. Run Step 3.1 first, or run show_recorded_run() and go to Part 4.")
+    _require_connection(bool(had))
     if unknown:
         _begin_turn(_INTERRUPTED)
         to_send = 1
@@ -535,29 +593,40 @@ def ask_model(qid, setting, expectation, _timeout=None):
     prompt_hash = hashlib.sha256(
         json.dumps(messages, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    test_url = _TEST_ROUTE["url"] if _TEST_ROUTE is not None else ""
-    kind = "stand-in" if test_url else "live"
     received = []
     got_new = False
     for _offset in range(to_send):
+        _require_connection(bool(had or received))
+        # One yes covers one request: this provider, model and connection.
+        provider = _PROVIDER
+        model = generation.model_name(provider)
+        connection = _CONNECTION
         if not _reader_confirms(name):
             if received:
                 stop(
                     "next",
-                    "No further request was sent, and no attempt was used for it. To send the attempts this setting has left, run this cell again.",
+                    "No further request was sent, and no attempt was used for it. To ask for another answer, run this cell again. You decide before each request.",
                 )
             stop(
                 "next",
                 "Nothing was sent, and no attempt was used. To be asked again, run this cell again.",
             )
+        if (
+            _PROVIDER != provider
+            or _CONNECTION is not connection
+            or generation.model_name(provider) != model
+        ):
+            end_connection()
+        _require_connection(bool(had or received))
+        kind = "stand-in" if connection["mode"] == "test" else "live"
         number = len(read_requests()) + 1
         record = {
             "setting": name,
             "number": number,
             "time": datetime.now().isoformat(timespec="seconds"),
             "kind": kind,
-            "provider": _PROVIDER,
-            "model": generation.model_name(_PROVIDER),
+            "provider": provider,
+            "model": model,
             "outcome": "pending",
             "session_id": current_session_id(),
             "prompt": prompt_hash,
@@ -567,16 +636,17 @@ def ask_model(qid, setting, expectation, _timeout=None):
         write_requests(stored)
         failed = None
         try:
-            text = _send(messages, test_url, _timeout)
+            text = _send(messages, connection, provider, model, _timeout)
         except Exception as exc:
-            # Classify here, but raise the stop only after this handler ends.
-            # Raised inside it, the stop would keep the provider exception as context.
-            phrase, type_name, status = "the request failed", "Exception", None
+            # Only classify here. Anything raised inside this handler, the stop or a
+            # failure to record, would keep the provider exception as context.
             try:
-                try:
-                    phrase, type_name, status = _classify(exc)
-                except Exception:
-                    phrase, type_name, status = "the request failed", "Exception", None
+                failed = _classify(exc)
+            except Exception:
+                failed = ("the request failed", "Exception", None)
+        if failed is not None:
+            phrase, type_name, status = failed
+            try:
                 record["outcome"] = "error"
                 record["error_type"] = type_name
                 if status is not None:
@@ -597,11 +667,6 @@ def ask_model(qid, setting, expectation, _timeout=None):
             finally:
                 # Drop the key even if recording the failure itself fails.
                 end_connection()
-            failed = (phrase, type_name, status)
-        if failed is not None:
-            phrase, type_name, status = failed
-            if received:
-                _show_answers(received)
             _attempts_line()
             left_after = _attempts_left(name)
             if 6 - len(read_requests()) <= 0:
@@ -648,37 +713,52 @@ def ask_model(qid, setting, expectation, _timeout=None):
         show_plain(_used_line(len(answers_now)))
 
 
-def _send(messages, test_url, timeout):
-    generation = _import_generation()
-    from openai import OpenAI
+def _new_client(direct, **kwargs):
+    """A client that never follows a redirect. Returns it with its HTTP client."""
+    from openai import DefaultHttpxClient, OpenAI
 
-    if test_url:
-        base = test_url
-        api_key = _TEST_ROUTE["key"] if _TEST_ROUTE is not None else (_KEY or "ollama")
-    elif _PROVIDER == "openai":
+    options = {"follow_redirects": False}
+    if direct:
+        # A proxy setting must not carry a request meant for this computer elsewhere.
+        options["trust_env"] = False
+    held = {}
+    if kwargs["base_url"] != "https://api.openai.com/v1":
+        held = {name: os.environ.pop(name) for name in _SDK_HEADER_ENV if name in os.environ}
+    try:
+        http_client = DefaultHttpxClient(**options)
+        return OpenAI(http_client=http_client, **kwargs), http_client
+    finally:
+        os.environ.update(held)
+
+
+def _send(messages, connection, provider, model, timeout):
+    """One request to the destination the yes was given for."""
+    if connection["mode"] == "test":
+        base = connection["url"]
+        api_key = connection["key"]
+    elif provider == "openai":
         base = "https://api.openai.com/v1"
         api_key = _KEY
-    elif _PROVIDER == "gemini":
+    elif provider == "gemini":
         base = "https://generativelanguage.googleapis.com/v1beta/openai/"
         api_key = _KEY
-    elif _PROVIDER == "ollama":
+    elif provider == "ollama":
         base = "http://localhost:11434/v1"
         api_key = "ollama"
     else:
         raise RuntimeError("live request has no named destination")
-    kwargs = {
-        "api_key": api_key,
-        "timeout": _TIMEOUT if timeout is None else timeout,
-        "max_retries": 0,
-    }
-    if base:
-        kwargs["base_url"] = base
-    client = OpenAI(**kwargs)
-    response = client.chat.completions.create(
-        model=generation.model_name(_PROVIDER),
-        messages=messages,
+    client, http_client = _new_client(
+        connection["mode"] == "test" or provider == "ollama",
+        api_key=api_key,
+        base_url=base,
+        timeout=_TIMEOUT if timeout is None else timeout,
+        max_retries=0,
     )
-    return response.choices[0].message.content or ""
+    try:
+        response = client.chat.completions.create(model=model, messages=messages)
+        return response.choices[0].message.content or ""
+    finally:
+        http_client.close()
 
 
 def _attempts_line():

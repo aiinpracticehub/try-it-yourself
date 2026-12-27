@@ -1,12 +1,14 @@
 # AI in Practice Hub | https://aiinpracticehub.com
 """Connect to a model and send one request per distinct prompt."""
 
+import contextlib
 import hashlib
 import json
 import os
+import re
+import warnings
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
 
 from guided.setup import (
     GuidedStop,
@@ -30,6 +32,7 @@ PILOT_PROVIDER = "gemini"
 ATTEMPTS = 4
 _KEY = ""
 _PROVIDER = ""
+_CONNECTION = None
 _MASKS = []
 _YES_LABEL = "Type yes to continue: "
 _HIDDEN_NOTE = "What you type is hidden."
@@ -87,6 +90,13 @@ _MIXED_NOTE = (
 RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
 _TEST = {"active": False, "base_url": "", "key": "", "answers": None}
 _MIXED_SHOWN = False
+# Matched against the whole address. A stand-in is on this computer or it is refused.
+_LOCAL_URL = re.compile(
+    r"https?://(?:localhost|127[.]0[.]0[.]1)(?::([0-9]{1,5}))?(?:/[A-Za-z0-9._~/-]*)?",
+    re.ASCII | re.IGNORECASE,
+)
+# The client reads these by itself. Only a live OpenAI connection may carry them.
+_CLIENT_ENV = ("OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
 
 
 def _prompt_key(messages):
@@ -142,48 +152,79 @@ def _remember_mask(secret):
 
 
 def mask_secrets(text):
-    """Replace previously entered keys by length and fingerprint. Never stores plaintext."""
+    """Replace previously entered keys by length and fingerprint. Never stores plaintext.
+
+    Keys are looked for in the text as it arrived, so inserted masking text is
+    never scanned again.
+    """
     cleaned = str(text or "")
     if not cleaned or not _MASKS:
         return cleaned
+    found = []
     for digest, length in _MASKS:
-        if length > len(cleaned):
-            continue
-        start = 0
-        pieces = []
-        while start <= len(cleaned) - length:
+        for start in range(len(cleaned) - length + 1):
             window = cleaned[start : start + length]
             if hashlib.sha256(window.encode("utf-8")).hexdigest() == digest:
-                pieces.append(cleaned[:start])
-                pieces.append("[redacted]")
-                cleaned = "".join(pieces) + cleaned[start + length :]
-                start = 0
-                pieces = []
-                continue
-            start += 1
-    return cleaned
+                found.append((start, start + length))
+    pieces = []
+    done = 0
+    for start, end in sorted(found):
+        if start >= done:
+            pieces.append(cleaned[done:start])
+            pieces.append("[redacted]")
+        done = max(done, end)
+    pieces.append(cleaned[done:])
+    return "".join(pieces)
 
 
 def end_connection() -> None:
     """Drop the active key and provider. Masking fingerprints stay in this process only."""
-    global _KEY, _PROVIDER
+    global _KEY, _PROVIDER, _CONNECTION
     if _KEY:
         _remember_mask(_KEY)
     _KEY = ""
     _PROVIDER = ""
+    _CONNECTION = None
+
+
+def _local_url(base_url):
+    """The stand-in address without outer spaces, or None when it is not local."""
+    address = str(base_url or "").strip()
+    match = _LOCAL_URL.fullmatch(address)
+    if match is None:
+        return None
+    port = match.group(1)
+    if port is not None and not 1 <= int(port) <= 65535:
+        return None
+    return address
+
+
+def _current_target():
+    """Live, or the stand-in's address and key. None when the stand-in is not valid."""
+    if not _TEST["active"]:
+        return {"mode": "live", "url": "", "key": ""}
+    url = _TEST["base_url"]
+    key = _TEST["key"]
+    if _local_url(url) != url or not isinstance(key, str) or len(key) < 4:
+        return None
+    return {"mode": "test", "url": url, "key": key}
+
+
+def _connected():
+    """True while the connection still matches the mode, address and key it was made with."""
+    return bool(_PROVIDER) and _CONNECTION is not None and _CONNECTION == _current_target()
 
 
 def route_for_tests(base_url, api_key, answers):
     """Verifier-only stand-in. Loopback URL, invented key, scripted answers.
 
     Never reads environment variables. Never combines with a reader credential.
+    A refused registration changes nothing.
     """
-    key = api_key
-    parsed = urlparse(str(base_url or ""))
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in {"http", "https"} or host not in {"127.0.0.1", "localhost"}:
+    url = _local_url(base_url)
+    if url is None:
         raise ValueError("test stand-in accepts only a local address")
-    invented = str(key or "")
+    invented = str(api_key or "")
     if len(invented) < 4:
         raise ValueError("test stand-in needs an invented key of length at least 4")
     if answers is None:
@@ -192,14 +233,19 @@ def route_for_tests(base_url, api_key, answers):
         scripted = [str(item) for item in answers]
     else:
         raise ValueError("test stand-in needs a list of scripted answers")
+    # Only the same stand-in's own connection outlives a new registration.
+    if _CONNECTION != {"mode": "test", "url": url, "key": invented} or not _connected():
+        end_connection()
     _TEST["active"] = True
-    _TEST["base_url"] = str(base_url)
+    _TEST["base_url"] = url
     _TEST["key"] = invented
     _TEST["answers"] = scripted
 
 
 def clear_test_route():
     """Drop the stand-in, invented key, and unused answers between cases."""
+    if _TEST["active"]:
+        end_connection()
     _TEST["active"] = False
     _TEST["base_url"] = ""
     _TEST["key"] = ""
@@ -231,14 +277,20 @@ def _read_hidden(prompt):
         if not _TEST["answers"]:
             return None
         return _TEST["answers"].pop(0)
-    try:
-        import getpass
+    return _hidden_input(prompt)
 
-        return getpass.getpass(prompt)
-    except KeyboardInterrupt:
-        return None
-    except Exception:
-        return None
+
+def _hidden_input(label):
+    """Typed text that was not echoed, or None when that cannot be done."""
+    import getpass
+
+    with warnings.catch_warnings():
+        # The fallback warns and then reads with echo. Stop at the warning.
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(label)
+        except (KeyboardInterrupt, Exception):
+            return None
 
 
 def _accepted_yes(typed):
@@ -259,7 +311,7 @@ def _ask_yes(question, instruction):
 
 
 def connect_model(provider: str | None = None) -> None:
-    global _KEY, _PROVIDER
+    global _KEY, _PROVIDER, _CONNECTION
     end_connection()
     require_ready()
     generation = _import_generation()
@@ -296,6 +348,9 @@ def connect_model(provider: str | None = None) -> None:
             + model
             + "? If you type yes, this step gets your API key. It sends no request."
         )
+    target = _current_target()
+    if target is None:
+        stop("next", _NO_CONNECTION)
     if not _ask_yes(
         question,
         "Type yes and press Enter to continue. Press Enter alone to cancel. Type only yes here, never an API key.",
@@ -303,10 +358,11 @@ def connect_model(provider: str | None = None) -> None:
         stop("next", _CANCELED_CONNECT)
     key = ""
     if spec["key_env"]:
-        if in_colab():
+        # A stand-in brings its own key. No reader secret is read for it.
+        if target["mode"] == "test":
+            key = target["key"]
+        elif in_colab():
             key = _colab_secret(spec["key_env"])
-        elif _TEST["active"]:
-            key = _TEST["key"]
         else:
             key = _local_secret()
         if not key:
@@ -315,32 +371,39 @@ def connect_model(provider: str | None = None) -> None:
                 "No key was entered. Run this cell again to try once more, "
                 "or run show_recorded_run(). It needs no key. No model is connected now.",
             )
-    _remember_mask(key)
-    _KEY = key
-    _PROVIDER = chosen
-    left = ATTEMPTS - len(settle_unknown())
-    log_event("connect", provider=chosen, result="ok")
-    extra = " The notebook asks for your yes before each request."
-    if chosen == "ollama":
+    try:
+        _remember_mask(key)
+        if _current_target() != target:
+            stop("next", _NO_CONNECTION)
+        _KEY = key
+        _PROVIDER = chosen
+        _CONNECTION = target
+        left = ATTEMPTS - len(settle_unknown())
+        log_event("connect", provider=chosen, result="ok")
+        extra = " The notebook asks for your yes before each request."
+        if chosen == "ollama":
+            show_plain(
+                "Ollama is local, model "
+                + model
+                + ". Nothing has been sent yet. "
+                + str(left)
+                + " of 4 attempts left."
+                + extra
+            )
+            return
         show_plain(
-            "Ollama is local, model "
+            "Key found for "
+            + chosen
+            + ", model "
             + model
             + ". Nothing has been sent yet. "
             + str(left)
             + " of 4 attempts left."
             + extra
         )
-        return
-    show_plain(
-        "Key found for "
-        + chosen
-        + ", model "
-        + model
-        + ". Nothing has been sent yet. "
-        + str(left)
-        + " of 4 attempts left."
-        + extra
-    )
+    except BaseException:
+        end_connection()
+        raise
 
 
 def _colab_secret(name):
@@ -377,9 +440,7 @@ def _colab_secret(name):
 
 
 def _local_secret():
-    import getpass
-
-    value = getpass.getpass("API key: ")
+    value = _hidden_input("API key: ")
     return str(value or "").strip()
 
 
@@ -547,11 +608,9 @@ def _end_turn(text):
     raise GuidedStop("Your turn: " + text + "\nNothing was sent.\n" + _STOP_LINE["next"])
 
 
-def _request_question(left):
-    generation = _import_generation()
-    model = generation.model_name(_PROVIDER)
-    title = _provider_title(_PROVIDER)
-    if _PROVIDER == "ollama":
+def _request_question(left, provider, model):
+    title = _provider_title(provider)
+    if provider == "ollama":
         question = (
             "Send one request to Ollama on this computer, model "
             + model
@@ -586,10 +645,10 @@ def _request_question(left):
     return question
 
 
-def _confirm_request():
+def _confirm_request(provider, model):
     left = ATTEMPTS - len(settle_unknown())
     return _ask_yes(
-        _request_question(left),
+        _request_question(left, provider, model),
         "Type yes and press Enter to send it. Press Enter alone to cancel.",
     )
 
@@ -620,25 +679,37 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
             "next",
             "You have used your four attempts. Run show_recorded_run() to see a recorded run.",
         )
-    if not _PROVIDER:
+    if not _connected():
+        end_connection()
         stop("next", _NO_CONNECTION)
+    # One yes covers this provider, model and connection, and nothing else.
+    generation = _import_generation()
+    provider, connection = _PROVIDER, _CONNECTION
+    model = generation.model_name(provider)
     if _unknown_for(records, prompt_key):
         _begin_turn(_INTERRUPTED)
-        if not _confirm_request():
+        if not _confirm_request(provider, model):
             stop("next", _CANCELED_REQUEST)
         records = read_requests()
-    elif not _confirm_request():
+    elif not _confirm_request(provider, model):
         stop("next", _CANCELED_REQUEST)
-    generation = _import_generation()
+    if (
+        _PROVIDER != provider
+        or generation.model_name(provider) != model
+        or _CONNECTION is not connection
+        or not _connected()
+    ):
+        end_connection()
+        stop("next", _NO_CONNECTION)
 
-    kind = "stand-in" if _TEST["active"] else "live"
+    kind = "stand-in" if connection["mode"] == "test" else "live"
     number = len(records) + 1
     record = {
         "number": number,
         "time": datetime.now().isoformat(timespec="seconds"),
         "kind": kind,
-        "provider": _PROVIDER,
-        "model": generation.model_name(_PROVIDER),
+        "provider": provider,
+        "model": model,
         "outcome": "pending",
         "prompt": prompt_key,
         "label": str(label),
@@ -651,12 +722,16 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     # would keep the provider exception, and the words in its body, as context.
     failed = None
     try:
-        text, tokens = _send(messages, _timeout)
+        text, tokens = _send(messages, _timeout, provider, model)
     except Exception as exc:
         try:
-            phrase, type_name, status = _classify(exc)
+            failed = _classify(exc)
         except Exception:
-            phrase, type_name, status = "the request failed", "Exception", None
+            failed = ("the request failed", "Exception", None)
+    if failed is not None:
+        phrase, type_name, status = failed
+        # Recorded after the handler has ended, so an error here carries no
+        # provider text either. It propagates, and the connection still ends.
         try:
             record["outcome"] = "error"
             record["error_type"] = type_name
@@ -676,14 +751,8 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
                 label=str(label),
             )
             _attempts_line()
-        except Exception:
-            pass
-        failed = (phrase, type_name, status)
-    finally:
-        if failed is not None:
+        finally:
             end_connection()
-    if failed is not None:
-        phrase, type_name, status = failed
         left = ATTEMPTS - len(read_requests())
         if left <= 0:
             message = (
@@ -718,45 +787,51 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     _what(label, messages)
 
 
-def _live_base(provider, spec):
-    if provider == "openai":
-        return _OPENAI_LIVE
-    if provider == "gemini":
-        return _GEMINI_LIVE
-    if provider == "ollama":
-        return _OLLAMA_LIVE
-    return spec.get("base_url")
+def _live_base(provider):
+    return {"openai": _OPENAI_LIVE, "gemini": _GEMINI_LIVE, "ollama": _OLLAMA_LIVE}[provider]
 
 
-def _send(messages, timeout):
-    generation = _import_generation()
-    from openai import OpenAI
+@contextlib.contextmanager
+def _without_client_environment(hide):
+    """Hide the client's own settings while it is built, then restore them."""
+    saved = {}
+    if hide:
+        for name in _CLIENT_ENV:
+            if name in os.environ:
+                saved[name] = os.environ.pop(name)
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
 
-    spec = generation.PROVIDERS[_PROVIDER]
-    if _TEST["active"]:
-        base = _TEST["base_url"]
-        parsed = urlparse(base)
-        host = (parsed.hostname or "").lower()
-        if host not in {"127.0.0.1", "localhost"}:
-            raise RuntimeError("test stand-in left the local address")
+
+def _send(messages, timeout, provider, model):
+    """One request on the current connection. No retry and no redirect."""
+    if provider != _PROVIDER or not _connected():
+        raise RuntimeError("no connection for this request")
+    from openai import DefaultHttpxClient, OpenAI
+
+    test = _CONNECTION["mode"] == "test"
+    if test:
+        base = _CONNECTION["url"]
+        api_key = _CONNECTION["key"]
     else:
-        base = _live_base(_PROVIDER, spec)
-    if _TEST["active"]:
-        api_key = _TEST["key"] or "ollama"
-    else:
+        base = _live_base(provider)
         api_key = _KEY or "ollama"
-    kwargs = {
-        "api_key": api_key,
-        "timeout": 60 if timeout is None else timeout,
-        "max_retries": 0,
-    }
-    if base:
-        kwargs["base_url"] = base
-    client = OpenAI(**kwargs)
-    response = client.chat.completions.create(
-        model=generation.model_name(_PROVIDER),
-        messages=messages,
-    )
+    options = {"follow_redirects": False}
+    if test or provider == "ollama":
+        # A proxy setting must not carry a loopback request somewhere else.
+        options["trust_env"] = False
+    with DefaultHttpxClient(**options) as http_client:
+        with _without_client_environment(test or provider != "openai"):
+            client = OpenAI(
+                api_key=api_key,
+                base_url=base,
+                timeout=60 if timeout is None else timeout,
+                max_retries=0,
+                http_client=http_client,
+            )
+        response = client.chat.completions.create(model=model, messages=messages)
     text = response.choices[0].message.content or ""
     return text, _reported_tokens(response)
 

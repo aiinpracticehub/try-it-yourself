@@ -27,7 +27,7 @@ D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
 COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
 RUN1 = "c55b2b40adc5ab29d72d6fd6b70b5320bbbd28ad"
 PUBLISHED = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
-READER_V14 = "4a1c0fd32daf161ab8510caeb73724a79cce3a21c39160e6aa5a8df7e6ba7e92"
+READER_V14 = "6d57655d09cf9f3fa83c9df52e42b69ea43b732c72cd1780629c7dc5e0e2ce82"
 UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
 RELEASE_CELLS = [3, 6, 10, 28, 42, 43]
 RELEASE_CODE_CELLS = [3, 10, 28, 43]
@@ -1205,6 +1205,13 @@ def _allow_sends(live, url, count=24):
     live.route_for_tests(url, FAKE_KEY, ["yes"] * count)
 
 
+def _fresh_connection(live):
+    """The state a completed connect leaves for the route registered now."""
+    live._PROVIDER = "gemini"
+    live._KEY = FAKE_KEY
+    live._CONNECTION = live._connection_record()
+
+
 def _arm_requests(session, url):
     import guided.live as live
     import guided.setup as setup
@@ -1214,11 +1221,10 @@ def _arm_requests(session, url):
     os.environ["PART5_GUIDED_GETPASS"] = FAKE_KEY
     setup.mark_for_tests(fetched=True, ready=True)
     project_on_path()
-    live._PROVIDER = "gemini"
-    live._KEY = FAKE_KEY
-    live._CONFIRMED = True
     live._chunks_for = lambda qid, setting: [{"id": "return-policy#1", "text": "sample"}]
     _allow_sends(live, url)
+    _fresh_connection(live)
+    live._CONFIRMED = True
     return live, setup
 
 
@@ -1247,9 +1253,10 @@ def check_credentials():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live._PROVIDER = 'gemini'\n"
             "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._PROVIDER = 'gemini'\n"
             "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
+            "live._CONNECTION = live._connection_record()\n"
             "live._CONFIRMED = True\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
             "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n" % source
@@ -1354,9 +1361,8 @@ def check_six_reasons():
     phrases = []
     try:
         for phrase, setting in zip(expected, settings):
-            live._PROVIDER = "gemini"
-            live._KEY = FAKE_KEY
             _allow_sends(live, stand.url)
+            _fresh_connection(live)
             seen = _caught_phrase(live, setting)
             phrases.append(seen)
             shown = []
@@ -2222,9 +2228,10 @@ def check_r12():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live._PROVIDER = 'gemini'\n"
             "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._PROVIDER = 'gemini'\n"
             "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
+            "live._CONNECTION = live._connection_record()\n"
             "live._CONFIRMED = True\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
             "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n" % source
@@ -2261,9 +2268,10 @@ def check_r12():
             "from guided.setup import GuidedStop, show_details\n"
             "from guided.checks import finish\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live._PROVIDER = 'gemini'\n"
             "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._PROVIDER = 'gemini'\n"
             "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
+            "live._CONNECTION = live._connection_record()\n"
             "live._CONFIRMED = True\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
             "def empty(*args, **kwargs):\n"
@@ -2324,11 +2332,10 @@ def _arm_live(session, url):
     setup.reset_kernel_for_tests()
     setup.mark_for_tests(fetched=True, ready=True)
     project_on_path()
-    live._PROVIDER = "gemini"
-    live._KEY = FAKE_KEY
-    live._CONFIRMED = False
     live._chunks_for = lambda qid, setting: [{"id": "return-policy#1", "text": "sample"}]
     live.route_for_tests(url, FAKE_KEY, [])
+    _fresh_connection(live)
+    live._CONFIRMED = False
     return live, setup
 
 
@@ -2961,11 +2968,12 @@ def check_q8():
             "import guided.setup as setup\n"
             "setup.reset_kernel_for_tests()\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live.route_for_tests(r'%s', r'%s', [])\n"
             "live._PROVIDER = 'gemini'\n"
             "live._KEY = %r\n"
-            "live.route_for_tests(r'%s', r'%s', [])\n"
+            "live._CONNECTION = live._connection_record()\n"
             "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]\n"
-            % (session, stand.url, str(ROOT), source, FAKE_KEY, stand.url, FAKE_KEY)
+            % (session, stand.url, str(ROOT), source, stand.url, FAKE_KEY, FAKE_KEY)
         ),
         new_code("live.ask_model('Q1', ('recursive', 500, 0), 'because')\n"),
         new_code('print("SHOULD NOT RUN")\n'),
@@ -3012,9 +3020,8 @@ def check_q9():
         first = _caught_ask(live, timeout=1)
         records = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
         blocked = _caught_ask(live, timeout=1)
-        live._PROVIDER = "gemini"
-        live._KEY = FAKE_KEY
         live.route_for_tests(stand.url, FAKE_KEY, ["yes"] * 8)
+        _fresh_connection(live)
         second = _caught_ask(live, timeout=1)
         after = json.loads((Path(session) / "part5_pilot_requests.json").read_text(encoding="utf-8"))
     finally:
@@ -3081,9 +3088,10 @@ def check_q11():
                 "import guided.setup as setup",
                 "setup.reset_kernel_for_tests()",
                 "setup.mark_for_tests(fetched=True, ready=True)",
+                "live.route_for_tests(%r, %r, None)" % (stand.url, FAKE_KEY),
                 "live._PROVIDER = 'gemini'",
                 "live._KEY = %r" % FAKE_KEY,
-                "live.route_for_tests(%r, %r, None)" % (stand.url, FAKE_KEY),
+                "live._CONNECTION = live._connection_record()",
                 "live._chunks_for = lambda qid, setting: [{'id': 'x', 'text': 'y'}]",
                 "live.ask_model('Q1', ('recursive', 500, 0), 'because')",
                 "print('ASK_DONE')",
@@ -4042,10 +4050,9 @@ def _arm_real_live(session, url):
     project_on_path()
     setup.get_project()
     setup.mark_for_tests(fetched=True, ready=True)
-    live._PROVIDER = "gemini"
-    live._KEY = FAKE_KEY
-    live._CONFIRMED = False
     _allow_sends(live, url)
+    _fresh_connection(live)
+    live._CONFIRMED = False
     return live, setup
 
 
@@ -5460,9 +5467,10 @@ def check_e400():
             "import guided.setup as setup\n"
             "setup.get_project()\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live._PROVIDER = 'gemini'\n"
             "live.route_for_tests(os.environ.get('PART5_GUIDED_TEST_BASE_URL') or 'http://127.0.0.1:9/v1', os.environ['PART5_GUIDED_GETPASS'], ['yes'] * 8)\n"
+            "live._PROVIDER = 'gemini'\n"
             "live._KEY = os.environ['PART5_GUIDED_GETPASS']\n"
+            "live._CONNECTION = live._connection_record()\n"
             "live.ask_model('Q1', ('recursive', 500, 0), 'because', _timeout=5)\n"
             % str(ROOT)
         )
@@ -5614,9 +5622,8 @@ def check_phase2():
         if len(stand.requests) != 1 or "Nothing was sent this time." not in stored:
             return False, "stored without connection"
 
-        live._PROVIDER = "gemini"
-        live._KEY = FAKE_KEY
         live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+        _fresh_connection(live)
         failed = _caught_ask(live, ("fixed", 1000, 100))
         if live._KEY or live._PROVIDER or "The connection has ended" not in failed:
             return False, "401 kept the connection"
@@ -5636,8 +5643,7 @@ def check_phase2():
 
         setup.mark_for_tests(fetched=True, ready=True)
         live.clear_test_route()
-        live._PROVIDER = "gemini"
-        live._KEY = FAKE_KEY
+        _fresh_connection(live)
         getpass.getpass = lambda prompt: ""
         try:
             shortcut = _caught_ask(live)
@@ -5763,6 +5769,890 @@ def check_test_route():
         live.clear_test_route()
 
 
+# Focused rag-v1.3 correction checks. Each makes its connections with route_for_tests
+# and connect_model, uses invented keys, and sends to loopback servers or mocks only.
+TAIL_LINE = "To ask for another answer, run this cell again. You decide before each request."
+NOT_CONNECTED = "No model is connected"
+READER_KEY = "reader-live-key-5b1e"
+ANSWER_TEXT = "The context does not contain the answer."
+
+
+class _Recorder:
+    """A loopback server that keeps every header and body. It answers, or redirects."""
+
+    def __init__(self, status=200, location=""):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        requests = self.requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8", "replace")
+                requests.append({"path": self.path, "headers": str(self.headers), "body": body,
+                                 "authorization": self.headers.get("Authorization", "")})
+                data = b""
+                if status == 200:
+                    reply = {"choices": [{"message": {"content": ANSWER_TEXT}}]}
+                    data = json.dumps(reply).encode("utf-8")
+                self.send_response(status)
+                if location:
+                    self.send_header("Location", location)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST
+
+            def log_message(self, fmt, *args):
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = "http://127.0.0.1:%d/v1" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class _Focus:
+    """A ready helper session with captured output. Everything it changes is put back."""
+
+    MODULES = ("google", "google.colab", "google.colab.userdata", "generation")
+
+    def __enter__(self):
+        import getpass
+
+        import guided.live as live
+        import guided.setup as setup
+
+        self.live, self.setup, self.shown = live, setup, []
+        self._env = dict(os.environ)
+        self._getpass = getpass.getpass
+        self._modules = {name: sys.modules.get(name) for name in self.MODULES}
+        self._path = list(sys.path)
+        self._live = dict(vars(live))
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            os.environ.pop(name, None)
+        project_on_path()
+        self.session()
+        show = lambda text, box=self.shown: box.append(str(text))
+        live.show_plain = live.show_markdown = show
+        live._chunks_for = lambda qid, setting: [{"id": "return-policy#1", "text": "sample"}]
+        return self
+
+    def session(self):
+        """A new, ready session folder with no connection and no test route."""
+        os.environ["PART5_GUIDED_SESSION_DIR"] = tempfile.mkdtemp(prefix="part5-focus-")
+        self.setup.reset_kernel_for_tests()
+        self.setup.mark_for_tests(fetched=True, ready=True)
+        self.live.clear_test_route()
+        self.live.end_connection()
+        del self.shown[:]
+
+    def typing(self, *steps):
+        """Stand in for hidden input. A step is text, an exception, or a callable."""
+        import getpass
+
+        queue, labels = list(steps), []
+
+        def read(label="", *args, **kwargs):
+            labels.append(label)
+            step = queue.pop(0) if queue else ""
+            if isinstance(step, BaseException):
+                raise step
+            return step() if callable(step) else step
+
+        getpass.getpass = read
+        return labels
+
+    def echo_fallback(self, reads):
+        """What getpass does when it cannot hide input: warn, then read visibly."""
+        import getpass
+        import warnings
+
+        def step():
+            warnings.warn("cannot hide input", getpass.GetPassWarning)
+            reads.append("read visibly")
+            return "yes"
+
+        return step
+
+    def connect_test(self, url, *answers, provider="gemini"):
+        self.live.route_for_tests(url, FAKE_KEY, ["yes"] + list(answers))
+        self.live.connect_model(provider)
+
+    def connect_live(self, provider="gemini"):
+        self.typing("yes", READER_KEY)
+        self.live.connect_model(provider)
+
+    def connected(self):
+        return bool(self.live._PROVIDER or self.live._KEY)
+
+    def ask(self, setting=("recursive", 500, 0)):
+        """The stop message, or an empty string when the step ran to its end."""
+        from guided.setup import GuidedStop
+
+        try:
+            self.live.ask_model("Q1", setting, "because", _timeout=5)
+        except GuidedStop as exc:
+            return str(exc)
+        return ""
+
+    def spy_send(self):
+        """Replace the send, so a wrong send is counted and nothing leaves this computer."""
+        sent = []
+
+        def send(*args, **kwargs):
+            sent.append(args)
+            return "spy answer"
+
+        self.live._send = send
+        return sent
+
+    def __exit__(self, *exc):
+        import getpass
+
+        getpass.getpass = self._getpass
+        self.live.clear_test_route()
+        self.live.end_connection()
+        for name in ("show_plain", "show_markdown", "_chunks_for", "_send", "_local_secret",
+                     "log_event", "write_requests"):
+            setattr(self.live, name, self._live[name])
+        for name, module in self._modules.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+        sys.path[:] = self._path
+        os.environ.clear()
+        os.environ.update(self._env)
+        return False
+
+
+def _stops(fn, *args):
+    from guided.setup import GuidedStop
+
+    try:
+        fn(*args)
+    except GuidedStop as exc:
+        return str(exc)
+    return ""
+
+
+def check_route_rules():
+    """One strict predicate for a test address. A refusal changes nothing."""
+    slash = chr(92)
+    accepted = (
+        ("  http://127.0.0.1:65535/v1  ", "http://127.0.0.1:65535/v1"),
+        ("HTTP://LocalHost/v1", "HTTP://LocalHost/v1"),
+        ("http://127.0.0.1", "http://127.0.0.1"),
+        ("http://localhost:1/v1/", "http://localhost:1/v1/"),
+    )
+    refused = (
+        "http://127.0.0.1:0/v1",
+        "http://127.0.0.1:65536/v1",
+        "http://127.0.0.1:/v1",
+        "http://user@127.0.0.1:9/v1",
+        "http://user:word@localhost/v1",
+        "http://example.invalid" + slash + "@127.0.0.1/v1",
+        "http://127.0.0.1" + slash + "@example.invalid/v1",
+        "http://127.0.0.1:9" + slash + "v1",
+        "http://127.0.0.1:9/v1?next=1",
+        "http://127.0.0.1:9/v1#part",
+        "http://127.0.0.1:9/v 1",
+        "http://127.0.0.1:9/v1\t/x",
+        "http://local\nhost:9/v1",
+        "http://127.1:9/v1",
+        "http://[::1]:9/v1",
+        "http://localhost.:9/v1",
+    )
+    with _Focus() as focus:
+        live = focus.live
+        for given, stored in accepted:
+            live.route_for_tests(given, FAKE_KEY, ("yes", "no"))
+            if live._TEST_ROUTE != {"url": stored, "key": FAKE_KEY, "answers": ["yes", "no"]}:
+                return False, "accepted address not stored: " + given
+        stand = _Recorder()
+        try:
+            focus.session()
+            focus.connect_test(stand.url, "yes")
+            route = dict(live._TEST_ROUTE, answers=list(live._TEST_ROUTE["answers"]))
+            bad = [(url, FAKE_KEY, ["no"]) for url in refused]
+            bad += [(stand.url, "abc", ["no"]), (stand.url, "", ["no"]), (stand.url, FAKE_KEY, "no")]
+            for url, key, answers in bad:
+                try:
+                    live.route_for_tests(url, key, answers)
+                except ValueError:
+                    pass
+                else:
+                    return False, "accepted " + repr((url, key, answers))
+                if live._TEST_ROUTE != route or live._PROVIDER != "gemini" or live._KEY != FAKE_KEY:
+                    return False, "a refusal changed state: " + repr(url)
+            focus.ask()
+            if len(stand.requests) != 1:
+                return False, "the kept connection did not send once"
+        finally:
+            stand.close()
+    return True, "%d accepted, %d refused, state kept" % (len(accepted), len(bad))
+
+
+def check_mode_separation():
+    """Test and live state never share a connection, a key or a destination."""
+    stand = _Recorder()
+    other = _Recorder()
+    try:
+        with _Focus() as focus:
+            live = focus.live
+            real_send = live._send
+            sent = focus.spy_send()
+            # Live to test: the reader key must not survive the new route.
+            focus.connect_live()
+            live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+            if focus.connected():
+                return False, "live connection survived a new test route"
+            if NOT_CONNECTED not in focus.ask() or sent:
+                return False, "sent after live to test"
+            # Test to live: the test connection must not reach a provider.
+            focus.session()
+            focus.connect_test(stand.url)
+            live.clear_test_route()
+            focus.typing("yes")
+            if focus.connected() or NOT_CONNECTED not in focus.ask() or sent:
+                return False, "test connection survived clearing the route"
+            # Same fixture keeps the test connection, a different one ends it.
+            focus.session()
+            focus.connect_test(stand.url)
+            live.route_for_tests(stand.url, FAKE_KEY, ["no"])
+            if live._PROVIDER != "gemini":
+                return False, "replenished answers ended the same test connection"
+            for url, key in ((stand.url, "fixture-key-other"), (other.url, FAKE_KEY)):
+                focus.session()
+                focus.connect_test(stand.url)
+                live.route_for_tests(url, key, ["yes"])
+                if focus.connected() or NOT_CONNECTED not in focus.ask() or sent:
+                    return False, "connection survived a changed route or key"
+            # A state no connect made is not a connection, even on the same route.
+            focus.session()
+            live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+            live._PROVIDER, live._KEY = "gemini", READER_KEY
+            live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+            if focus.connected() or NOT_CONNECTED not in focus.ask() or sent:
+                return False, "replenished answers reused a connection with no test record"
+            # A route that became invalid is refused again at send, with no attempt.
+            focus.session()
+            focus.connect_test(stand.url, "yes")
+            live._TEST_ROUTE["url"] = "http://example.invalid/v1"
+            record = getattr(live, "_CONNECTION", None)
+            if record is not None:
+                record["url"] = live._TEST_ROUTE["url"]
+            if NOT_CONNECTED not in focus.ask() or sent or focus.setup.read_requests() or focus.connected():
+                return False, "an invalid route was not stopped at send"
+
+            # Simulated Colab with reader secrets everywhere: none reaches the stand-in.
+            live._send = real_send
+            focus.session()
+            looked = []
+            userdata = types.ModuleType("google.colab.userdata")
+            userdata.get = lambda name: looked.append(name) or "reader-colab-secret-7c2"
+            colab = types.ModuleType("google.colab")
+            colab.userdata = userdata
+            google = types.ModuleType("google")
+            google.colab = colab
+            sys.modules.update({"google": google, "google.colab": colab, "google.colab.userdata": userdata})
+            live._local_secret = lambda: looked.append("local prompt") or "reader-typed-7c2"
+            os.environ.update({
+                "GEMINI_API_KEY": "reader-env-gemini-7c2",
+                "OPENAI_API_KEY": "reader-env-openai-7c2",
+                "OPENAI_ADMIN_KEY": "reader-env-admin-7c2",
+                "OPENAI_BASE_URL": other.url,
+                "OPENAI_ORG_ID": "reader-env-org-7c2",
+                "OPENAI_PROJECT_ID": "reader-env-project-7c2",
+                "OPENAI_CUSTOM_HEADERS": "Authorization: Bearer reader-env-header-7c2\nX-Reader: reader-env-extra-7c2",
+                "HTTP_PROXY": other.url[:-3],
+            })
+            for name in ("NO_PROXY", "no_proxy"):
+                os.environ.pop(name, None)
+            before = len(stand.requests)
+            focus.connect_test(stand.url, "yes", "no")
+            focus.ask()
+            got = stand.requests[before:]
+            blob = "".join(item["headers"] + item["body"] for item in got + other.requests)
+            if len(got) != 1 or other.requests or looked:
+                return False, "stand-in %d, elsewhere %d, secret lookups %d" % (len(got), len(other.requests), len(looked))
+            if got[0]["authorization"] != "Bearer " + FAKE_KEY or "reader-" in blob:
+                return False, "a reader secret reached the stand-in"
+            if os.environ.get("OPENAI_ORG_ID") != "reader-env-org-7c2" or "OPENAI_CUSTOM_HEADERS" not in os.environ:
+                return False, "environment not restored"
+    finally:
+        stand.close()
+        other.close()
+    return True, "modes, routes, keys and simulated Colab stay apart"
+
+
+def check_consent_bound():
+    """One yes sends one request, to what it named. Live addresses are fixed."""
+    import openai
+
+    stand = _Recorder()
+    try:
+        with _Focus() as focus:
+            live = focus.live
+
+            def reconnect():
+                live.end_connection()
+                focus.typing("yes")
+                live.connect_model("gemini")
+
+            changes = {
+                "another test key": lambda: live.route_for_tests(stand.url, "fixture-key-other", None),
+                "route cleared": live.clear_test_route,
+                "provider": lambda: setattr(live, "_PROVIDER", "openai"),
+                "model": lambda: os.environ.__setitem__("GEMINI_MODEL", "changed-model"),
+                "reconnected": reconnect,
+            }
+            for name, change in changes.items():
+                focus.session()
+                os.environ.pop("GEMINI_MODEL", None)
+                live.route_for_tests(stand.url, FAKE_KEY, None)
+                focus.typing("yes")
+                live.connect_model("gemini")
+
+                def agree(change=change):
+                    change()
+                    return "yes"
+
+                focus.typing(agree)
+                message = focus.ask()
+                if stand.requests or focus.setup.read_requests() or focus.connected() or NOT_CONNECTED not in message:
+                    return False, "a yes carried over after: " + name
+
+            # Live addresses for every provider, with a fake client.
+            import generation
+
+            urls = {
+                "openai": "https://api.openai.com/v1",
+                "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "ollama": "http://localhost:11434/v1",
+            }
+            real_client = openai.OpenAI
+            made = []
+
+            class Fake:
+                def __init__(self, **kwargs):
+                    self.kwargs, self.calls = kwargs, []
+                    made.append(self)
+                    self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=self.create))
+
+                def create(self, **kwargs):
+                    self.calls.append(kwargs)
+                    message = types.SimpleNamespace(content="fake answer")
+                    return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])
+
+            openai.OpenAI = Fake
+            try:
+                for provider, url in urls.items():
+                    focus.session()
+                    os.environ["OPENAI_BASE_URL"] = stand.url
+                    del made[:]
+                    focus.typing("yes", READER_KEY)
+                    live.connect_model(provider)
+                    model = generation.model_name(provider)
+                    focus.typing("yes", "")
+                    focus.ask()
+                    if len(made) != 1 or len(made[0].calls) != 1:
+                        return False, provider + ": not one request"
+                    kwargs = made[0].kwargs
+                    client = kwargs.get("http_client")
+                    wanted_key = "ollama" if provider == "ollama" else READER_KEY
+                    if (kwargs.get("base_url") != url or kwargs.get("api_key") != wanted_key
+                            or kwargs.get("max_retries") != 0 or made[0].calls[0].get("model") != model):
+                        return False, provider + ": wrong destination, key, retries or model"
+                    if client is None or client.follow_redirects or not client.is_closed:
+                        return False, provider + ": redirects followed or client left open"
+            finally:
+                openai.OpenAI = real_client
+
+            # A redirect from a live address: a mock transport sees one request only.
+            import httpx2
+
+            real_http = openai.DefaultHttpxClient
+            seen = []
+
+            def redirect(request):
+                seen.append(str(request.url))
+                return httpx2.Response(307, headers={"Location": "https://elsewhere.invalid/v1/chat/completions"})
+
+            openai.DefaultHttpxClient = lambda **kwargs: real_http(transport=httpx2.MockTransport(redirect), **kwargs)
+            try:
+                for provider, url in urls.items():
+                    focus.session()
+                    del seen[:]
+                    focus.typing("yes", READER_KEY)
+                    live.connect_model(provider)
+                    focus.typing("yes")
+                    message = focus.ask()
+                    if seen != [url.rstrip("/") + "/chat/completions"] or focus.connected():
+                        return False, provider + ": redirect reached " + " ".join(seen)
+                    if "the request failed. It used one of your attempts" not in message:
+                        return False, provider + ": redirect message"
+            finally:
+                openai.DefaultHttpxClient = real_http
+
+        # A real redirect on this computer, followed by nothing.
+        with _Focus() as focus:
+            for status in (301, 302, 303, 307, 308):
+                target = _Recorder()
+                first = _Recorder(status, target.url + "/chat/completions")
+                try:
+                    focus.session()
+                    focus.connect_test(first.url, "yes", "yes")
+                    message = focus.ask()
+                    again = focus.ask()
+                    records = focus.setup.read_requests()
+                finally:
+                    first.close()
+                    target.close()
+                if target.requests or len(first.requests) != 1 or focus.connected():
+                    return False, "%d was followed or resent" % status
+                if (len(records) != 1 or records[0].get("outcome") != "error"
+                        or "the request failed" not in message or NOT_CONNECTED not in again):
+                    return False, "%d was not a failed attempt" % status
+
+        # The import of generation leaves dotenv loading as it found it.
+        with _Focus() as focus:
+            folder = Path(tempfile.mkdtemp(prefix="part5-dotenv-"))
+            source = ROOT / ".source" / "rag-in-practice-samples" / "part5" / "generation.py"
+            shutil.copy(source, folder / "generation.py")
+            (folder / ".env").write_text("GEMINI_MODEL=model-from-env-file\n", encoding="utf-8")
+            sys.path.insert(0, str(folder))
+            for previous in (None, "kept-value"):
+                os.environ.pop("GEMINI_MODEL", None)
+                os.environ.pop("PYTHON_DOTENV_DISABLED", None)
+                if previous is not None:
+                    os.environ["PYTHON_DOTENV_DISABLED"] = previous
+                sys.modules.pop("generation", None)
+                module = focus.live._import_generation()
+                if Path(module.__file__).resolve().parent != folder.resolve():
+                    return False, "the disposable generation.py was not imported"
+                if "GEMINI_MODEL" in os.environ or os.environ.get("PYTHON_DOTENV_DISABLED") != previous:
+                    return False, ".env loaded or setting not restored"
+            shutil.rmtree(folder, ignore_errors=True)
+    finally:
+        stand.close()
+    return True, "consent bound, fixed addresses, no redirects"
+
+
+def check_hidden_input():
+    """Input that cannot be hidden, or is canceled, never counts as yes or as a key."""
+    import warnings
+
+    stand = _Recorder()
+    try:
+        with _Focus() as focus:
+            live, reads = focus.live, []
+            filters = list(warnings.filters)
+            cases = (
+                (focus.echo_fallback(reads), False), (EOFError(), False), (KeyboardInterrupt(), False),
+                (OSError(), False), ("", False), ("y", False), ("yes please", False), ("  YeS ", True),
+            )
+            for step, expected in cases:
+                focus.typing(step)
+                if live.confirm("Question", "Instruction") is not expected:
+                    return False, "confirm gave %s for %r" % (not expected, step)
+            if reads or warnings.filters != filters:
+                return False, "visible input was read or the warning filters changed"
+            for step in (focus.echo_fallback(reads), EOFError(), KeyboardInterrupt(), OSError(), ""):
+                focus.session()
+                focus.connect_live()
+                focus.typing("yes", step)
+                message = _stops(live.connect_model, "gemini")
+                if "No key was entered." not in message or focus.connected():
+                    return False, "key entry %r left %r" % (step, message)
+            if reads or focus.setup.read_requests():
+                return False, "a key was read visibly or an attempt used"
+            focus.session()
+            live.route_for_tests(stand.url, FAKE_KEY, None)
+            focus.typing("yes")
+            live.connect_model("gemini")
+            for step in (focus.echo_fallback(reads), EOFError(), KeyboardInterrupt(), "", "y"):
+                focus.typing(step)
+                if "Nothing was sent, and no attempt was used." not in focus.ask():
+                    return False, "send after %r" % (step,)
+            if reads or stand.requests or focus.setup.read_requests():
+                return False, "canceled send used input, sent or counted"
+    finally:
+        stand.close()
+    return True, "warning, errors and cancel are refusals"
+
+
+def check_connect_cleanup():
+    """A failure after the key is obtained leaves no key or provider behind."""
+    stand = _Recorder()
+    try:
+        with _Focus() as focus:
+            live, setup = focus.live, focus.setup
+            real_log, real_show, real_write = live.log_event, live.show_plain, live.write_requests
+            for where in ("logging", "display"):
+                for error in (OSError, KeyboardInterrupt):
+                    for mode in ("test", "live"):
+                        focus.session()
+                        live.log_event, live.show_plain = real_log, real_show
+
+                        def failing_log(kind, error=error, **fields):
+                            if kind == "connect":
+                                raise error()
+                            return real_log(kind, **fields)
+
+                        def failing_show(text, error=error):
+                            if str(text).startswith("Key found"):
+                                raise error()
+                            real_show(text)
+
+                        if where == "logging":
+                            live.log_event = failing_log
+                        else:
+                            live.show_plain = failing_show
+                        key = FAKE_KEY if mode == "test" else READER_KEY
+                        try:
+                            if mode == "test":
+                                focus.connect_test(stand.url)
+                            else:
+                                focus.connect_live()
+                        except error:
+                            pass
+                        else:
+                            return False, where + " failure was swallowed"
+                        if focus.connected() or key in setup.scrub("x " + key + " y"):
+                            return False, "%s %s %s left a key or unmasked it" % (mode, where, error.__name__)
+            live.log_event, live.show_plain = real_log, real_show
+
+            # Recording a failed request fails too.
+            refusing = _Recorder(401)
+            try:
+                def failing_write(records):
+                    if records and records[-1].get("outcome") == "error":
+                        raise OSError("disk")
+                    real_write(records)
+
+                def failing_log(kind, **fields):
+                    if kind == "request":
+                        raise KeyboardInterrupt()
+                    return real_log(kind, **fields)
+
+                for name, broken, error in (("write_requests", failing_write, OSError),
+                                            ("log_event", failing_log, KeyboardInterrupt)):
+                    focus.session()
+                    live.write_requests, live.log_event = real_write, real_log
+                    focus.connect_test(refusing.url, "yes")
+                    setattr(live, name, broken)
+                    try:
+                        live.ask_model("Q1", ("recursive", 500, 0), "because", 5)
+                    except error as exc:
+                        if exc.__context__ is not None or exc.__cause__ is not None:
+                            return False, "the provider failure travels with the error"
+                    else:
+                        return False, "a failed record was swallowed"
+                    if focus.connected() or len(setup.read_requests()) != 1:
+                        return False, "failed record left a connection or lost the attempt"
+            finally:
+                refusing.close()
+            live.write_requests, live.log_event = real_write, real_log
+
+            # Both setup resets end the connection, and a new connect works.
+            for reset in (setup.reset_setup_state, setup.reset_ready_state):
+                focus.session()
+                focus.connect_test(stand.url)
+                reset()
+                if focus.connected():
+                    return False, reset.__name__ + " kept the connection"
+            setup.mark_for_tests(fetched=True, ready=True)
+            focus.connect_test(stand.url, "yes", "no")
+            focus.ask()
+            if [item.get("outcome") for item in setup.read_requests()] != ["ok"]:
+                return False, "reconnect did not send"
+    finally:
+        stand.close()
+    return True, "no key left, failures propagate, resets disconnect"
+
+
+def check_answers_once():
+    """Each new answer appears once, before the next question, also when a send fails."""
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok", "500"]).start()
+    try:
+        with _Focus() as focus:
+            focus.connect_test(stand.url, "yes", "yes")
+            del focus.shown[:]
+            focus.ask()
+            answers = [i for i, text in enumerate(focus.shown) if ANSWER_TEXT in text]
+            questions = [i for i, text in enumerate(focus.shown) if text.startswith("Send one request")]
+            if len(answers) != 1 or len(questions) != 2 or not questions[0] < answers[0] < questions[1]:
+                return False, "answers at %s, questions at %s" % (answers, questions)
+            del focus.shown[:]
+            message = focus.ask()
+            again = [text for text in focus.shown if ANSWER_TEXT in text]
+            if len(again) != 1 or "Nothing was sent this time." not in again[0]:
+                return False, "stored answer not replayed once"
+            if "No model is connected, so no new request was sent." not in message or len(stand.requests) != 2:
+                return False, "replay sent or lost its stop"
+    finally:
+        stand.close()
+    return True, "one display, stored replay kept"
+
+
+def check_cancel_tail():
+    """A later canceled send keeps the answers and ends with the approved tail."""
+    stand = _Recorder()
+    try:
+        with _Focus() as focus:
+            live = focus.live
+            start = "No further request was sent, and no attempt was used for it. "
+            focus.connect_test(stand.url, "yes", "no")
+            message = focus.ask()
+            if not message.endswith(start + TAIL_LINE):
+                return False, "tail: " + message
+            focus.session()
+            live.route_for_tests(stand.url, FAKE_KEY, None)
+            focus.typing("yes")
+            live.connect_model("gemini")
+            focus.typing("yes", focus.echo_fallback([]))
+            del focus.shown[:]
+            message = focus.ask()
+            records = focus.setup.read_requests()
+            if not message.endswith(start + TAIL_LINE) or [item.get("outcome") for item in records] != ["ok"]:
+                return False, "unavailable input after an answer: " + message
+            if sum(ANSWER_TEXT in text for text in focus.shown) != 1:
+                return False, "the retained answer was not shown once"
+            focus.session()
+            focus.connect_test(stand.url, "no")
+            message = focus.ask()
+            if not message.endswith("Nothing was sent, and no attempt was used. To be asked again, run this cell again."):
+                return False, "zero-answer cancel changed: " + message
+    finally:
+        stand.close()
+    return True, "tail, counts and retained answer"
+
+
+def check_cell3_ownership():
+    """Step 0.1 resets this release's Part 5 helpers and never calls anyone else's."""
+    guard = cell_text(load_nb().cells[2]).split('RELEASE = "rag-v1.3"')[0]
+    release = "/content/try-it-yourself-rag-v1.3/rag/part5/guided"
+    here = str(ROOT / "guided")
+    elsewhere = str(Path(tempfile.mkdtemp(prefix="part5-own-")) / "rag" / "part5" / "guided")
+    names = ("guided.setup", "guided.live", "google.colab")
+    saved = {name: sys.modules.get(name) for name in names}
+    cwd = os.getcwd()
+
+    def run(colab, setup_folder, live_folder):
+        called = []
+        for name, folder, reset in (("guided.setup", setup_folder, "reset_setup_state"),
+                                    ("guided.live", live_folder, "end_connection")):
+            module = types.ModuleType(name)
+            if folder:
+                module.__file__ = os.path.join(folder, name.split(".")[1] + ".py")
+            setattr(module, reset, lambda reset=reset, box=called: box.append(reset))
+            sys.modules[name] = module
+        if colab:
+            sys.modules["google.colab"] = types.ModuleType("google.colab")
+        else:
+            sys.modules.pop("google.colab", None)
+        exec(compile(guard, "cell3-guard", "exec"), {"__name__": "__cell__"})
+        return called
+
+    both = ["reset_setup_state", "end_connection"]
+    cases = (
+        ("local, own", False, here, here, both),
+        ("colab, this release", True, release, release, both),
+        ("local, another folder", False, elsewhere, elsewhere, []),
+        ("local, another part", False, str(ROOT.parent / "part2" / "guided"), None, []),
+        ("colab, another part", True, release.replace("part5", "part2"), release.replace("part5", "part2"), []),
+        ("colab, another release", True, release.replace("v1.3", "v1.2"), release.replace("v1.3", "v1.2"), []),
+        ("colab, not the release folder", True, here, here, []),
+        ("own setup, other live", False, here, elsewhere, ["reset_setup_state"]),
+        ("no module file", False, None, None, []),
+    )
+    try:
+        os.chdir(ROOT)
+        for label, colab, setup_folder, live_folder, expected in cases:
+            found = run(colab, setup_folder, live_folder)
+            if found != expected:
+                return False, "%s called %s" % (label, found)
+    finally:
+        os.chdir(cwd)
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+    # The setup resets do not call a connection that another exercise holds.
+    import guided.setup as setup
+
+    called = []
+    stranger = types.ModuleType("guided.live")
+    stranger.__file__ = os.path.join(elsewhere, "live.py")
+    stranger.end_connection = lambda: called.append("end_connection")
+    kept = sys.modules.get("guided.live")
+    state = (setup._fetched, setup._ready)
+    sys.modules["guided.live"] = stranger
+    try:
+        setup.reset_setup_state()
+        setup.reset_ready_state()
+    finally:
+        setup._fetched, setup._ready = state
+        if kept is None:
+            sys.modules.pop("guided.live", None)
+        else:
+            sys.modules["guided.live"] = kept
+    if called:
+        return False, "a reset called another exercise's connection"
+    return True, "%d guard cases" % len(cases)
+
+
+def check_env_headers_and_proxy():
+    """Environment headers reach live OpenAI only. A stand-in send ignores the proxy."""
+    import httpx2
+    import openai
+
+    names = ("OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
+    planted = {
+        "OPENAI_CUSTOM_HEADERS": "X-Planted: planted-extra-41d",
+        "OPENAI_ORG_ID": "planted-org-41d",
+        "OPENAI_PROJECT_ID": "planted-project-41d",
+    }
+    stand = _Recorder()
+    proxy = _Recorder()
+    real_http = openai.DefaultHttpxClient
+    made, seen = [], []
+
+    def answer(request):
+        seen.append(" ".join(request.headers.values()))
+        return httpx2.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT}}]})
+
+    def client(**kwargs):
+        made.append(dict(kwargs))
+        if mock[0]:
+            kwargs["transport"] = httpx2.MockTransport(answer)
+        return real_http(**kwargs)
+
+    mock = [False]
+    try:
+        with _Focus() as focus:
+            live = focus.live
+            os.environ.update(planted)
+            os.environ["HTTP_PROXY"] = proxy.url[:-3]
+            os.environ.pop("NO_PROXY", None)
+            os.environ.pop("no_proxy", None)
+            openai.DefaultHttpxClient = client
+            for provider in ("gemini", "openai", "ollama"):
+                focus.session()
+                del made[:]
+                before = len(stand.requests)
+                focus.connect_test(stand.url, "yes", "no", provider=provider)
+                focus.ask()
+                got = stand.requests[before:]
+                if len(got) != 1 or proxy.requests:
+                    return False, provider + " stand-in send went through the proxy"
+                if "planted-" in got[0]["headers"] or got[0]["authorization"] != "Bearer " + FAKE_KEY:
+                    return False, provider + " stand-in send carried an environment header"
+                if made != [{"follow_redirects": False, "trust_env": False}]:
+                    return False, "stand-in client options " + repr(made)
+            os.environ.pop("HTTP_PROXY")
+            mock[0] = True
+            for provider in ("openai", "gemini", "ollama"):
+                focus.session()
+                del made[:], seen[:]
+                focus.typing("yes", READER_KEY)
+                live.connect_model(provider)
+                focus.typing("yes", "")
+                focus.ask()
+                # Ollama stays on this computer: no proxy setting applies.
+                options = {"follow_redirects": False}
+                if provider == "ollama":
+                    options["trust_env"] = False
+                if len(seen) != 1 or made != [options]:
+                    return False, provider + " live client options " + repr(made)
+                kept = [mark in seen[0] for mark in ("planted-extra", "planted-org", "planted-project")]
+                if kept != [provider == "openai"] * 3:
+                    return False, provider + " live environment headers " + repr(kept)
+            if {name: os.environ.get(name) for name in names} != planted:
+                return False, "environment not restored exactly"
+
+            # Absent settings stay absent.
+            for name in names:
+                os.environ.pop(name)
+            focus.session()
+            focus.typing("yes", READER_KEY)
+            live.connect_model("gemini")
+            focus.typing("yes", "")
+            focus.ask()
+            if any(name in os.environ for name in names):
+                return False, "an absent setting was created"
+    finally:
+        openai.DefaultHttpxClient = real_http
+        stand.close()
+        proxy.close()
+    return True, "headers only to live OpenAI, no proxy for the stand-in"
+
+
+def check_interrupted_send():
+    """An interrupted send, or a failure after an answer, keeps the connection."""
+    stand = _Recorder()
+    try:
+        with _Focus() as focus:
+            live, setup = focus.live, focus.setup
+
+            def interrupted(*args, **kwargs):
+                raise KeyboardInterrupt()
+
+            focus.connect_test(stand.url, "yes")
+            live._send = interrupted
+            try:
+                live.ask_model("Q1", ("recursive", 500, 0), "because", 5)
+            except KeyboardInterrupt:
+                pass
+            else:
+                return False, "interrupt swallowed"
+            outcomes = [item.get("outcome") for item in setup.settle_unknown()]
+            if live._PROVIDER != "gemini" or live._KEY != FAKE_KEY or outcomes != ["unknown"]:
+                return False, "interrupted send: " + " ".join(outcomes)
+            live._send = focus._live["_send"]
+
+            def failing(*args, **kwargs):
+                raise OSError("after the answer")
+
+            for name, outcome in (("write_requests", "unknown"), ("show_markdown", "ok")):
+                focus.session()
+                focus.connect_test(stand.url, "yes")
+                real = getattr(live, name)
+                if name == "write_requests":
+                    def broken(records, real=real):
+                        if records[-1].get("outcome") == "ok":
+                            raise OSError("after the answer")
+                        real(records)
+                else:
+                    broken = failing
+                setattr(live, name, broken)
+                try:
+                    live.ask_model("Q1", ("recursive", 500, 0), "because", 5)
+                except OSError:
+                    pass
+                else:
+                    return False, name + " failure swallowed"
+                finally:
+                    setattr(live, name, real)
+                outcomes = [item.get("outcome") for item in setup.settle_unknown()]
+                if live._PROVIDER != "gemini" or outcomes != [outcome]:
+                    return False, name + " failure: " + " ".join(outcomes)
+    finally:
+        stand.close()
+    return True, "connection kept, attempt counted"
+
+
 def check_placeholders():
     found = []
     for needle in ("[AUTHOR RUN", "__HELPERS__"):
@@ -5849,6 +6739,16 @@ def run_closure_checks(reader_cells, local, reader_path):
     _record_check("E400", "gemini http 400", check_e400)
     _record_check("P2X", "phase 2 consent failure reset dotenv masking", check_phase2)
     _record_check("RT1", "test route accepts local addresses only", check_test_route)
+    _record_check("RT2", "strict route rules and a refusal keeps state", check_route_rules)
+    _record_check("SEP1", "test and live connections stay apart", check_mode_separation)
+    _record_check("CON1", "one consent one request to a fixed address", check_consent_bound)
+    _record_check("HID1", "hidden input or nothing", check_hidden_input)
+    _record_check("CLN1", "a failure leaves no connection", check_connect_cleanup)
+    _record_check("ANS1", "each answer shown once", check_answers_once)
+    _record_check("CAN1", "cancel tail keeps counts and answers", check_cancel_tail)
+    _record_check("OWN1", "Step 0.1 calls only its own helpers", check_cell3_ownership)
+    _record_check("ENV1", "environment headers and proxy", check_env_headers_and_proxy)
+    _record_check("INT1", "interrupted send keeps the connection", check_interrupted_send)
     _record_check("placeholders", "no author placeholders", check_placeholders)
     _checklist()
 

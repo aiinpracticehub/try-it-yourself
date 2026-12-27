@@ -545,17 +545,27 @@ def install_requirements():
     show_plain("Ready. Continue with Step 0.4.")
 
 
+def _end_own_connection():
+    """End the connection held by this exercise's own live helpers, if they are loaded."""
+    live_mod = sys.modules.get("guided.live")
+    found = getattr(live_mod, "__file__", None)
+    if found and Path(found).resolve().parent == Path(__file__).resolve().parent:
+        live_mod.end_connection()
+
+
 def reset_setup_state():
     """Mark setup unfinished. A later live request needs a new connect step."""
     global _fetched, _ready
     _fetched = False
     _ready = False
+    _end_own_connection()
 
 
 def reset_ready_state():
     """End readiness and keep a successful fetch. Cell 5 uses this first."""
     global _ready
     _ready = False
+    _end_own_connection()
 
 
 def require_ready():
