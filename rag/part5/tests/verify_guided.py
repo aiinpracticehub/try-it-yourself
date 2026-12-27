@@ -26,7 +26,7 @@ BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
 D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
 COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
 RUN1 = "c55b2b40adc5ab29d72d6fd6b70b5320bbbd28ad"
-READER_V14 = "7776c5cef1451bf05e76ba3eabd29df6e5aa88e9e99e9a948b3476e7b57ae778"
+READER_V14 = "aecbfcc5143f7ef03d205dd0133f50bcc472d3c4ba563dce68b36219a2361a27"
 UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
 RELEASE_CELLS = [3, 6, 10, 28, 42, 43]
 RELEASE_CODE_CELLS = [3, 10, 28, 43]
@@ -477,7 +477,7 @@ def main():
             "0.449",
             "0.403",
             "12 months",
-            "No model requests were made in Part 4.",
+            "Part 4 added no request to your attempt record.",
             "Stand-in",
         ]
         missing = [item for item in needed if item not in text]
@@ -1399,8 +1399,8 @@ def check_q5_after_requests():
         return False
     second = "\n".join(shown)
     return (
-        "No model requests were made in Part 4." in first
-        and "No model requests were made in Part 4." not in second
+        "Part 4 added no request to your attempt record." in first
+        and "Part 4 added no request to your attempt record." not in second
     )
 
 
@@ -1724,7 +1724,7 @@ def check_r3():
             and all(item.get("session_id") == "earlier-session" for item in records)
             and shown.count("Shown again from ") == 6
             and "Nothing was sent this time." in shown
-            and "Attempts used: 6 of 6, A restart keeps this count. Answers: 6. Failed: 0." in shown
+            and "Attempts used: 6 of 6. A restart keeps this count. Answers: 6. Failed: 0." in shown
             and "Traceback" not in shown
             and "Live answers received in this session: 0" in text
             and "Stored answers shown again: 6" in text
@@ -1788,7 +1788,7 @@ def check_r4():
         ok = (
             len(stand.requests) == 0
             and len(saved) == 6
-            and "Attempts used: 6 of 6, A restart keeps this count. Answers: 0. Failed: 6." in ask
+            and "Attempts used: 6 of 6. A restart keeps this count. Answers: 0. Failed: 6." in ask
             and "Shown again" not in ask
             and "continue with Step 3.5" in ask
             and "Type yes" not in ask
@@ -3451,7 +3451,10 @@ def check_p5():
         and "Traceback" not in failed_message
         and "Traceback" not in provider_message
         and "The project's command did not finish." in failed_message
-        and "model provider turned on" in provider_message
+        and "The program did not confirm that model providers were off." in provider_message
+        and str(checks._work_dir() / "part5") in provider_message
+        and "Then run Step 4.2 again." in provider_message
+        and "model provider turned on" not in provider_message
         and "Exit code: 3" in failed_detail
         and "Exit code: 0" in provider_detail
         and "SECRET_OUTPUT" not in failed_detail
@@ -3799,8 +3802,8 @@ def check_a6():
         kind == "ok"
         and STOP2_COMPARE in text
         and "**Stop point 2.**" in text
-        and "Next: Part 3 asks a real model" in text
-        and text.find(STOP2_COMPARE) < text.find("**Stop point 2.**") < text.find("Next: Part 3 asks a real model")
+        and "**Going on now?** Part 3 shows how a real model answers." in text
+        and text.find(STOP2_COMPARE) < text.find("**Stop point 2.**") < text.find("**Going on now?** Part 3 shows how a real model answers.")
     )
     return empty and order, "empty first; comparison then stop then Next"
 
@@ -4136,7 +4139,7 @@ def check_n1(reader_cells, reader_path):
     _kind, _stopped, stop2 = _capture_call(checks.checkpoint, 2, "the method mattered")
     _kind, _stopped, stop1 = _capture_call(checks.checkpoint, 1, "the answer never names the product")
     printed = printed and guidance and STOP2_COMPARE in stop2 and STOP1_BLOCK in stop1
-    next_line = "Next: Part 3 asks a real model and needs your own API key. With no key or little time, go to Part 4. It needs no key."
+    next_line = "**Going on now?** Part 3 shows how a real model answers. You can read recorded answers with no key, or ask with your own. With little time, go to Part 4. It needs no key."
     printed = printed and next_line in stop2 and STOP_LINE["next"] not in stop2
     expected_diffs = sorted(set(UX_TEXT_CELLS) | set(RELEASE_CELLS))
     ok = (
@@ -5333,7 +5336,7 @@ def check_rc3():
                     "**Recorded** gemini, gemini-3.5-flash-lite, December 20, 2026. "
                     + setting + " " + str(index) + ".\n\n" + text
                 )
-        expected.append("This is a recording. No request was sent from this notebook. Continue with Part 4.")
+        expected.append("These answers were recorded earlier. Showing them sent no request to a model. Continue with Part 4.")
         summary = []
         real = checks.show_markdown
         checks.show_markdown = lambda text, box=summary: box.append(text)
@@ -5414,7 +5417,7 @@ def check_e400():
             and records[0].get("outcome") == "error"
             and records[0].get("status") == 400
             and "text" not in records[0]
-            and "Attempts used: 1 of 6, A restart keeps this count. Answers: 0. Failed: 1." in text
+            and "Attempts used: 1 of 6. A restart keeps this count. Answers: 0. Failed: 1." in text
             and len(stand.requests) == 1
             and not leaked
         )
