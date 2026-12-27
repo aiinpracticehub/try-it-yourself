@@ -469,7 +469,12 @@ def _caught(live, label, messages):
 
     shown = []
     real_plain = live.show_plain
-    live.show_plain = lambda text, box=shown: box.append(text)
+
+    def capture(text, box=shown, previous=real_plain):
+        box.append(text)
+        previous(text)
+
+    live.show_plain = capture
     if live._TEST.get("active") and live._TEST.get("answers") == []:
         live._TEST["answers"] = ["yes"]
     try:
