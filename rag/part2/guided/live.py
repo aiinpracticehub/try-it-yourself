@@ -54,8 +54,8 @@ _WHAT = {
     ),
     "changed passage": (
         "**What happened.** This was an experiment: you changed a copy of the "
-        "passage in the prompt, and the real policy is still 15 days. If the "
-        "this answer names the same provider and model as the one before, only the passage changed between them. If a RAG system "
+        "passage in the prompt, and the real policy is still 15 days. If this "
+        "answer names the same provider and model as the one before, only the passage changed between them. If a RAG system "
         "searches an index built from the documents, that index must reflect "
         "the updated document for the search to return the new passage."
     ),

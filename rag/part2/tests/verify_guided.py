@@ -43,7 +43,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V6_SHA = "523438b2bcc1d56c1e1c525271c4dc494e2be2c5ca39ca9bc5f57a802c2efe3d"
+READER_V6_SHA = "f8f5d2ce2a1f91ff146ef76b152cb062306dcaa427de727c60d28441396a59b1"
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
@@ -4238,7 +4238,7 @@ def check_rc3():
     text = "\n".join(summary)
     ok = (
         shown_md == expected
-        and shown_plain == ["This is a recording. No request was sent from this notebook."]
+        and shown_plain == ["These answers were recorded earlier. Showing them sent no request to a model."]
         and len(viewed) == 1
         and sent == 0
         and "You viewed recorded answers. No model call was made in this session." in text

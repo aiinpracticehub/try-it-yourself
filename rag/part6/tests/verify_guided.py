@@ -45,7 +45,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "b0a83d31c18e91079935eeaa5e66debb03fbfe4161ef0fdb6c76afb05d1c526d"
+READER_V4_SHA = "48c8584b256687252cfd2e3410fa4557567390d2cc0c37e745f15ba3c76d7552"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_TAG = "rag-v1.2"
@@ -3606,7 +3606,7 @@ def check_rc3():
         summary_text = "\n".join(summary)
         ok = (
             shown_md == expected
-            and shown_plain == ["This is a recording. No request was sent from this notebook."]
+            and shown_plain == ["These answers were recorded earlier. Showing them sent no request to a model."]
             and len(events) == 1
             and len(stand.requests) == 0
             and "You viewed recorded answers. No model call was made in this session." in summary_text
