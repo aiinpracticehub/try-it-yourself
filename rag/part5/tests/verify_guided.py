@@ -5747,7 +5747,7 @@ def run_closure_checks(reader_cells, local, reader_path):
     _record_check("Q7", "cap reached sends nothing", check_q7)
     _record_check("Qcap", "each setting keeps its own three attempts", check_setting_caps)
     _record_check("Q8", "run all without input stops once", check_q8)
-    _record_check("Q9", "timeout is a failure and a reconnect can send", check_q9)
+    _record_check("Q9", "timeout is a failure and the next run sends", check_q9)
     _record_check("Q10", "interrupted block hides the key", check_q10)
     _record_check("Q11", "typed confirmation through standard input", check_q11)
     _record_check("O1", "opening sentences stay truthful", check_o1)
