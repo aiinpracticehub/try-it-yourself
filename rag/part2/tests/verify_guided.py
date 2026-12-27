@@ -190,7 +190,9 @@ def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
         preamble.append(textwrap.dedent(
             """
             import builtins
-            _real_import = builtins.__import__
+            if not hasattr(builtins, "_part2_real_import"):
+                builtins._part2_real_import = builtins.__import__
+            _real_import = builtins._part2_real_import
             def _route_after_import(name, *args, **kwargs):
                 module = _real_import(name, *args, **kwargs)
                 if name in ("guided", "guided.live"):
@@ -203,7 +205,9 @@ def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
                 return module
             builtins.__import__ = _route_after_import
             import openai
-            _OpenAI = openai.OpenAI
+            if not hasattr(openai, "_part2_real_openai"):
+                openai._part2_real_openai = openai.OpenAI
+            _OpenAI = openai._part2_real_openai
             def _guard(**kwargs):
                 base = str(kwargs.get("base_url") or "")
                 allowed = "127.0.0.1" in base or "localhost" in base
