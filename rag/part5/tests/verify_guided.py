@@ -26,10 +26,14 @@ BASELINE = "0cbf113d083b2d01f0ef56693d9a42f40a4dbcbf"
 D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
 COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
 RUN1 = "c55b2b40adc5ab29d72d6fd6b70b5320bbbd28ad"
+PUBLISHED = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
 READER_V14 = "aecbfcc5143f7ef03d205dd0133f50bcc472d3c4ba563dce68b36219a2361a27"
 UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
 RELEASE_CELLS = [3, 6, 10, 28, 42, 43]
 RELEASE_CODE_CELLS = [3, 10, 28, 43]
+# Authorized Phase 1 notebook cells beyond the published rag-v1.1 release.
+# Cell 42 is already in RELEASE_CELLS. This list is not taken from the observed diff.
+PHASE1_CELLS = [1, 2, 4, 53, 57, 60]
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
@@ -4115,6 +4119,18 @@ def check_n1(reader_cells, reader_path):
     for index, (cell, old) in enumerate(zip(current.cells, previous.cells), start=1):
         if cell_text(cell) != cell_text(old) or cell.cell_type != old.cell_type:
             run1_diffs.append(index)
+    published = subprocess.run(
+        ["git", "show", PUBLISHED + ":rag/part5/part5_guided.ipynb"],
+        cwd=_repo(),
+        capture_output=True,
+    )
+    if published.returncode != 0:
+        return False, "published notebook unreadable"
+    published_nb = nbformat.reads(published.stdout.decode("utf-8"), as_version=4)
+    published_run1_diffs = []
+    for index, (cell, old) in enumerate(zip(published_nb.cells, previous.cells), start=1):
+        if cell_text(cell) != cell_text(old) or cell.cell_type != old.cell_type:
+            published_run1_diffs.append(index)
     same = len(current.cells) == len(reader_cells)
     if same:
         for cell, (kind, source) in zip(current.cells, reader_cells):
@@ -4142,11 +4158,13 @@ def check_n1(reader_cells, reader_path):
     next_line = "**Going on now?** Part 3 shows how a real model answers. You can read recorded answers with no key, or ask with your own. With little time, go to Part 4. It needs no key."
     printed = printed and next_line in stop2 and STOP_LINE["next"] not in stop2
     expected_diffs = sorted(set(UX_TEXT_CELLS) | set(RELEASE_CELLS))
+    expected_run1_diffs = sorted(set(RELEASE_CELLS) | set(PHASE1_CELLS))
     ok = (
         same
         and diffs == expected_diffs
         and code_diffs == RELEASE_CODE_CELLS
-        and run1_diffs == RELEASE_CELLS
+        and published_run1_diffs == RELEASE_CELLS
+        and run1_diffs == expected_run1_diffs
         and digest == READER_V14
         and printed
     )
@@ -4397,7 +4415,11 @@ def check_s14():
     if not same:
         return False, fresh_heads
     outside = fresh / "rag" / "part2" / "outside.txt"
-    outside.parent.mkdir(parents=True)
+    # Combined checkouts already contain rag/part2. Reuse that directory
+    # and still add a fresh outside.txt for the negative scope check.
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    if outside.exists():
+        return False, "outside.txt already exists"
     outside.write_text("outside the exercise\n", encoding="utf-8")
     committed = _commit_file(fresh, outside, "Add a file outside the exercise")
     if committed.returncode != 0:
