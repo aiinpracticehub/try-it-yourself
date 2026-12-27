@@ -1,10 +1,17 @@
 # AI in Practice Hub | https://aiinpracticehub.com
 """Show a document, the search, and the two prompts. Scores come from the project."""
 
-from guided.setup import current_session_id, log_event, read_events, require_ready, show_markdown, stop
+import textwrap
+
+from guided.setup import current_session_id, log_event, read_events, require_ready, show_markdown, show_plain, stop
 
 SETTING = ("fixed", 1000, 100)
 _SEARCH = None
+_PROMPT_TITLES = (
+    "Prompt 1: question only",
+    "Prompt 2: question with the policy passage",
+)
+_shown_prompts = 0
 
 
 class Result:
@@ -83,8 +90,25 @@ def find(question):
     return rows
 
 
+def _literal_block(text):
+    wrapped = []
+    for line in str(text).splitlines() or [""]:
+        wrapped.extend(textwrap.wrap(line, width=72) or [""])
+    return "\n".join(wrapped)
+
+
 def show_prompt(messages):
-    """Show the instruction and the user message. Sends nothing."""
+    """Show one titled prompt as literal text. Sends nothing."""
+    global _shown_prompts
     require_ready()
-    show_markdown("**Instruction**\n\n" + str(messages[0].get("content", "")))
-    show_markdown("**Message**\n\n" + str(messages[1].get("content", "")))
+    if _shown_prompts >= len(_PROMPT_TITLES):
+        _shown_prompts = 0
+    title = _PROMPT_TITLES[_shown_prompts]
+    _shown_prompts += 1
+    instruction = str(messages[0].get("content", ""))
+    message = str(messages[1].get("content", ""))
+    show_markdown("**" + title + "**")
+    show_markdown("**Instruction**")
+    show_plain(_literal_block(instruction))
+    show_markdown("**Message**")
+    show_plain(_literal_block(message))
