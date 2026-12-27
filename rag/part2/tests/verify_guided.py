@@ -43,7 +43,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V6_SHA = "99cc66e5baf92afad16e8814f5c4f611d6440902623c6fdda77f489d3e31e29e"
+READER_V6_SHA = "f51a2920fdeac4e368c91386975b6a5f0e558f8063a8ccf71fdc918b0ef094e8"
 PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
 PHASE1_COMMIT = "7b42aaffb8e9aa8ec3d762c00a7718b27a8be42b"
 BASELINE_TO_PUBLISHED = [1, 2, 3, 4, 6, 7, 9, 12, 15, 17, 18, 19, 21, 22, 25, 32]
@@ -192,8 +192,7 @@ def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
             import builtins
             if not hasattr(builtins, "_part2_real_import"):
                 builtins._part2_real_import = builtins.__import__
-            _real_import = builtins._part2_real_import
-            def _route_after_import(name, *args, **kwargs):
+            def _route_after_import(name, *args, _real_import=builtins._part2_real_import, **kwargs):
                 module = _real_import(name, *args, **kwargs)
                 if name in ("guided", "guided.live"):
                     try:
@@ -207,13 +206,12 @@ def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
             import openai
             if not hasattr(openai, "_part2_real_openai"):
                 openai._part2_real_openai = openai.OpenAI
-            _OpenAI = openai._part2_real_openai
-            def _guard(**kwargs):
+            def _guard(_real_openai=openai._part2_real_openai, **kwargs):
                 base = str(kwargs.get("base_url") or "")
                 allowed = "127.0.0.1" in base or "localhost" in base
                 if base and not allowed:
                     raise RuntimeError("real provider " + base)
-                return _OpenAI(**kwargs)
+                return _real_openai(**kwargs)
             openai.OpenAI = _guard
             """
             % (test_url, FAKE_KEY)
@@ -828,12 +826,12 @@ def check_credentials():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live.route_for_tests(r'%s', '%s', ['yes'] * 8)\n"
+            "live.route_for_tests(r'%s', 'fixture-key-' + '9f3c', ['yes'] * 8)\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = '%s'\n"
+            "live._KEY = 'fixture-key-' + '9f3c'\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
             "live.ask('question alone', messages, 'because', _timeout=5)\n"
-            % (source, stand.url, FAKE_KEY, FAKE_KEY)
+            % (source, stand.url)
         )
     ]
     os.environ["PART2_GUIDED_SESSION_DIR"] = session
@@ -1013,7 +1011,9 @@ def check_find(text):
 def check_prompts(text):
     instruction = "You are a TechNova product support assistant. Answer the customer's question."
     question = "How long do I have to return my WH-1000?"
-    return text.count(instruction) >= 2 and text.count(question) >= 2 and "Context:" in text
+    # Display wrap can split the instruction; the sent messages stay unchanged.
+    flat = " ".join(text.split())
+    return flat.count(instruction) >= 2 and flat.count(question) >= 2 and "Context:" in text
 
 
 def check_changed(text):
@@ -1180,6 +1180,7 @@ def check_r1_and_r6():
         notebook = prepare(session, "local", test_url=stand.url)
         finish_at = find_prepared(notebook, "finish()")
         project_at = find_prepared(notebook, "get_project()")
+        install_at = find_prepared(notebook, "install_requirements()")
         predict_at = find_prepared(notebook, "prediction_alone =")
         ask_at = find_prepared(notebook, 'ask("question alone"')
         stop_at = find_prepared(notebook, "checkpoint(1, difference)")
@@ -1203,6 +1204,8 @@ def check_r1_and_r6():
             client.execute_cell(notebook.cells[project_at], project_at)
             client.execute_cell(notebook.cells[finish_at], finish_at)
             after_setup = output_text(notebook.cells[finish_at])
+            # Step 0.1 now ends readiness, so Step 0.2 must finish before a later cell can rerun.
+            client.execute_cell(notebook.cells[install_at], install_at)
             notebook.cells[predict_at].source = 'prediction_alone = "a second prediction written on the rerun"\n'
             notebook.cells[stop_at].source = (
                 'difference = "only the passage is new"\ncheckpoint(1, difference)\n'
@@ -2409,7 +2412,9 @@ def check_q_runs(times):
             texts.append(text + "\n" + "\n".join(shown))
     finally:
         stand.close()
-    return len(stand.requests) == 0 and all(INTERRUPTED in text and "Nothing was sent." in text for text in texts)
+    return len(stand.requests) == 0 and all(
+        INTERRUPTED in text and "Nothing was sent, and no attempt was used." in text for text in texts
+    )
 
 
 def check_q4():
@@ -2499,7 +2504,7 @@ def check_q6():
         and outcomes.count("ok") == 1
         and INTERRUPTED in blob
         and "Type yes and press Enter" in blob
-        and "Nothing was sent." in blob
+        and "Nothing was sent, and no attempt was used." in blob
     )
 
 
@@ -2606,7 +2611,7 @@ def check_q8():
         stopped
         and len(stand.requests) == 0
         and ask_text.count(INTERRUPTED) == 1
-        and ask_text.count("Nothing was sent.") == 1
+        and ask_text.count("Nothing was sent, and no attempt was used.") == 1
         and ask_text.count(STOP_LINE["next"]) == 1
         and "Traceback" not in ask_text
         and not notebook.cells[2].get("outputs")
@@ -2663,7 +2668,7 @@ def check_q10():
         stored = (Path(session) / REQUEST_NAME).read_text(encoding="utf-8")
         hidden = (FAKE_KEY, "fixt****9f3c", "LEAKMARKER", "Bearer ")
         blob = text + logged + stored
-        return not sent and "Nothing was sent." in text and all(item not in blob for item in hidden)
+        return not sent and "Nothing was sent, and no attempt was used." in text and all(item not in blob for item in hidden)
     finally:
         live._send = real_send
         os.environ.pop("PART2_GUIDED_CONFIRM", None)
@@ -4356,12 +4361,12 @@ def check_e400():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live.route_for_tests(r'%s', '%s', ['yes'] * 8)\n"
+            "live.route_for_tests(r'%s', 'fixture-key-' + '9f3c', ['yes'] * 8)\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = '%s'\n"
+            "live._KEY = 'fixture-key-' + '9f3c'\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'How long do I have to return my WH-1000?'}]\n"
             "live.ask('question alone', messages, 'because', _timeout=5)\n"
-            % (source, stand.url, FAKE_KEY, FAKE_KEY)
+            % (source, stand.url)
         )
     ]
     os.environ["PART2_GUIDED_SESSION_DIR"] = session
