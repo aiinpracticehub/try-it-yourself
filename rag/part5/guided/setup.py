@@ -122,7 +122,8 @@ _BLOCK = {
 
 def _secrets():
     found = []
-    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PART5_GUIDED_GETPASS"):
+    fingerprints = []
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"):
         secret = os.environ.get(name, "")
         if len(secret) >= 4:
             found.append(secret)
@@ -132,17 +133,32 @@ def _secrets():
         held = getattr(live_mod, "_KEY", "") or ""
         if len(held) >= 4:
             found.append(held)
+        fingerprints = list(getattr(live_mod, "ended_key_fingerprints", lambda: [])())
     except Exception:
-        pass
-    return found
+        fingerprints = []
+    return found, fingerprints
 
 
 def scrub(text):
     """Drop key values before anything is shown or written."""
+    import hashlib
+
     cleaned = str(text or "")
-    for secret in _secrets():
+    secrets, fingerprints = _secrets()
+    for secret in secrets:
         if secret in cleaned:
             cleaned = cleaned.replace(secret, "[redacted]")
+    for length, digest in fingerprints:
+        if length < 4 or length > len(cleaned):
+            continue
+        start = 0
+        while start <= len(cleaned) - length:
+            piece = cleaned[start : start + length]
+            if hashlib.sha256(piece.encode("utf-8")).hexdigest() == digest:
+                cleaned = cleaned[:start] + "[redacted]" + cleaned[start + length :]
+                start += len("[redacted]")
+            else:
+                start += 1
     return cleaned
 
 
@@ -346,6 +362,13 @@ def _short_commit(folder):
 
 def get_project():
     global _fetched, _part5_on_path
+    reset_setup_state()
+    try:
+        from guided.live import end_connection
+
+        end_connection()
+    except Exception:
+        pass
     if sys.version_info < (3, 12):
         version = ".".join(str(part) for part in sys.version_info[:3])
         stop(
@@ -429,7 +452,7 @@ def show_requirements():
         "model2vec": "Runs the embedding model on this machine.",
         "numpy": "Holds the vectors and does the math.",
         "openai": "The client used only in Part 3.",
-        "python-dotenv": "Reads settings on your own computer.",
+        "python-dotenv": "Installed with the project. This exercise does not use it.",
     }
     lines = ["| Package | Version | Purpose |", "|---|---|---|"]
     for name, version in _requirements():
@@ -448,6 +471,18 @@ def _installed_line():
 
 def install_requirements():
     global _ready
+    _ready = False
+    try:
+        from guided.live import end_connection
+
+        end_connection()
+    except Exception:
+        pass
+    if not _fetched:
+        stop(
+            "next",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 3.1 first.",
+        )
     if not in_colab() and sys.prefix == sys.base_prefix:
         stop(
             "next",
@@ -510,20 +545,31 @@ def install_requirements():
     show_plain("Ready. Continue with Step 0.4.")
 
 
+def reset_setup_state():
+    """Mark setup unfinished. A later live request needs a new connect step."""
+    global _fetched, _ready
+    _fetched = False
+    _ready = False
+
+
+def reset_ready_state():
+    """End readiness and keep a successful fetch. Cell 5 uses this first."""
+    global _ready
+    _ready = False
+
+
 def require_ready():
     if not _fetched or not _ready:
         stop(
             "next",
-            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
-            "then run this cell again.",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 3.1 first.",
         )
     loaded = sys.modules.get("numpy")
     pinned = dict(_requirements())["numpy"]
     if loaded is not None and getattr(loaded, "__version__", "") != pinned:
         stop(
             "next",
-            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
-            "then run this cell again.",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 3.1 first.",
         )
 
 

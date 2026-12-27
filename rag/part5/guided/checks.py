@@ -178,32 +178,59 @@ def _has_q5():
     return any(item["id"] == "Q5" for item in rules["questions"])
 
 
+def _dotenv_blocks_search(folder):
+    """True when a .env entry is present or the name cannot be checked.
+
+    The entry is never opened. FileNotFoundError is the only absent result.
+    """
+    import os
+
+    try:
+        os.lstat(folder / ".env")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _search_child_env():
+    """Child environment for the search-only project command. No generation import."""
+    import os
+
+    env = os.environ.copy()
+    env["GENERATION_PROVIDER"] = ""
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"):
+        env.pop(name, None)
+    env["PYTHON_DOTENV_DISABLED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["HF_HUB_VERBOSITY"] = "error"
+    env["PYTHONWARNINGS"] = "ignore:unauthenticated requests to the HF Hub"
+    return env
+
+
 def run_project(setting):
     require_ready()
     if not _has_q5():
         stop("next", "Add Q5 first, in Step 4.1.")
-    import os
     import subprocess
     import sys
 
-    import generation
-
-    env = os.environ.copy()
-    env.pop("GENERATION_PROVIDER", None)
-    for spec in generation.PROVIDERS.values():
-        if spec.get("key_env"):
-            env.pop(spec["key_env"], None)
-    env["PYTHONUTF8"] = "1"
-    env["HF_HUB_VERBOSITY"] = "error"
-    env["PYTHONWARNINGS"] = "ignore:unauthenticated requests to the HF Hub"
     work_part5 = _work_dir() / "part5"
+    if _dotenv_blocks_search(work_part5):
+        stop(
+            "problem",
+            "The working copy holds an entry named .env, "
+            + str(work_part5)
+            + "/.env, that could turn a model provider on, so this search-only run was not started. The entry was not opened, and this notebook does not change it. Move it out of that folder, then run Step 4.2 again.",
+        )
     result = subprocess.run(
         [sys.executable, "part5_rag.py", *_setting_flags(setting)],
         cwd=work_part5,
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env=env,
+        env=_search_child_env(),
     )
     if result.returncode != 0:
         # The program's own text stays off the screen and out of the log.
@@ -217,9 +244,7 @@ def run_project(setting):
     if "Generator:" not in output or "disabled" not in output.split("Generator:", 1)[1].splitlines()[0]:
         stop(
             "problem",
-            "The program did not confirm that model providers were off. It may have sent requests, so its output is hidden. Check your provider's usage records if available. Before trying again, check "
-            + str(work_part5)
-            + " for a .env file. If one is present, move it to a private folder outside this exercise. Then run Step 4.2 again.",
+            "The project's command did not confirm that model providers are off, and this step is search only. Its output is not shown. Restart the session or the kernel, run Steps 0.1 and 0.2, then run Step 4.2 again.",
             detail="Exit code: " + str(result.returncode),
         )
     name = setting[0] + "-" + str(setting[1]) + "-" + str(setting[2])
