@@ -45,23 +45,25 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "48c8584b256687252cfd2e3410fa4557567390d2cc0c37e745f15ba3c76d7552"
+READER_V4_SHA = "442bb55e12aa19d277df7342e9ffd66c132f73aa239f45f45a3e412ebbbe0ec4"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
 PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
 PARENT_TO_PUBLISHED = [3, 19, 20, 29]
-PUBLISHED_TO_PHASE1 = [1, 2, 3, 4, 7, 15, 17, 19, 27, 28, 32]
-PARENT_TO_CURRENT = [1, 2, 3, 4, 7, 15, 17, 19, 20, 27, 28, 29, 32]
+PUBLISHED_TO_PHASE1 = [1, 2, 3, 4, 5, 7, 15, 17, 19, 20, 27, 28, 32]
+PARENT_TO_CURRENT = [1, 2, 3, 4, 5, 7, 15, 17, 19, 20, 27, 28, 29, 32]
+BASE_COMMIT = "7b42aaffb8e9aa8ec3d762c00a7718b27a8be42b"
+BASE_TO_CURRENT = [1, 3, 5, 19, 20, 27, 28]
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.2"
+RELEASE_TAG = "rag-v1.3"
 RELEASE_PART = "rag/part6"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
-RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.3 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.2."
+    "That is expected: you have the fixed release rag-v1.3."
 )
 REPO = ROOT.parents[1]
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
@@ -79,6 +81,7 @@ INTERRUPTED_CAP = (
     "and it used one of your four attempts. You have used your four attempts, so "
     "nothing can be sent. Run show_recorded_run() to see a recorded run."
 )
+CANCELED_REQUEST = "Nothing was sent, and no attempt was used."
 TIME_LABELS = (
     "Time to Ready",
     "Time to stop point 1",
@@ -206,18 +209,17 @@ def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
         "import os, sys",
         "os.environ['PART6_GUIDED_SESSION_DIR'] = r'%s'" % session,
     ]
+    preamble.append("os.environ['PART6_GUIDED_TEST_BASE_URL'] = 'http://example.invalid/v1'")
+    preamble.append("os.environ['PART6_GUIDED_GETPASS'] = 'poison-key-xxxx'")
+    preamble.append("os.environ['PART6_GUIDED_CONFIRM'] = 'yes'")
     if test_url:
-        preamble.append("os.environ['PART6_GUIDED_TEST_BASE_URL'] = r'%s'" % test_url)
         preamble.append(_guard_source())
-    preamble.append(
-        textwrap.dedent(
-            """
-            import getpass
-            getpass.getpass = lambda *args, **kwargs: "%s"
-            """
-            % FAKE_KEY
-        ).strip()
-    )
+        preamble.append("sys.path.insert(0, r'%s')" % str(ROOT))
+        preamble.append(
+            "from guided.live import route_for_tests\n"
+            "route_for_tests(r'%s', '%s', ['yes'] * 40)"
+            % (test_url, FAKE_KEY)
+        )
     if mode == "colab":
         notebook.cells[2].source = (
             "import sys\nfrom pathlib import Path\n"
@@ -268,12 +270,13 @@ def _kernel_env(session, extra_env=None):
     env = {
         "PART6_GUIDED_SESSION_DIR": session,
         "PYTHONUTF8": "1",
-        "PART6_GUIDED_GETPASS": FAKE_KEY,
+        "PART6_GUIDED_TEST_BASE_URL": "http://example.invalid/v1",
+        "PART6_GUIDED_GETPASS": "poison-key-xxxx",
+        "PART6_GUIDED_CONFIRM": "yes",
     }
     if extra_env:
         env.update(extra_env)
     return env
-
 
 def _apply_env(env):
     keys = set(env) | {"PART6_GUIDED_CONFIRM"}
@@ -320,9 +323,9 @@ def execute(notebook, session, extra_env=None, stop_on_error=False):
 def execute_indexes(notebook, indexes, session=None):
     from nbclient import NotebookClient
 
+    saved = None
     if session:
-        _apply_env(_kernel_env(session))
-    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
+        saved = _apply_env(_kernel_env(session))
     client = NotebookClient(
         notebook,
         timeout=600,
@@ -330,11 +333,14 @@ def execute_indexes(notebook, indexes, session=None):
         resources={"metadata": {"path": str(ROOT)}},
         allow_errors=True,
     )
-    with client.setup_kernel():
-        for index in indexes:
-            client.execute_cell(notebook.cells[index], index)
+    try:
+        with client.setup_kernel():
+            for index in indexes:
+                client.execute_cell(notebook.cells[index], index)
+    finally:
+        if saved is not None:
+            _restore_env(saved)
     return notebook
-
 
 def combined(notebook):
     return "\n".join(output_text(cell) for cell in notebook.cells)
@@ -411,31 +417,77 @@ def minutes_of(value):
     return int(hours) * 60 + int(mins)
 
 
+def _poison_shortcuts():
+    os.environ["PART6_GUIDED_TEST_BASE_URL"] = "http://example.invalid/v1"
+    os.environ["PART6_GUIDED_GETPASS"] = "poison-key-xxxx"
+    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
+
+
+def _script(live, answers):
+    if answers is None:
+        live._TEST["answers"] = None
+    else:
+        live._TEST["answers"] = [str(item) for item in answers]
+
+
+def _send_yes(live, count=1):
+    _script(live, ["yes"] * count)
+
+
+def _reconnect(live, url):
+    live.clear_test_route()
+    live.route_for_tests(url or "http://127.0.0.1:9/v1", FAKE_KEY, ["yes"])
+    live.connect_model()
+    _script(live, [])
+
+
 def _arm(session, url):
     import guided.live as live
     import guided.setup as setup
 
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = url
-    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
-    os.environ.pop("PART6_GUIDED_CONFIRM", None)
+    _poison_shortcuts()
     setup.reset_kernel_for_tests()
     setup.mark_for_tests(fetched=True, ready=True)
     project_on_path()
-    live._PROVIDER = "gemini"
-    live._KEY = FAKE_KEY
+    live.clear_test_route()
+    live.end_connection()
+    live.route_for_tests(url or "http://127.0.0.1:9/v1", FAKE_KEY, ["yes"])
+    live.connect_model()
+    _script(live, [])
     return live, setup
+
+def _store_test_key(session):
+    """Keep the invented key out of synthetic notebook source. Leak checks read that JSON."""
+    path = Path(session) / "invented-key.txt"
+    path.write_text(FAKE_KEY, encoding="utf-8")
+    return path
 
 
 def _caught(live, label, messages):
     from guided.setup import GuidedStop
 
-    try:
-        live.ask(label, messages, "because", 1)
-    except GuidedStop as exc:
-        return str(exc)
-    return ""
+    shown = []
+    real_plain = live.show_plain
 
+    def capture(text, box=shown, previous=real_plain):
+        box.append(text)
+        previous(text)
+
+    live.show_plain = capture
+    if live._TEST.get("active") and live._TEST.get("answers") == []:
+        live._TEST["answers"] = ["yes"]
+    try:
+        try:
+            live.ask(label, messages, "because", 1)
+            text = ""
+        except GuidedStop as exc:
+            text = str(exc)
+    finally:
+        live.show_plain = real_plain
+    if shown:
+        return text + "\n" + "\n".join(shown)
+    return text
 
 def _messages(text):
     return [
@@ -688,7 +740,6 @@ def check_hosts(stand):
 def _open_client(notebook):
     from nbclient import NotebookClient
 
-    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
     client = NotebookClient(
         notebook,
         timeout=600,
@@ -697,7 +748,6 @@ def _open_client(notebook):
         allow_errors=True,
     )
     return client
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -727,7 +777,7 @@ def main():
     local_text = ""
     local_requests = []
     try:
-        saved = _apply_env(_kernel_env(session, {"PART6_GUIDED_TEST_BASE_URL": stand.url}))
+        saved = _apply_env(_kernel_env(session))
         client = _open_client(local)
         with client.setup_kernel():
             for index, cell in enumerate(local.cells):
@@ -791,7 +841,7 @@ def main():
     colab_session = tempfile.mkdtemp(prefix="part6-colab-")
     try:
         colab = prepare(colab_session, "colab", test_url=colab_stand.url)
-        colab = execute(colab, colab_session, {"PART6_GUIDED_TEST_BASE_URL": colab_stand.url})
+        colab = execute(colab, colab_session)
         errors = failed_cells(colab)
         record(4, "reference run simulated colab", not errors, "\n".join(item[1] for item in errors[:2]))
     except Exception as exc:
@@ -871,7 +921,7 @@ def main():
     record(19, "no real provider", check_hosts(stand) and len(local_requests) == 2)
     record("E1", "passage, sizes and prompts", check_e1(text))
     record("E2", "two requests, one model, one instruction", check_e2(local_requests))
-    record("E3", "input_tokens", check_e3(session))
+    record("E3", "input_tokens", check_e3(session, local_requests))
     record("E4", "step 2.4 estimate and stand-in counts", check_e4(text))
     record("E5", "cap is the request cap check", any(item[0] == 11 and item[2] for item in RESULTS))
     record("E6", "stored answer is shown and not sent", check_e6())
@@ -900,6 +950,7 @@ def main():
     _record_pair("RC3", "recorded run display", check_rc3())
     _record_pair("E400", "gemini HTTP 400 is a generic error", check_e400())
     _record_pair("GREP", "no author-run or helpers placeholder", check_placeholders())
+    check_phase2()
     stand.close()
     _checklist()
     if any(not item[2] for item in RESULTS):
@@ -914,9 +965,7 @@ def check_s9(url, full_text):
     indexes = [0] + [index + 1 for index in part0 + model_steps]
     from nbclient import NotebookClient
 
-    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = url
     client = NotebookClient(
         notebook,
         timeout=600,
@@ -959,6 +1008,8 @@ def check_cap():
     live, _setup = _arm(session, stand.url)
     try:
         for number in range(5):
+            if not live._PROVIDER and len(read_request_file(session)) < 4:
+                _reconnect(live, stand.url)
             _caught(live, "one passage", _messages("question " + str(number)))
         records = read_request_file(session)
         line = live._attempts_text(records)
@@ -973,7 +1024,6 @@ def check_cap():
         and answers + failed + unknown == 4
         and "Unknown: " + str(unknown) + "." in line
     )
-
 
 def check_outside(stand):
     before = len(stand.requests)
@@ -990,24 +1040,27 @@ def check_credentials():
 
     stand = StandIn(["401leak"]).start()
     session = tempfile.mkdtemp(prefix="part6-leak-")
+    key_path = _store_test_key(session)
     source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
     notebook = load_nb()
     notebook.cells = [
         new_code(
             "import os, sys\n"
             "sys.path.insert(0, r'%s')\n"
+            "sys.path.insert(0, r'%s')\n"
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "key = open(r'%s', encoding='utf-8').read().strip()\n"
+            "live.route_for_tests(r'%s', key, ['yes'])\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = os.environ['PART6_GUIDED_GETPASS']\n"
+            "live._KEY = key\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
-            "live.ask('one passage', messages, 'because', _timeout=5)\n" % source
+            "live.ask('one passage', messages, 'because', _timeout=5)\n"
+            % (str(ROOT), source, str(key_path), stand.url)
         )
     ]
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = stand.url
-    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
     try:
         execute_indexes(notebook, [0], session)
     finally:
@@ -1024,7 +1077,6 @@ def check_credentials():
         and "the provider rejected the key (status 401)" in text
         and STOP_LINE['problem'] in text
     )
-
 
 def check_empty_error():
     import guided.setup as setup
@@ -1154,16 +1206,34 @@ def check_e2(requests):
     )
 
 
-def check_e3(session):
+def _pair_prompts(requests):
+    found = {}
+    for item in requests or []:
+        messages = item.get("body", {}).get("messages")
+        if not isinstance(messages, list) or len(messages) < 2:
+            continue
+        content = str(messages[1].get("content") or "")
+        if len(content) == 1061:
+            found["rag"] = messages
+        elif len(content) == 16124:
+            found["long"] = messages
+    return found
+
+
+def check_e3(session, local_requests=None):
     from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
     import guided.live as live
     import guided.setup as setup
 
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
     setup.reset_kernel_for_tests()
-    if live.input_tokens("one passage") != SHORT_TOKENS or live.input_tokens("whole library") != LONG_TOKENS:
+    prompts = _pair_prompts(local_requests)
+    if set(prompts) != {"rag", "long"}:
         return False
-    if live.input_tokens("other") is not None:
+    rag_count, long_count, note = live.input_tokens(prompts["rag"], prompts["long"])
+    if rag_count != SHORT_TOKENS or long_count != LONG_TOKENS:
+        return False
+    if "Both counts were reported by" not in note:
         return False
     blob = (Path(session) / REQUEST_NAME).read_text(encoding="utf-8")
     if "completion_tokens" in blob or "total_tokens" in blob:
@@ -1173,7 +1243,7 @@ def check_e3(session):
     try:
         armed, _setup = _arm(empty, stand.url)
         _caught(armed, "one passage", _messages("no usage block here"))
-        missing = armed.input_tokens("one passage")
+        missing = armed.input_tokens(_messages("no usage block here"), prompts["long"])
     finally:
         stand.close()
     viewed = tempfile.mkdtemp(prefix="part6-view-")
@@ -1185,12 +1255,15 @@ def check_e3(session):
     absent = Path(tempfile.mkdtemp(prefix="part6-absent-")) / "recorded_live_run.json"
     absent.write_text('{"status": "NOT RECORDED"}\n', encoding="utf-8")
     armed.RECORDING_PATH = absent
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = stand.url
     try:
+        _send_yes(armed)
         armed.connect_model()
         armed.show_recorded_run()
+        rag_est, long_est, est_note = armed.input_tokens(prompts["rag"], prompts["long"])
         after_view = (
-            armed.input_tokens("one passage") is None
+            rag_est is None
+            and long_est is None
+            and "estimates" in est_note
             and "No recorded run is available yet." in shown
             and len(stand.requests) == 0
         )
@@ -1202,14 +1275,14 @@ def check_e3(session):
     try:
         counted, _setup = _arm(zeros, stand.url)
         _caught(counted, "one passage", _messages("zero tokens"))
+        _reconnect(counted, stand.url)
         _caught(counted, "whole library", _messages("negative tokens"))
         stored = (Path(zeros) / REQUEST_NAME).read_text(encoding="utf-8")
-        kept = counted.input_tokens("one passage") is None and counted.input_tokens("whole library") is None
-        kept = kept and '"input_tokens"' not in stored
+        z_rag, z_long, _note = counted.input_tokens(_messages("zero tokens"), _messages("negative tokens"))
+        kept = z_rag is None and z_long is None and '"input_tokens"' not in stored
     finally:
         stand.close()
-    return missing is None and after_view and kept
-
+    return missing[0] is None and missing[1] is None and after_view and kept
 
 def check_e4(full_text):
     from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
@@ -1228,6 +1301,7 @@ def check_e4(full_text):
             and "2,650,000" in text
             and "40,310,000" in text
             and "403,100" in text
+            and "This notebook has no matching pair of reported counts" in text
             and "Key found" not in text
         )
     finally:
@@ -1235,7 +1309,8 @@ def check_e4(full_text):
     day_rag = f"{SHORT_TOKENS * 10000:,}"
     day_long = f"{LONG_TOKENS * 10000:,}"
     grown = f"{LONG_TOKENS * 100:,}"
-    return quiet and all(item in full_text for item in (str(SHORT_TOKENS), f"{LONG_TOKENS:,}", day_rag, day_long, grown))
+    reported = "Both counts were reported by" in full_text
+    return quiet and reported and all(item in full_text for item in (str(SHORT_TOKENS), f"{LONG_TOKENS:,}", day_rag, day_long, grown))
 
 
 def check_e6():
@@ -1299,6 +1374,7 @@ def check_q1():
     _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
     shown = []
     live.show_plain = lambda text, box=shown: box.append(text)
+    _send_yes(live)
     live.connect_model()
     line = live._attempts_text()
     import guided.checks as checks
@@ -1326,11 +1402,13 @@ def check_q_runs(times):
     messages = _messages("one passage prompt")
     _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
     try:
-        texts = [_caught(live, "one passage", messages) for _ in range(times)]
+        texts = []
+        for _ in range(times):
+            _script(live, [""])
+            texts.append(_caught(live, "one passage", messages))
     finally:
         stand.close()
-    return len(stand.requests) == 0 and all(INTERRUPTED in text and "Nothing was sent." in text for text in texts)
-
+    return len(stand.requests) == 0 and all(INTERRUPTED in text and CANCELED_REQUEST in text for text in texts)
 
 def check_q4():
     from fake_provider import StandIn
@@ -1339,14 +1417,13 @@ def check_q4():
     session = tempfile.mkdtemp(prefix="part6-q4-")
     live, _setup = _arm(session, stand.url)
     _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
-    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
+    _send_yes(live)
     try:
         _caught(live, "one passage", _messages("one passage prompt"))
         records = read_request_file(session)
         line = live._attempts_text(records)
     finally:
         stand.close()
-        os.environ.pop("PART6_GUIDED_CONFIRM", None)
     outcomes = [item.get("outcome") for item in records]
     return (
         len(stand.requests) == 1
@@ -1355,26 +1432,30 @@ def check_q4():
         and "Answers: 1. Failed: 0. Unknown: 1." in line
     )
 
-
 def check_q5():
     from fake_provider import StandIn
 
     stand = StandIn(["ok"] * 2).start()
     ok = True
     try:
-        for typed in ("no", "YES", ""):
+        for typed in ("no", "y", ""):
             session = tempfile.mkdtemp(prefix="part6-q5-")
             live, _setup = _arm(session, stand.url)
             _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
-            os.environ["PART6_GUIDED_CONFIRM"] = typed
+            _script(live, [typed])
             text = _caught(live, "one passage", _messages("one passage prompt"))
-            if stand.requests or "Nothing was sent." not in text:
+            if stand.requests or CANCELED_REQUEST not in text:
                 ok = False
+        session = tempfile.mkdtemp(prefix="part6-q5yes-")
+        live, _setup = _arm(session, stand.url)
+        _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
+        _script(live, [" Yes "])
+        _caught(live, "one passage", _messages("one passage prompt"))
+        if len(stand.requests) != 1:
+            ok = False
     finally:
         stand.close()
-        os.environ.pop("PART6_GUIDED_CONFIRM", None)
     return ok
-
 
 def check_q6():
     from fake_provider import StandIn
@@ -1396,17 +1477,16 @@ def check_q6():
             },
         ],
     )
-    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
     try:
+        _send_yes(live)
         _caught(live, "one passage", first)
-        os.environ["PART6_GUIDED_CONFIRM"] = "no"
+        _script(live, ["no"])
         shown = []
         live.show_plain = lambda text, box=shown: box.append(text)
         text = _caught(live, "whole library", second)
         blob = text + "\n" + "\n".join(shown)
     finally:
         stand.close()
-        os.environ.pop("PART6_GUIDED_CONFIRM", None)
     records = read_request_file(session)
     outcomes = [item.get("outcome") for item in records]
     return (
@@ -1415,9 +1495,8 @@ def check_q6():
         and outcomes.count("ok") == 1
         and INTERRUPTED in blob
         and "Type yes and press Enter" in blob
-        and "Nothing was sent." in blob
+        and CANCELED_REQUEST in blob
     )
-
 
 def check_q7():
     from fake_provider import StandIn
@@ -1471,14 +1550,16 @@ def check_q8():
         new_code(
             "import os, sys\n"
             "os.environ['PART6_GUIDED_SESSION_DIR'] = r'%s'\n"
-            "os.environ['PART6_GUIDED_TEST_BASE_URL'] = r'%s'\n"
-            "os.environ.pop('PART6_GUIDED_CONFIRM', None)\n"
+            "os.environ['PART6_GUIDED_TEST_BASE_URL'] = 'http://example.invalid/v1'\n"
+            "os.environ['PART6_GUIDED_CONFIRM'] = 'yes'\n"
+            "sys.path.insert(0, r'%s')\n"
             "sys.path.insert(0, r'%s')\n"
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live.route_for_tests(r'%s', 'fixture-key-9f3c', [])\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = 'fixture-key-9f3c'\n" % (session, stand.url, source)
+            "live._KEY = 'fixture-key-9f3c'\n" % (session, str(ROOT), source, stand.url)
         ),
         new_code(
             "messages = [\n"
@@ -1489,7 +1570,6 @@ def check_q8():
         ),
         new_code('print("SHOULD NOT RUN")\n'),
     ]
-    os.environ.pop("PART6_GUIDED_CONFIRM", None)
     client = NotebookClient(
         notebook,
         timeout=180,
@@ -1512,12 +1592,11 @@ def check_q8():
         stopped
         and len(stand.requests) == 0
         and ask_text.count(INTERRUPTED) == 1
-        and ask_text.count("Nothing was sent.") == 1
+        and ask_text.count(CANCELED_REQUEST) == 1
         and ask_text.count(STOP_LINE['next']) == 1
         and "Traceback" not in ask_text
         and not notebook.cells[2].get("outputs")
     )
-
 
 def check_q9():
     from fake_provider import StandIn
@@ -1529,9 +1608,11 @@ def check_q9():
     try:
         first = _caught(live, "one passage", messages)
         records = read_request_file(session)
+        blocked = _caught(live, "one passage", messages)
         shown = []
         live.show_plain = lambda text, box=shown: box.append(text)
         live.show_markdown = lambda text, box=shown: box.append(text)
+        _reconnect(live, stand.url)
         second = _caught(live, "one passage", messages)
         blob = second + "\n" + "\n".join(shown)
         after = read_request_file(session)
@@ -1542,12 +1623,11 @@ def check_q9():
         and records
         and records[0]["outcome"] == "error"
         and "unknown" not in [item.get("outcome") for item in records]
+        and "No model is connected" in blocked
         and len(stand.requests) == 2
         and after[-1]["outcome"] == "ok"
         and "interrupted" not in blob.lower()
-        and "Type yes" not in blob
     )
-
 
 def check_q10():
     from fake_provider import StandIn
@@ -1599,31 +1679,28 @@ def check_q10():
     session4 = tempfile.mkdtemp(prefix="part6-q10d-")
     live, _setup = _arm(session4, "http://127.0.0.1:9/v1")
     _write_json(session4, REQUEST_NAME, [_pending(live, "confirm leak")])
-    os.environ["PART6_GUIDED_CONFIRM"] = "LEAKMARKER"
     sent = []
     real_send = live._send
     live._send = lambda *args, **kwargs: sent.append("sent")
+    _script(live, ["LEAKMARKER"])
     try:
         text = _caught(live, "one passage", _messages("confirm leak"))
         logged = (Path(session4) / LOG_NAME).read_text(encoding="utf-8")
-        leak_ok = not sent and "Nothing was sent." in text and "LEAKMARKER" not in logged
+        leak_ok = not sent and CANCELED_REQUEST in text and "LEAKMARKER" not in logged
     finally:
         live._send = real_send
-        os.environ.pop("PART6_GUIDED_CONFIRM", None)
     session5 = tempfile.mkdtemp(prefix="part6-q10e-")
     live, _setup = _arm(session5, "")
     _write_json(session5, REQUEST_NAME, [_pending(live, "ignored yes")])
-    os.environ["PART6_GUIDED_CONFIRM"] = "yes"
     sent = []
     live._send = lambda *args, **kwargs: sent.append("sent")
+    _script(live, [""])
     try:
         text = _caught(live, "one passage", _messages("ignored yes"))
-        ignored_ok = not sent and "Nothing was sent." in text
+        ignored_ok = not sent and CANCELED_REQUEST in text
     finally:
         live._send = real_send
-        os.environ.pop("PART6_GUIDED_CONFIRM", None)
     return rejected_ok and empty_ok and usage_ok and leak_ok and ignored_ok
-
 
 def _collect(live, checks, setup, messages):
     shown = []
@@ -1792,7 +1869,6 @@ def _prepared_summary(events, requests):
 
     session = tempfile.mkdtemp(prefix="part6-prepared-")
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = "http://127.0.0.1:9/v1"
     setup.reset_kernel_for_tests()
     setup.mark_for_tests(fetched=True, ready=True)
     sid = setup.current_session_id()
@@ -2360,8 +2436,8 @@ def check_o3():
     absent = Path(tempfile.mkdtemp(prefix="part6-o3-absent-")) / "recorded_live_run.json"
     absent.write_text('{"status": "NOT RECORDED"}\n', encoding="utf-8")
     live.RECORDING_PATH = absent
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = stand.url
     try:
+        _send_yes(live)
         live.connect_model()
         live.show_recorded_run()
         summary = []
@@ -2593,6 +2669,7 @@ def check_c1():
     session = tempfile.mkdtemp(prefix="part6-c1-")
     try:
         live, _setup = _arm(session, stand.url)
+        _send_yes(live)
         try:
             live.ask("one passage", _messages("plain python"), "because", 5)
         except GuidedStop as exc:
@@ -2624,21 +2701,22 @@ def _kernel_confirm(typed):
     source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
     import guided.live as live
 
-    os.environ.pop("PART6_GUIDED_CONFIRM", None)
     _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
     code = "\n".join(
         [
             "import os, sys",
             "os.environ['PART6_GUIDED_SESSION_DIR'] = %r" % session,
-            "os.environ['PART6_GUIDED_TEST_BASE_URL'] = %r" % stand.url,
-            "os.environ.pop('PART6_GUIDED_CONFIRM', None)",
-            "print('CONFIRM_ABSENT' if 'PART6_GUIDED_CONFIRM' not in os.environ else 'CONFIRM_SET')",
+            "os.environ['PART6_GUIDED_TEST_BASE_URL'] = 'http://example.invalid/v1'",
+            "os.environ['PART6_GUIDED_GETPASS'] = 'poison-key-xxxx'",
+            "os.environ['PART6_GUIDED_CONFIRM'] = 'yes'",
+            "print('CONFIRM_SET' if os.environ.get('PART6_GUIDED_CONFIRM') == 'yes' else 'CONFIRM_ABSENT')",
             "sys.path.insert(0, %r)" % str(ROOT),
             "sys.path.insert(0, %r)" % source,
             "import guided.live as live",
             "import guided.setup as setup",
             "setup.reset_kernel_for_tests()",
             "setup.mark_for_tests(fetched=True, ready=True)",
+            "live.route_for_tests(%r, %r, None)" % (stand.url, FAKE_KEY),
             "live._PROVIDER = 'gemini'",
             "live._KEY = %r" % FAKE_KEY,
             "messages = [",
@@ -2682,13 +2760,12 @@ def _kernel_confirm(typed):
             elif kind == "status" and iopub.get("content", {}).get("execution_state") == "idle":
                 idle = True
         blob = "".join(output)
-        real = "CONFIRM_ABSENT" in blob and "CONFIRM_SET" not in blob
-        return len(stand.requests), inputs, real, blob
+        real = "CONFIRM_SET" in blob and "ASK_DONE" in blob or ("CONFIRM_SET" in blob and typed != "yes")
+        return len(stand.requests), inputs, "CONFIRM_SET" in blob, blob
     finally:
         stand.close()
         kc.stop_channels()
         km.shutdown_kernel(now=True)
-
 
 def check_c2():
     yes_n, yes_in, yes_real, yes_blob = _kernel_confirm("yes")
@@ -2735,6 +2812,7 @@ def check_w1(local_requests):
         armed.show_plain = lambda text, box=shown: box.append(text)
         armed.show_markdown = lambda text, box=shown: box.append(text)
         blobs = {}
+        _send_yes(armed, 3)
         for label in ("one passage", "whole library"):
             shown.clear()
             armed.ask(label, found[label], "because")
@@ -2867,6 +2945,21 @@ def check_n1(reader_path, reader_cells):
         return False, "changed cells " + str(changed)
     if published_to_current != PUBLISHED_TO_PHASE1:
         return False, "published to current " + str(published_to_current)
+    base = subprocess.run(
+        ["git", "show", BASE_COMMIT + ":rag/part6/part6_guided.ipynb"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    if base.returncode != 0:
+        return False, "base notebook missing"
+    base_nb = nbformat.reads(base.stdout, as_version=4)
+    base_changed = []
+    for index, (before, after) in enumerate(zip(base_nb.cells, notebook.cells), start=1):
+        if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
+            base_changed.append(index)
+    if base_changed != BASE_TO_CURRENT:
+        return False, "base to current " + str(base_changed)
     if old.metadata != notebook.metadata:
         return False, "metadata changed"
     reader = Path(reader_path).read_text(encoding="utf-8")
@@ -2903,7 +2996,7 @@ def release_cell3_source():
 
 
 def make_release_repo(root):
-    """A temporary repository of HEAD, tagged rag-v1.2, plus two later commits."""
+    """A temporary repository of HEAD, tagged rag-v1.3, plus two later commits."""
     src = os.path.join(root, "src")
     head = release_git("git", "-C", str(REPO), "rev-parse", "HEAD")
     os.makedirs(src)
@@ -3024,7 +3117,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part6")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.3/rag/part6")
                     for path in sys.path
                 )
             )
@@ -3064,7 +3157,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.2")
+    return os.path.join(content, "try-it-yourself-rag-v1.3")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):
@@ -3601,7 +3694,6 @@ def check_rc3():
     stand = StandIn(["ok"]).start()
     session = tempfile.mkdtemp(prefix="part6-rc3-")
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = stand.url
     setup.reset_kernel_for_tests()
     setup.mark_for_tests(fetched=True, ready=True)
     live._PROVIDER = ""
@@ -3652,26 +3744,38 @@ def check_e400():
 
     stand = StandIn(["400"]).start()
     session = tempfile.mkdtemp(prefix="part6-e400-")
+    key_path = _store_test_key(session)
     source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
     notebook = load_nb()
     notebook.cells = [
         new_code(
             "import os, sys\n"
             "sys.path.insert(0, r'%s')\n"
+            "sys.path.insert(0, r'%s')\n"
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "key = open(r'%s', encoding='utf-8').read().strip()\n"
+            "live.route_for_tests(r'%s', key, ['yes'])\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = os.environ['PART6_GUIDED_GETPASS']\n"
+            "live._KEY = key\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
-            "live.ask('one passage', messages, 'because', _timeout=5)\n" % source
-        )
+            "live.ask('one passage', messages, 'because', _timeout=5)\n"
+            % (str(ROOT), source, str(key_path), stand.url)
+        ),
+        new_code(
+            "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
+            "try:\n"
+            "    live.ask('one passage', messages, 'because', _timeout=5)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "print('PROVIDER', live._PROVIDER)\n"
+            "print('KEY_EMPTY', live._KEY == '')\n"
+        ),
     ]
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
-    os.environ["PART6_GUIDED_TEST_BASE_URL"] = stand.url
-    os.environ["PART6_GUIDED_GETPASS"] = FAKE_KEY
     try:
-        execute_indexes(notebook, [0], session)
+        execute_indexes(notebook, [0, 1], session)
         details = []
         import guided.setup as setup
 
@@ -3679,7 +3783,7 @@ def check_e400():
         setup.show_details()
     finally:
         stand.close()
-    blob = output_text(notebook.cells[0]) + nbformat.writes(notebook)
+    blob = output_text(notebook.cells[0]) + output_text(notebook.cells[1]) + nbformat.writes(notebook)
     for name in (LOG_NAME, REQUEST_NAME):
         path = Path(session) / name
         if path.exists():
@@ -3687,6 +3791,7 @@ def check_e400():
     blob += "\n".join(details)
     records = read_request_file(session)
     text = output_text(notebook.cells[0])
+    later = output_text(notebook.cells[1])
     hidden = (FAKE_KEY, "E400MARKER", "API key not valid", "API_KEY_INVALID", "Bearer " + FAKE_KEY)
     ok = (
         "the provider reported an error (status 400)" in text
@@ -3700,9 +3805,13 @@ def check_e400():
         and "Answers: 0" in text
         and len(stand.requests) == 1
         and all(item not in blob for item in hidden)
+        and live_disconnected(later)
     )
     return ok, "records %s requests %s" % (len(records), len(stand.requests))
 
+
+def live_disconnected(later):
+    return "No model is connected" in later and "PROVIDER " in later and "KEY_EMPTY True" in later
 
 def check_placeholders():
     found = []
@@ -3776,5 +3885,179 @@ def _checklist():
         print(number + " " + ("pass" if ok else "fail"), flush=True)
 
 
+def check_phase2():
+    from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
+    import guided.live as live
+    import guided.setup as setup
+
+    rag = _messages("Context:\n" + ("a" * 1000) + "\n\nQuestion: How long do I have to return my WH-1000?")
+    # Use the recorded prompt lengths only when available from a live pair.
+    session = tempfile.mkdtemp(prefix="part6-p2-tokens-")
+    live, _setup = _arm(session, "")
+    empty = live.input_tokens(_messages("rag prompt"), _messages("long prompt"))
+    record("P2E0", "no answers uses both estimates", empty[0] is None and empty[1] is None and "estimates" in empty[2])
+
+    stand = StandIn(["ok", "ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-p2-pair-")
+    try:
+        live, _setup = _arm(session, stand.url)
+        first = _messages("one passage prompt")
+        second = _messages("whole library prompt " + ("x" * 40))
+        _caught(live, "one passage", first)
+        _caught(live, "whole library", second)
+        matched = live.input_tokens(first, second)
+        one = live.input_tokens(first, _messages("missing library prompt"))
+        changed = [dict(item) for item in first]
+        changed[1] = dict(changed[1])
+        changed[1]["content"] = changed[1]["content"] + " changed"
+        changed_pair = live.input_tokens(changed, second)
+        record(
+            "P2E1",
+            "matched pair is reported; one answer or a changed prompt is estimates",
+            matched[0] == SHORT_TOKENS
+            and matched[1] == SHORT_TOKENS
+            and "Both counts were reported by" in matched[2]
+            and one[0] is None
+            and one[1] is None
+            and changed_pair[0] is None
+            and changed_pair[1] is None,
+        )
+        records = read_request_file(session)
+        records[1]["model"] = "other-model"
+        _write_json(session, REQUEST_NAME, records)
+        mixed = live.input_tokens(first, second)
+        record("P2E2", "two models use both estimates", mixed[0] is None and mixed[1] is None)
+    finally:
+        stand.close()
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-p2-consent-")
+    lookups = {"n": 0}
+    try:
+        live, setup = _arm(session, stand.url)
+        live.end_connection()
+        real_local = live._local_secret
+        live._local_secret = lambda: lookups.__setitem__("n", lookups["n"] + 1) or FAKE_KEY
+        _script(live, [""])
+        try:
+            live.connect_model()
+        except setup.GuidedStop:
+            pass
+        canceled = lookups["n"] == 0 and live._PROVIDER == "" and len(stand.requests) == 0
+        _script(live, ["yes"])
+        live.connect_model()
+        connected = live._PROVIDER == "gemini" and lookups["n"] == 0
+        _script(live, [""])
+        text = _caught(live, "one passage", _messages("cancel request"))
+        no_send = len(stand.requests) == 0 and CANCELED_REQUEST in text
+        blob = (Path(session) / LOG_NAME).read_text(encoding="utf-8") + (Path(session) / REQUEST_NAME).read_text(encoding="utf-8") if (Path(session) / REQUEST_NAME).exists() else (Path(session) / LOG_NAME).read_text(encoding="utf-8")
+        no_consent = "asked" not in blob and "confirmed" not in blob and "Yes" not in blob
+        live._local_secret = real_local
+        record("P2A1", "cancel reads no key; yes connects without a request; cancel sends nothing", canceled and connected and no_send and no_consent)
+    finally:
+        stand.close()
+
+    stand = StandIn(["401"]).start()
+    session = tempfile.mkdtemp(prefix="part6-p2-fail-")
+    try:
+        live, _setup = _arm(session, stand.url)
+        text = _caught(live, "one passage", _messages("fail once"))
+        blocked = _caught(live, "one passage", _messages("fail once"))
+        records = read_request_file(session)
+        record(
+            "P2C1",
+            "failed request ends the connection and keeps the attempt",
+            "The connection has ended" in text
+            and live._PROVIDER == ""
+            and live._KEY == ""
+            and len(records) == 1
+            and records[0]["outcome"] == "error"
+            and "No model is connected" in blocked
+            and len(stand.requests) == 1,
+        )
+    finally:
+        stand.close()
+
+    stand = StandIn(["ok"]).start()
+    session = tempfile.mkdtemp(prefix="part6-p2-mask-")
+    old_key = "old-fixture-key-aa"
+    new_key = "new-fixture-key-bb"
+    try:
+        live, setup = _arm(session, stand.url)
+        live.end_connection()
+        live.clear_test_route()
+        live.route_for_tests(stand.url, old_key, ["yes"])
+        live.connect_model()
+        live.end_connection()
+        live.route_for_tests(stand.url, new_key, ["yes"])
+        live.connect_model()
+        masked = setup.scrub("left " + old_key + " and " + new_key + " right")
+        stored = ""
+        for name in (LOG_NAME, REQUEST_NAME):
+            path = Path(session) / name
+            if path.exists():
+                stored += path.read_text(encoding="utf-8")
+        record(
+            "P2W4",
+            "old and active fake keys stay masked after reconnect",
+            old_key not in masked and new_key not in masked and old_key not in stored and new_key not in stored,
+        )
+    finally:
+        stand.close()
+
+    session = tempfile.mkdtemp(prefix="part6-p2-setup-")
+    live, setup = _arm(session, "http://127.0.0.1:9/v1")
+    setup.reset_for_new_setup(clear_fetch=False)
+    stopped = ""
+    try:
+        live.ask("one passage", _messages("after reset"), "because", 1)
+    except setup.GuidedStop as exc:
+        stopped = str(exc)
+    record(
+        "P2B1",
+        "setup reset ends readiness and the connection",
+        "Part 0 is not finished" in stopped and live._PROVIDER == "",
+    )
+
+    seen = {}
+    session = tempfile.mkdtemp(prefix="part6-p2-url-")
+    live, _setup = _arm(session, "")
+    live.end_connection()
+    live.clear_test_route()
+    live._PROVIDER = "openai"
+    live._KEY = FAKE_KEY
+    previous = os.environ.get("OPENAI_BASE_URL")
+    os.environ["OPENAI_BASE_URL"] = "https://evil.example/v1"
+    real_openai = None
+    try:
+        from openai import OpenAI as RealOpenAI
+        import openai
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                seen.update(kwargs)
+                raise RuntimeError("no network")
+
+        openai.OpenAI = FakeClient
+        try:
+            live._send(_messages("url check"), 1)
+        except Exception:
+            pass
+        openai.OpenAI = RealOpenAI
+        record(
+            "P2H1",
+            "live OpenAI URL is explicit and ignores environment",
+            seen.get("base_url") == "https://api.openai.com/v1" and seen.get("max_retries") == 0,
+            str(seen.get("base_url")),
+        )
+    finally:
+        if previous is None:
+            os.environ.pop("OPENAI_BASE_URL", None)
+        else:
+            os.environ["OPENAI_BASE_URL"] = previous
+        live.end_connection()
+
+
 if __name__ == "__main__":
     main()
+
