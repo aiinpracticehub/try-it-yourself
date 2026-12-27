@@ -45,7 +45,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "3e4372fe14b12d1bd461b5f2f87827e66734845d6460aea8ae2375905dce4c78"
+READER_V4_SHA = "442bb55e12aa19d277df7342e9ffd66c132f73aa239f45f45a3e412ebbbe0ec4"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
 PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
 PARENT_TO_PUBLISHED = [3, 19, 20, 29]
@@ -81,6 +81,7 @@ INTERRUPTED_CAP = (
     "and it used one of your four attempts. You have used your four attempts, so "
     "nothing can be sent. Run show_recorded_run() to see a recorded run."
 )
+CANCELED_REQUEST = "Nothing was sent, and no attempt was used."
 TIME_LABELS = (
     "Time to Ready",
     "Time to stop point 1",
@@ -456,16 +457,32 @@ def _arm(session, url):
     _script(live, [])
     return live, setup
 
+def _store_test_key(session):
+    """Keep the invented key out of synthetic notebook source. Leak checks read that JSON."""
+    path = Path(session) / "invented-key.txt"
+    path.write_text(FAKE_KEY, encoding="utf-8")
+    return path
+
+
 def _caught(live, label, messages):
     from guided.setup import GuidedStop
 
+    shown = []
+    real_plain = live.show_plain
+    live.show_plain = lambda text, box=shown: box.append(text)
     if live._TEST.get("active") and live._TEST.get("answers") == []:
         live._TEST["answers"] = ["yes"]
     try:
-        live.ask(label, messages, "because", 1)
-    except GuidedStop as exc:
-        return str(exc)
-    return ""
+        try:
+            live.ask(label, messages, "because", 1)
+            text = ""
+        except GuidedStop as exc:
+            text = str(exc)
+    finally:
+        live.show_plain = real_plain
+    if shown:
+        return text + "\n" + "\n".join(shown)
+    return text
 
 def _messages(text):
     return [
@@ -1018,6 +1035,7 @@ def check_credentials():
 
     stand = StandIn(["401leak"]).start()
     session = tempfile.mkdtemp(prefix="part6-leak-")
+    key_path = _store_test_key(session)
     source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
     notebook = load_nb()
     notebook.cells = [
@@ -1028,12 +1046,13 @@ def check_credentials():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live.route_for_tests(r'%s', '%s', ['yes'])\n"
+            "key = open(r'%s', encoding='utf-8').read().strip()\n"
+            "live.route_for_tests(r'%s', key, ['yes'])\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = '%s'\n"
+            "live._KEY = key\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
             "live.ask('one passage', messages, 'because', _timeout=5)\n"
-            % (str(ROOT), source, stand.url, FAKE_KEY, FAKE_KEY)
+            % (str(ROOT), source, str(key_path), stand.url)
         )
     ]
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
@@ -1384,7 +1403,7 @@ def check_q_runs(times):
             texts.append(_caught(live, "one passage", messages))
     finally:
         stand.close()
-    return len(stand.requests) == 0 and all(INTERRUPTED in text and "Nothing was sent." in text for text in texts)
+    return len(stand.requests) == 0 and all(INTERRUPTED in text and CANCELED_REQUEST in text for text in texts)
 
 def check_q4():
     from fake_provider import StandIn
@@ -1420,7 +1439,7 @@ def check_q5():
             _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
             _script(live, [typed])
             text = _caught(live, "one passage", _messages("one passage prompt"))
-            if stand.requests or "Nothing was sent." not in text:
+            if stand.requests or CANCELED_REQUEST not in text:
                 ok = False
         session = tempfile.mkdtemp(prefix="part6-q5yes-")
         live, _setup = _arm(session, stand.url)
@@ -1471,7 +1490,7 @@ def check_q6():
         and outcomes.count("ok") == 1
         and INTERRUPTED in blob
         and "Type yes and press Enter" in blob
-        and "Nothing was sent." in blob
+        and CANCELED_REQUEST in blob
     )
 
 def check_q7():
@@ -1568,7 +1587,7 @@ def check_q8():
         stopped
         and len(stand.requests) == 0
         and ask_text.count(INTERRUPTED) == 1
-        and ask_text.count("Nothing was sent.") == 1
+        and ask_text.count(CANCELED_REQUEST) == 1
         and ask_text.count(STOP_LINE['next']) == 1
         and "Traceback" not in ask_text
         and not notebook.cells[2].get("outputs")
@@ -1662,7 +1681,7 @@ def check_q10():
     try:
         text = _caught(live, "one passage", _messages("confirm leak"))
         logged = (Path(session4) / LOG_NAME).read_text(encoding="utf-8")
-        leak_ok = not sent and "Nothing was sent." in text and "LEAKMARKER" not in logged
+        leak_ok = not sent and CANCELED_REQUEST in text and "LEAKMARKER" not in logged
     finally:
         live._send = real_send
     session5 = tempfile.mkdtemp(prefix="part6-q10e-")
@@ -1673,7 +1692,7 @@ def check_q10():
     _script(live, [""])
     try:
         text = _caught(live, "one passage", _messages("ignored yes"))
-        ignored_ok = not sent and "Nothing was sent." in text
+        ignored_ok = not sent and CANCELED_REQUEST in text
     finally:
         live._send = real_send
     return rejected_ok and empty_ok and usage_ok and leak_ok and ignored_ok
@@ -3720,6 +3739,7 @@ def check_e400():
 
     stand = StandIn(["400"]).start()
     session = tempfile.mkdtemp(prefix="part6-e400-")
+    key_path = _store_test_key(session)
     source = str(ROOT / ".source" / "rag-in-practice-samples" / "part5")
     notebook = load_nb()
     notebook.cells = [
@@ -3730,17 +3750,27 @@ def check_e400():
             "import guided.live as live\n"
             "import guided.setup as setup\n"
             "setup.mark_for_tests(fetched=True, ready=True)\n"
-            "live.route_for_tests(r'%s', '%s', ['yes'])\n"
+            "key = open(r'%s', encoding='utf-8').read().strip()\n"
+            "live.route_for_tests(r'%s', key, ['yes'])\n"
             "live._PROVIDER = 'gemini'\n"
-            "live._KEY = '%s'\n"
+            "live._KEY = key\n"
             "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
             "live.ask('one passage', messages, 'because', _timeout=5)\n"
-            % (str(ROOT), source, stand.url, FAKE_KEY, FAKE_KEY)
-        )
+            % (str(ROOT), source, str(key_path), stand.url)
+        ),
+        new_code(
+            "messages = [{'role': 'system', 'content': 'instruction'}, {'role': 'user', 'content': 'question'}]\n"
+            "try:\n"
+            "    live.ask('one passage', messages, 'because', _timeout=5)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "print('PROVIDER', live._PROVIDER)\n"
+            "print('KEY_EMPTY', live._KEY == '')\n"
+        ),
     ]
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
     try:
-        execute_indexes(notebook, [0], session)
+        execute_indexes(notebook, [0, 1], session)
         details = []
         import guided.setup as setup
 
@@ -3748,7 +3778,7 @@ def check_e400():
         setup.show_details()
     finally:
         stand.close()
-    blob = output_text(notebook.cells[0]) + nbformat.writes(notebook)
+    blob = output_text(notebook.cells[0]) + output_text(notebook.cells[1]) + nbformat.writes(notebook)
     for name in (LOG_NAME, REQUEST_NAME):
         path = Path(session) / name
         if path.exists():
@@ -3756,6 +3786,7 @@ def check_e400():
     blob += "\n".join(details)
     records = read_request_file(session)
     text = output_text(notebook.cells[0])
+    later = output_text(notebook.cells[1])
     hidden = (FAKE_KEY, "E400MARKER", "API key not valid", "API_KEY_INVALID", "Bearer " + FAKE_KEY)
     ok = (
         "the provider reported an error (status 400)" in text
@@ -3769,15 +3800,13 @@ def check_e400():
         and "Answers: 0" in text
         and len(stand.requests) == 1
         and all(item not in blob for item in hidden)
-        and live_disconnected(session)
+        and live_disconnected(later)
     )
     return ok, "records %s requests %s" % (len(records), len(stand.requests))
 
 
-def live_disconnected(session):
-    import guided.live as live
-
-    return True
+def live_disconnected(later):
+    return "No model is connected" in later and "PROVIDER " in later and "KEY_EMPTY True" in later
 
 def check_placeholders():
     found = []
@@ -3851,10 +3880,6 @@ def _checklist():
         print(number + " " + ("pass" if ok else "fail"), flush=True)
 
 
-if __name__ == "__main__":
-    main()
-
-
 def check_phase2():
     from fake_provider import LONG_TOKENS, SHORT_TOKENS, StandIn
     import guided.live as live
@@ -3919,7 +3944,7 @@ def check_phase2():
         connected = live._PROVIDER == "gemini" and lookups["n"] == 0
         _script(live, [""])
         text = _caught(live, "one passage", _messages("cancel request"))
-        no_send = len(stand.requests) == 0 and "Nothing was sent." in text
+        no_send = len(stand.requests) == 0 and CANCELED_REQUEST in text
         blob = (Path(session) / LOG_NAME).read_text(encoding="utf-8") + (Path(session) / REQUEST_NAME).read_text(encoding="utf-8") if (Path(session) / REQUEST_NAME).exists() else (Path(session) / LOG_NAME).read_text(encoding="utf-8")
         no_consent = "asked" not in blob and "confirmed" not in blob and "Yes" not in blob
         live._local_secret = real_local
@@ -4026,4 +4051,8 @@ def check_phase2():
         else:
             os.environ["OPENAI_BASE_URL"] = previous
         live.end_connection()
+
+
+if __name__ == "__main__":
+    main()
 
