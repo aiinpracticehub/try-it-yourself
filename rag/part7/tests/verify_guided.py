@@ -1792,17 +1792,17 @@ def dash_scan():
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.2"
+RELEASE_TAG = "rag-v1.3"
 RELEASE_PART = "rag/part7"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
 BASE_README_COMMIT = "4d23ab9f683cdbadb3a02025a4f5271fcc72d850"
-RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.3 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.2."
+    "That is expected: you have the fixed release rag-v1.3."
 )
 
 
@@ -1820,7 +1820,7 @@ def release_cell3_source():
 
 
 def make_release_repo(root):
-    """A temporary repository of HEAD, tagged rag-v1.2, plus two later commits."""
+    """A temporary repository of HEAD, tagged rag-v1.3, plus two later commits."""
     src = os.path.join(root, "src")
     head = release_git("git", "-C", str(REPO), "rev-parse", "HEAD")
     os.makedirs(src)
@@ -1939,7 +1939,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.2/rag/part7")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.3/rag/part7")
                     for path in sys.path
                 )
             )
@@ -1979,7 +1979,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.2")
+    return os.path.join(content, "try-it-yourself-rag-v1.3")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):

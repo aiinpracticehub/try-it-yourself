@@ -2021,13 +2021,13 @@ def ambiguity_lines():
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_NAME = "rag-v1.2"
+RELEASE_NAME = "rag-v1.3"
 RELEASE_HOME = "try-it-yourself-" + RELEASE_NAME
 RELEASE_README_BASE = "4753e861a838dd2ae56daf9c3898a778bd693a20"
-RELEASE_CLONE = "git clone --branch rag-v1.2 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.3 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_NOTE = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.2."
+    "That is expected: you have the fixed release rag-v1.3."
 )
 RENDERED = []
 
@@ -2147,7 +2147,7 @@ def _run_release_cell(
             release_part = _release_home(content) / "rag" / "part4"
             probe.append(
                 any(
-                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.2/rag/part4")
+                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.3/rag/part4")
                     or Path(item).resolve() == release_part.resolve()
                     for item in sys.path
                 )
