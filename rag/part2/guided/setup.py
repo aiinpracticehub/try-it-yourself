@@ -122,16 +122,21 @@ _BLOCK = {
 
 def _secrets():
     found = []
-    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "PART2_GUIDED_GETPASS"):
+    for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"):
         secret = os.environ.get(name, "")
         if len(secret) >= 4:
             found.append(secret)
     try:
         from guided import live as live_mod
 
-        held = getattr(live_mod, "_KEY", "") or ""
+        held = live_mod.current_secret() if hasattr(live_mod, "current_secret") else ""
         if len(held) >= 4:
             found.append(held)
+        test = getattr(live_mod, "_TEST", None)
+        if isinstance(test, dict):
+            invented = str(test.get("key") or "")
+            if len(invented) >= 4:
+                found.append(invented)
     except Exception:
         pass
     return found
@@ -143,7 +148,41 @@ def scrub(text):
     for secret in _secrets():
         if secret in cleaned:
             cleaned = cleaned.replace(secret, "[redacted]")
+    try:
+        from guided import live as live_mod
+
+        if hasattr(live_mod, "redact_old_secrets"):
+            cleaned = live_mod.redact_old_secrets(cleaned)
+    except Exception:
+        pass
     return cleaned
+
+
+def begin_part0():
+    """End readiness and any connection before Step 0.1 continues."""
+    global _fetched, _ready
+    _fetched = False
+    _ready = False
+    try:
+        from guided import live as live_mod
+
+        if hasattr(live_mod, "end_connection"):
+            live_mod.end_connection()
+    except Exception:
+        pass
+
+
+def begin_install():
+    """End readiness and any connection before Step 0.2 continues."""
+    global _ready
+    _ready = False
+    try:
+        from guided import live as live_mod
+
+        if hasattr(live_mod, "end_connection"):
+            live_mod.end_connection()
+    except Exception:
+        pass
 
 
 def scrub_value(value):
@@ -316,6 +355,7 @@ def _short_commit(folder):
 
 def get_project():
     global _fetched, _part5_on_path
+    begin_part0()
     if sys.version_info < (3, 12):
         version = ".".join(str(part) for part in sys.version_info[:3])
         stop(
@@ -399,7 +439,7 @@ def show_requirements():
         "model2vec": "Runs the embedding model on this machine.",
         "numpy": "Holds the vectors and does the math.",
         "openai": "The client used only in Part 2, to call the model.",
-        "python-dotenv": "Reads settings on your own computer.",
+        "python-dotenv": "Installed with the project. This exercise does not use it.",
     }
     lines = ["| Package | Version | Purpose |", "|---|---|---|"]
     for name, version in _requirements():
@@ -418,6 +458,12 @@ def _installed_line():
 
 def install_requirements():
     global _ready
+    begin_install()
+    if not _fetched:
+        stop(
+            "next",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 2.1 first.",
+        )
     if not in_colab() and sys.prefix == sys.base_prefix:
         stop(
             "next",
@@ -475,6 +521,11 @@ def install_requirements():
                 "This is expected. You may see it again in a new runtime.",
             )
         stop("next", "Restart the kernel, then run Steps 0.1 and 0.2 again.")
+    if not _fetched:
+        stop(
+            "next",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 2.1 first.",
+        )
     _ready = True
     log_event("ready")
     show_plain("Ready. Continue with Part 1.")
@@ -484,16 +535,14 @@ def require_ready():
     if not _fetched or not _ready:
         stop(
             "next",
-            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
-            "then run this cell again.",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 2.1 first.",
         )
     loaded = sys.modules.get("numpy")
     pinned = dict(_requirements())["numpy"]
     if loaded is not None and getattr(loaded, "__version__", "") != pinned:
         stop(
             "next",
-            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
-            "then run this cell again.",
+            "Part 0 is not finished. Run Steps 0.1 and 0.2 until you see Ready, then run this cell again. For a live request, run Step 2.1 first.",
         )
 
 
