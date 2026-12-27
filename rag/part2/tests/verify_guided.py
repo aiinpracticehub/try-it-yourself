@@ -792,7 +792,8 @@ def check_cap():
                 {"role": "user", "content": "question " + str(number)},
             ]
             _caught(live, "question alone", messages)
-            if not live._PROVIDER and number < 4:
+            used = read_request_file(session) or []
+            if not live._PROVIDER and len(used) < 4:
                 live.route_for_tests(stand.url, FAKE_KEY, ["yes"] * 8)
                 live.connect_model("gemini")
         count = len(stand.requests)
