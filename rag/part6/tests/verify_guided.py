@@ -986,7 +986,7 @@ def check_cap():
     live, _setup = _arm(session, stand.url)
     try:
         for number in range(5):
-            if not live._PROVIDER:
+            if not live._PROVIDER and len(read_request_file(session)) < 4:
                 _reconnect(live, stand.url)
             _caught(live, "one passage", _messages("question " + str(number)))
         records = read_request_file(session)
