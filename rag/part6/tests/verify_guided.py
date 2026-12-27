@@ -47,6 +47,10 @@ FEEDBACK = (
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
 READER_V4_SHA = "48c8584b256687252cfd2e3410fa4557567390d2cc0c37e745f15ba3c76d7552"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
+PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
+PARENT_TO_PUBLISHED = [3, 19, 20, 29]
+PUBLISHED_TO_PHASE1 = [1, 2, 3, 4, 7, 15, 17, 19, 27, 28, 32]
+PARENT_TO_CURRENT = [1, 2, 3, 4, 7, 15, 17, 19, 20, 27, 28, 29, 32]
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_TAG = "rag-v1.2"
 RELEASE_PART = "rag/part6"
@@ -2832,16 +2836,37 @@ def check_n1(reader_path, reader_cells):
     import nbformat
 
     old = nbformat.reads(previous.stdout, as_version=4)
-    changed = []
-    if len(old.cells) != len(notebook.cells):
+    published = subprocess.run(
+        ["git", "show", PUBLISHED_COMMIT + ":rag/part6/part6_guided.ipynb"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    if published.returncode != 0:
+        return False, "published notebook missing"
+    published_nb = nbformat.reads(published.stdout, as_version=4)
+    if len(old.cells) != len(notebook.cells) or len(published_nb.cells) != len(notebook.cells):
         return False, "parent cell count"
+    published_changed = []
+    for index, (before, after) in enumerate(zip(old.cells, published_nb.cells), start=1):
+        if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
+            published_changed.append(index)
+    if published_changed != PARENT_TO_PUBLISHED:
+        return False, "published changed cells " + str(published_changed)
+    changed = []
+    published_to_current = []
     for index, (before, after) in enumerate(zip(old.cells, notebook.cells), start=1):
         if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
             changed.append(index)
         if before.get("id") != after.get("id"):
             return False, "cell id " + str(index)
-    if changed != [3, 19, 20, 29]:
+        published_cell = published_nb.cells[index - 1]
+        if published_cell.cell_type != after.cell_type or cell_text(published_cell) != cell_text(after):
+            published_to_current.append(index)
+    if changed != PARENT_TO_CURRENT:
         return False, "changed cells " + str(changed)
+    if published_to_current != PUBLISHED_TO_PHASE1:
+        return False, "published to current " + str(published_to_current)
     if old.metadata != notebook.metadata:
         return False, "metadata changed"
     reader = Path(reader_path).read_text(encoding="utf-8")
