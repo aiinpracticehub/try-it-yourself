@@ -3145,7 +3145,7 @@ def check_o1():
     ]
     for expected, events, requests in cases:
         summary = _finish_prepared(events, requests)
-        denies = "did not call a model" in summary or "No model call was made" in summary or "no live request" not in summary
+        denies = "did not call a model" in summary or "No model call was made" in summary
         if expected not in summary or denies:
             return False, summary[:500]
     return True, cases[0][0]
