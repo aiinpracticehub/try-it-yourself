@@ -5707,6 +5707,62 @@ def check_phase2():
                 os.environ[key] = value
 
 
+def check_test_route():
+    """The test stand-in accepts this computer only. Registers routes; sends nothing."""
+    project_on_path()
+    import guided.live as live
+
+    local = (
+        "http://127.0.0.1:9/v1",
+        "https://127.0.0.1:9/v1",
+        "http://localhost:9/v1",
+        "https://localhost/v1",
+    )
+    refused = (
+        "http://127.0.0.1.example.invalid/v1",
+        "http://localhost.example.invalid/v1",
+        "http://localhost@example.invalid/v1",
+        "http://127.0.0.1:9@example.invalid/v1",
+        "http://127.0.0.10:9/v1",
+        "https://example.invalid/v1",
+        "http://0.0.0.0:9/v1",
+        "ftp://127.0.0.1/v1",
+        "127.0.0.1:9/v1",
+        "http://[",
+        "http://localhost:port/v1",
+        "http://127.0.0.1:99999/v1",
+        "",
+    )
+    try:
+        for url in refused:
+            live.clear_test_route()
+            try:
+                live.route_for_tests(url, FAKE_KEY, ["yes"])
+            except ValueError:
+                if live._TEST_ROUTE is not None:
+                    return False, "a refused address left a route: " + url
+                continue
+            return False, "accepted " + url
+        answers = ["yes"]
+        for url in local:
+            live.clear_test_route()
+            live.route_for_tests(url, FAKE_KEY, answers)
+            if live._TEST_ROUTE != {"url": url, "key": FAKE_KEY, "answers": answers}:
+                return False, "local address not stored: " + url
+            if live._TEST_ROUTE["answers"] is answers:
+                return False, "scripted answers not copied"
+        kept = dict(live._TEST_ROUTE)
+        try:
+            live.route_for_tests(refused[0], FAKE_KEY, ["yes"])
+        except ValueError:
+            pass
+        if live._TEST_ROUTE != kept:
+            return False, "a refused address replaced the active route"
+        return True, "%d local accepted, %d refused" % (len(local), len(refused))
+    finally:
+        live.clear_test_route()
+
+
 def check_placeholders():
     found = []
     for needle in ("[AUTHOR RUN", "__HELPERS__"):
@@ -5792,6 +5848,7 @@ def run_closure_checks(reader_cells, local, reader_path):
     _record_check("RC3", "recorded run display", check_rc3)
     _record_check("E400", "gemini http 400", check_e400)
     _record_check("P2X", "phase 2 consent failure reset dotenv masking", check_phase2)
+    _record_check("RT1", "test route accepts local addresses only", check_test_route)
     _record_check("placeholders", "no author placeholders", check_placeholders)
     _checklist()
 

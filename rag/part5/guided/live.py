@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from guided.setup import (
     GuidedStop,
@@ -100,12 +101,10 @@ def route_for_tests(base_url, api_key, answers):
     global _TEST_ROUTE
     url = str(base_url or "").strip()
     key = str(api_key or "")
-    if not (
-        url.startswith("http://127.0.0.1")
-        or url.startswith("https://127.0.0.1")
-        or url.startswith("http://localhost")
-        or url.startswith("https://localhost")
-    ):
+    parsed = urlparse(url)
+    parsed.port  # Raises ValueError when the port is not a number in range.
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in {"http", "https"} or host not in {"127.0.0.1", "localhost"}:
         raise ValueError("test route must be a loopback address")
     if len(key) < 4:
         raise ValueError("test key must be an invented fixture")
