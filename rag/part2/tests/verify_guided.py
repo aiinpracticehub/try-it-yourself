@@ -3159,7 +3159,10 @@ def check_s14():
     if not same:
         return False, fresh_heads
     outside = fresh / "rag" / "part5" / "outside.txt"
-    outside.parent.mkdir(parents=True)
+    # Combined checkouts already contain rag/part5; the fixture only needs a new file.
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    if outside.exists():
+        return False, "outside.txt already exists"
     outside.write_text("outside the exercise\n", encoding="utf-8")
     committed = _commit_file(fresh, outside, "Add a file outside the exercise")
     if committed.returncode != 0:
