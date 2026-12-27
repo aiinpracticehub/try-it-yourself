@@ -72,11 +72,9 @@ def checkpoint(n: int, sentence: str) -> None:
             "**Compare the two.** Which idea is in both answers? What did the example add? A different answer can be sound too."
         )
         _stop_block(
-            "**Stop point 1.** This is a good place to pause. You have run a semantic search and a keyword search on the same documents and seen each one miss a chunk the other finds.
-
-**Going on now?** Continue with Part 2. It combines the two lists, which are still in memory, and checks what that does. It needs no API key.
-
-**Coming back later?** The index and both result lists are lost when this session ends or restarts. Run Part 0, then Part 1, to build them again. If a prediction box in Part 1 is empty, fill it in before you run the cell under it. Then continue with Part 2. You don't need to answer the Stop point 1 question again. Saving your own copy of the notebook keeps the text you typed. It does not keep the index or the lists, even if you still see old results on the page."
+            "**Stop point 1.** This is a good place to pause. You have run a semantic search and a keyword search on the same documents and seen each one miss a chunk the other finds.\n\n"
+            "**Going on now?** Continue with Part 2. It combines the two lists, which are still in memory, and checks what that does. It needs no API key.\n\n"
+            "**Coming back later?** The index and both result lists are lost when this session ends or restarts. Run Part 0, then Part 1, to build them again. If a prediction box in Part 1 is empty, fill it in before you run the cell under it. Then continue with Part 2. You don't need to answer the Stop point 1 question again. Saving your own copy of the notebook keeps the text you typed. It does not keep the index or the lists, even if you still see old results on the page."
         )
         return
     if n == 2:

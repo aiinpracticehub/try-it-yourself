@@ -60,7 +60,7 @@ PART1_STOP = (
     "Run Steps 1.1 to 1.4, then run this cell again."
 )
 PREDICTION_STOP = (
-    "Write your prediction in the cell above and run that cell. Then run this cell again."
+    "Find **Predict** in the text of this step. Write your prediction in the code cell below that text and run it. Then run this cell again."
 )
 EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it."
 PART0_STOP = (

@@ -63,7 +63,7 @@ PART2_MESSAGE = (
     "Run Steps 1.1 and 1.2, then run this cell again."
 )
 EMPTY_PREDICTION = (
-    "Write your prediction in the cell above and run that cell. "
+    "Find **Predict** in the text of this step. Write your prediction in the code cell below that text and run it. "
     "Then run this cell again."
 )
 EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it."
@@ -1080,7 +1080,7 @@ def check_printed(notebook):
         "The index holds one embedding",
         "The first search used an index",
         "**Stop point 1.**",
-        "It needs no API key.",
+        "Part 2 needs no API key.",
         "**Stop point 2.**",
         "**Your session summary**",
         "Execution level: Complete",
