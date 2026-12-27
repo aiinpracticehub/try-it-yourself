@@ -45,8 +45,12 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "b0a83d31c18e91079935eeaa5e66debb03fbfe4161ef0fdb6c76afb05d1c526d"
+READER_V4_SHA = "48c8584b256687252cfd2e3410fa4557567390d2cc0c37e745f15ba3c76d7552"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
+PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
+PARENT_TO_PUBLISHED = [3, 19, 20, 29]
+PUBLISHED_TO_PHASE1 = [1, 2, 3, 4, 7, 15, 17, 19, 27, 28, 32]
+PARENT_TO_CURRENT = [1, 2, 3, 4, 7, 15, 17, 19, 20, 27, 28, 29, 32]
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_TAG = "rag-v1.2"
 RELEASE_PART = "rag/part6"
@@ -2565,7 +2569,10 @@ def check_s14():
     if not same:
         return False, fresh_heads
     outside = fresh / "rag" / "part5" / "outside.txt"
-    outside.parent.mkdir(parents=True)
+    # Combined checkouts already contain rag/part5; the fixture only needs a new file.
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    if outside.exists():
+        return False, "outside.txt already exists"
     outside.write_text("outside the exercise\n", encoding="utf-8")
     committed = _commit_file(fresh, outside, "Add a file outside the exercise")
     if committed.returncode != 0:
@@ -2829,16 +2836,37 @@ def check_n1(reader_path, reader_cells):
     import nbformat
 
     old = nbformat.reads(previous.stdout, as_version=4)
-    changed = []
-    if len(old.cells) != len(notebook.cells):
+    published = subprocess.run(
+        ["git", "show", PUBLISHED_COMMIT + ":rag/part6/part6_guided.ipynb"],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+    if published.returncode != 0:
+        return False, "published notebook missing"
+    published_nb = nbformat.reads(published.stdout, as_version=4)
+    if len(old.cells) != len(notebook.cells) or len(published_nb.cells) != len(notebook.cells):
         return False, "parent cell count"
+    published_changed = []
+    for index, (before, after) in enumerate(zip(old.cells, published_nb.cells), start=1):
+        if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
+            published_changed.append(index)
+    if published_changed != PARENT_TO_PUBLISHED:
+        return False, "published changed cells " + str(published_changed)
+    changed = []
+    published_to_current = []
     for index, (before, after) in enumerate(zip(old.cells, notebook.cells), start=1):
         if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
             changed.append(index)
         if before.get("id") != after.get("id"):
             return False, "cell id " + str(index)
-    if changed != [3, 19, 20, 29]:
+        published_cell = published_nb.cells[index - 1]
+        if published_cell.cell_type != after.cell_type or cell_text(published_cell) != cell_text(after):
+            published_to_current.append(index)
+    if changed != PARENT_TO_CURRENT:
         return False, "changed cells " + str(changed)
+    if published_to_current != PUBLISHED_TO_PHASE1:
+        return False, "published to current " + str(published_to_current)
     if old.metadata != notebook.metadata:
         return False, "metadata changed"
     reader = Path(reader_path).read_text(encoding="utf-8")
@@ -3606,7 +3634,7 @@ def check_rc3():
         summary_text = "\n".join(summary)
         ok = (
             shown_md == expected
-            and shown_plain == ["This is a recording. No request was sent from this notebook."]
+            and shown_plain == ["These answers were recorded earlier. Showing them sent no request to a model."]
             and len(events) == 1
             and len(stand.requests) == 0
             and "You viewed recorded answers. No model call was made in this session." in summary_text

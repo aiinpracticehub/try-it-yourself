@@ -43,7 +43,13 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V6_SHA = "523438b2bcc1d56c1e1c525271c4dc494e2be2c5ca39ca9bc5f57a802c2efe3d"
+READER_V6_SHA = "f8f5d2ce2a1f91ff146ef76b152cb062306dcaa427de727c60d28441396a59b1"
+PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
+BASELINE_TO_PUBLISHED = [1, 2, 3, 4, 6, 7, 9, 12, 15, 17, 18, 19, 21, 22, 25, 32]
+RUN1_TO_PUBLISHED = [3, 17, 18]
+PUBLISHED_TO_PHASE1 = [1, 2, 3, 4, 9, 15, 17, 30, 32]
+RUN1_TO_CURRENT = [1, 2, 3, 4, 9, 15, 17, 18, 30, 32]
+BASELINE_TO_CURRENT = [1, 2, 3, 4, 6, 7, 9, 12, 15, 17, 18, 19, 21, 22, 25, 30, 32]
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
@@ -3159,7 +3165,10 @@ def check_s14():
     if not same:
         return False, fresh_heads
     outside = fresh / "rag" / "part5" / "outside.txt"
-    outside.parent.mkdir(parents=True)
+    # Combined checkouts already contain rag/part5; the fixture only needs a new file.
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    if outside.exists():
+        return False, "outside.txt already exists"
     outside.write_text("outside the exercise\n", encoding="utf-8")
     committed = _commit_file(fresh, outside, "Add a file outside the exercise")
     if committed.returncode != 0:
@@ -3377,16 +3386,38 @@ def check_n1(reader_path, reader_cells):
     )
     if baseline.returncode != 0:
         return False, "baseline notebook missing"
+    published = subprocess.run(
+        ["git", "show", PUBLISHED_COMMIT + ":rag/part2/part2_guided.ipynb"],
+        cwd=ROOT.parents[1],
+        capture_output=True,
+    )
+    if published.returncode != 0:
+        return False, "published notebook missing"
     import nbformat
 
     old = nbformat.reads(baseline.stdout.decode("utf-8"), as_version=4)
+    published_nb = nbformat.reads(published.stdout.decode("utf-8"), as_version=4)
+    published_from_baseline = [
+        index
+        for index, (now, then) in enumerate(zip(published_nb.cells, old.cells), start=1)
+        if cell_text(now) != cell_text(then)
+    ]
+    if published_from_baseline != BASELINE_TO_PUBLISHED:
+        return False, "published cells differed from baseline " + str(published_from_baseline)
     differed = [
         index
         for index, (now, then) in enumerate(zip(notebook.cells, old.cells), start=1)
         if cell_text(now) != cell_text(then)
     ]
-    if differed != [1, 2, 3, 4, 6, 7, 9, 12, 15, 17, 18, 19, 21, 22, 25, 32]:
+    if differed != BASELINE_TO_CURRENT:
         return False, "cells differed " + str(differed)
+    published_from_current = [
+        index
+        for index, (now, then) in enumerate(zip(notebook.cells, published_nb.cells), start=1)
+        if cell_text(now) != cell_text(then)
+    ]
+    if published_from_current != PUBLISHED_TO_PHASE1:
+        return False, "cells differed from published " + str(published_from_current)
     run1 = subprocess.run(
         ["git", "show", "6364822817846fccf592f472def6bab12da0d93f:rag/part2/part2_guided.ipynb"],
         cwd=ROOT.parents[1],
@@ -3395,12 +3426,19 @@ def check_n1(reader_path, reader_cells):
     if run1.returncode != 0:
         return False, "run 1 notebook missing"
     previous = nbformat.reads(run1.stdout.decode("utf-8"), as_version=4)
+    published_from_run1 = [
+        index
+        for index, (now, then) in enumerate(zip(published_nb.cells, previous.cells), start=1)
+        if cell_text(now) != cell_text(then)
+    ]
+    if published_from_run1 != RUN1_TO_PUBLISHED:
+        return False, "published cells differed from 6364822 " + str(published_from_run1)
     run1_differed = [
         index
         for index, (now, then) in enumerate(zip(notebook.cells, previous.cells), start=1)
         if cell_text(now) != cell_text(then)
     ]
-    if run1_differed != [3, 17, 18]:
+    if run1_differed != RUN1_TO_CURRENT:
         return False, "cells differed from 6364822 " + str(run1_differed)
     reader = Path(reader_path).read_text(encoding="utf-8")
     wanted = {}
@@ -4238,7 +4276,7 @@ def check_rc3():
     text = "\n".join(summary)
     ok = (
         shown_md == expected
-        and shown_plain == ["This is a recording. No request was sent from this notebook."]
+        and shown_plain == ["These answers were recorded earlier. Showing them sent no request to a model."]
         and len(viewed) == 1
         and sent == 0
         and "You viewed recorded answers. No model call was made in this session." in text
