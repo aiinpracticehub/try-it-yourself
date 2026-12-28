@@ -166,6 +166,71 @@ def output_text(cell):
     return "\n".join(chunks)
 
 
+# E1: the cell that prints each count (by a piece of its source) and the line it must show.
+E1_CELLS = (
+    ("records = chunk_records(texts", "45 chunks indexed"),
+    ("records_b = chunk_records(texts", "41 chunks indexed"),
+    ("records_c = chunk_records(texts", "20 chunks indexed"),
+)
+
+
+def e1_clean(text, limit=200):
+    """Short, one-line, without local folders, for a diagnostic."""
+    text = str(text)
+    for folder, mark in ((str(ROOT), "<part>"), (tempfile.gettempdir(), "<tmp>"), (str(Path.home()), "<home>")):
+        text = text.replace(folder, mark).replace(folder.replace("\\", "/"), mark)
+    return json.dumps(text[:limit]) + ("..." if len(text) > limit else "")
+
+
+def e1_snapshot(notebook):
+    """What each count cell showed. Call before a later pass overwrites the outputs."""
+    rows = []
+    for marker, expected in E1_CELLS:
+        try:
+            index = find_source(notebook, marker)
+        except KeyError:
+            rows.append({"expected": expected, "cell": None})
+            continue
+        cell = notebook.cells[index]
+        outputs = cell.get("outputs", [])
+        rendered = output_text(cell)
+        rows.append({
+            "expected": expected,
+            "cell": index,
+            "source": hashlib.sha256(cell_text(cell).encode("utf-8")).hexdigest()[:12],
+            "execution": cell.get("execution_count"),
+            "found": expected in rendered,
+            "observed": [e1_clean(line) for line in rendered.split("\n")
+                         if "indexed" in line or line.strip() == expected.split()[0]][:6],
+            "outputs": [(item.get("output_type"), item.get("name", ""),
+                         e1_clean("".join(item.get("text", "")) or "".join(item.get("data", {}).get("text/plain", ""))))
+                        for item in outputs[:8]],
+            "more_outputs": max(0, len(outputs) - 8),
+        })
+    return rows
+
+
+def e1_report(passes, first, second):
+    """Diagnostic lines for a failed E1. None of them starts like a result line."""
+    lines = ["E1_DIAG kernel %s | %s" % (e1_clean(line_value(first, "COUNTS")), e1_clean(line_value(second, "COUNTS")))]
+    for name, rows in (passes or {}).items():
+        for row in rows:
+            if row.get("cell") is None:
+                lines.append("E1_DIAG %s expected=%r cell not found" % (name, row["expected"]))
+                continue
+            lines.append("E1_DIAG %s expected=%r cell=%d source=%s execution=%s found=%s observed=%s more_outputs=%d" % (
+                name, row["expected"], row["cell"], row["source"], row["execution"], row["found"],
+                row["observed"], row["more_outputs"]))
+            for position, (kind, stream, text) in enumerate(row["outputs"]):
+                lines.append("E1_DIAG %s   output %d %s %s %s" % (name, position, kind, stream, text))
+    return "\n".join(lines)
+
+
+def e1_shown(first, text):
+    return ("COUNTS 45 41 20" in first and "45 chunks indexed" in text and "41 chunks indexed" in text
+            and "20 chunks indexed" in text)
+
+
 def new_code(source):
     import nbformat
 
@@ -579,10 +644,12 @@ def run_reference(session):
             times.append(time.perf_counter() - started)
         client.execute_cell(probe, 0)
         first = output_text(probe)
+        e1_passes = {"pass1": e1_snapshot(notebook)}
         for index, cell in enumerate(notebook.cells):
             client.execute_cell(cell, index)
         client.execute_cell(probe, 0)
         second = output_text(probe)
+        e1_passes["pass2"] = e1_snapshot(notebook)
         finish_at = find_source(notebook, "finish()")
         baseline = output_text(notebook.cells[finish_at])
         saved = [
@@ -600,6 +667,7 @@ def run_reference(session):
                 cell["execution_count"] = count
     probes = probes if isinstance(probes, dict) else {"error": probes}
     probes["baseline"] = baseline
+    probes["e1_passes"] = e1_passes
     return notebook, first, second, probes, times
 
 
@@ -721,7 +789,8 @@ def check_reference(notebook, first, second, probes):
         print(ranking_text(first), flush=True)
     record("E2 ranks", ranks_ok, "" if ranks_ok else ranks + "\n" + ranking_text(first))
     record("E3 recall and MRR", nums == "NUMS " + EXPECTED_NUMS, nums)
-    record("E1 chunk counts", "COUNTS 45 41 20" in first and "45 chunks indexed" in text and "41 chunks indexed" in text and "20 chunks indexed" in text, line_value(first, "COUNTS"))
+    counted = e1_shown(first, text)
+    record("E1 chunk counts", counted, "" if counted else line_value(first, "COUNTS") + "\n" + e1_report(probes.get("e1_passes"), first, second))
     record("E4 evaluate is stable", "SAME True True True" in first and "SAME True True True" in second, line_value(first, "SAME"))
     record("E9 rank-25 chunk holds both facts", "CHUNK True True" in first, line_value(first, "CHUNK"))
     cell_13 = output_text(notebook.cells[find_source(notebook, 'step="1.3"')])
