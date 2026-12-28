@@ -6445,7 +6445,9 @@ def check_cancel_tail():
 def check_cell3_ownership():
     """Step 0.1 resets this release's Part 5 helpers and never calls anyone else's."""
     guard = cell_text(load_nb().cells[2]).split('RELEASE = "rag-v1.3"')[0]
-    release = "/content/try-it-yourself-rag-v1.3/rag/part5/guided"
+    # Colab's folder under this computer's own root: /content/... on Linux and macOS, and a drive path
+    # on Windows, where Python 3.13 no longer counts "/content/..." as absolute.
+    release = os.path.join(ROOT.anchor, "content", "try-it-yourself-rag-v1.3", "rag", "part5", "guided")
     here = str(ROOT / "guided")
     elsewhere = str(Path(tempfile.mkdtemp(prefix="part5-own-")) / "rag" / "part5" / "guided")
     names = ("guided.setup", "guided.live", "google.colab")
@@ -6479,6 +6481,8 @@ def check_cell3_ownership():
         ("colab, not the release folder", True, here, here, []),
         ("own setup, other live", False, here, elsewhere, ["reset_setup_state"]),
         ("no module file", False, None, None, []),
+        # Resolves to the own folder from here, but is not absolute, so it must not be called.
+        ("local, relative path to own files", False, "guided", "guided", []),
     )
     try:
         os.chdir(ROOT)
