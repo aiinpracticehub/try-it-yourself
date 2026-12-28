@@ -153,6 +153,20 @@ def combined(notebook):
     return "\n".join(output_text(cell) for cell in notebook.cells)
 
 
+def printed(notebook, line):
+    """True if a cell printed the line, also when Jupyter stored it as several adjacent outputs of one stream."""
+    for cell in notebook.cells:
+        text, before = "", None
+        for item in cell.get("outputs", []):
+            stream = item.get("name") if item.get("output_type") == "stream" else None
+            text += "" if stream and stream == before else "\n"
+            text += "".join(item.get("text", "")) if stream else ""
+            before = stream
+        if line in text:
+            return True
+    return False
+
+
 def failed_cells(notebook):
     bad = []
     for index, cell in enumerate(notebook.cells):
@@ -678,7 +692,7 @@ def check_parts():
     part_a = prepare(session_a, "local")
     part_a = execute(part_a, session_a, indexes=part_indexes(0) + part_indexes(1)[1:])
     text_a = combined(part_a)
-    if failed_cells(part_a) or "45 chunks indexed" not in text_a or "46 chunks indexed" in text_a:
+    if failed_cells(part_a) or "45 chunks indexed" not in text_a or "46 chunks indexed" in text_a or printed(part_a, "46 chunks indexed"):
         notes.append("part 1 alone")
     session_b = tempfile.mkdtemp(prefix="part8-b-")
     part_b = prepare(session_b, "local", fills=False)
@@ -697,6 +711,7 @@ def check_parts():
         and not later_b
         and "NameError" not in whole_b
         and "45 chunks indexed" not in whole_b
+        and not printed(part_b, "45 chunks indexed")
     ):
         notes.append("part 2 alone: " + text_b[:400])
     session_c = tempfile.mkdtemp(prefix="part8-c-")
