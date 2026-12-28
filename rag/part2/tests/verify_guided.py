@@ -46,7 +46,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V6_SHA = "f51a2920fdeac4e368c91386975b6a5f0e558f8063a8ccf71fdc918b0ef094e8"
+READER_V6_SHA = "fc39a0b3e3db77159a01760dd671e74933cb46cc66eda54276b3acc59e8fc9f9"
 PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
 PHASE1_COMMIT = "7b42aaffb8e9aa8ec3d762c00a7718b27a8be42b"
 BASELINE_TO_PUBLISHED = [1, 2, 3, 4, 6, 7, 9, 12, 15, 17, 18, 19, 21, 22, 25, 32]
