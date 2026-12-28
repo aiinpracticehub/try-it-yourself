@@ -192,53 +192,78 @@ def e1_clean(text, limit=200):
     return json.dumps(text[:limit]) + ("..." if len(text) > limit else "")
 
 
-def e1_snapshot(notebook):
-    """What each count cell showed. Call before a later pass overwrites the outputs."""
-    rows = []
-    for marker, expected in E1_CELLS:
-        try:
-            index = find_source(notebook, marker)
-        except KeyError:
-            rows.append({"expected": expected, "cell": None})
-            continue
-        cell = notebook.cells[index]
-        outputs = cell.get("outputs", [])
-        rendered = output_text(cell)
-        rows.append({
-            "expected": expected,
-            "cell": index,
-            "source": hashlib.sha256(cell_text(cell).encode("utf-8")).hexdigest()[:12],
-            "execution": cell.get("execution_count"),
-            "found": expected in rendered,
-            "observed": [e1_clean(line) for line in rendered.split("\n")
-                         if "indexed" in line or line.strip() == expected.split()[0]][:6],
-            "outputs": [(item.get("output_type"), item.get("name", ""),
-                         e1_clean("".join(item.get("text", "")) or "".join(item.get("data", {}).get("text/plain", ""))))
-                        for item in outputs[:8]],
-            "more_outputs": max(0, len(outputs) - 8),
-        })
-    return rows
+def e1_cells(notebook):
+    """(position, copy) of each code cell that prints a count. Call before a later pass overwrites the outputs."""
+    return [
+        (index, copy.deepcopy(cell))
+        for index, cell in enumerate(notebook.cells)
+        if cell.get("cell_type") == "code" and any(marker in cell_text(cell) for marker, _ in E1_CELLS)
+    ]
 
 
-def e1_report(passes, first, second):
-    """Diagnostic lines for a failed E1. None of them starts like a result line."""
-    lines = ["E1_DIAG kernel %s | %s" % (e1_clean(line_value(first, "COUNTS")), e1_clean(line_value(second, "COUNTS")))]
-    for name, rows in (passes or {}).items():
-        for row in rows:
-            if row.get("cell") is None:
-                lines.append("E1_DIAG %s expected=%r cell not found" % (name, row["expected"]))
+def stdout_runs(cell):
+    """The cell's stdout as [text, number of outputs]. Only adjacent stdout outputs are joined."""
+    runs, joined = [], False
+    for item in cell.get("outputs", []):
+        stdout = item.get("output_type") == "stream" and item.get("name") == "stdout"
+        if stdout:
+            if not joined:
+                runs.append(["", 0])
+            runs[-1][0] += "".join(item.get("text", ""))
+            runs[-1][1] += 1
+        joined = stdout
+    return runs
+
+
+def stdout_lines(cell):
+    return [line for text, _ in stdout_runs(cell) for line in text.split("\n")]
+
+
+def e1_problems(passes, probe_lines):
+    """Every reason E1 fails. Reads the full outputs, never the shortened diagnostics."""
+    problems = []
+    if [line for line in probe_lines if "COUNTS" in line] != ["COUNTS 45 41 20"]:
+        problems.append("kernel: no single complete line COUNTS 45 41 20")
+    for name, cells in passes.items():
+        for marker, expected in E1_CELLS:
+            found = [cell for _, cell in cells if marker in cell_text(cell)]
+            if len(found) != 1:
+                problems.append("%s %s: %d source cells" % (name, expected, len(found)))
                 continue
-            lines.append("E1_DIAG %s expected=%r cell=%d source=%s execution=%s found=%s observed=%s more_outputs=%d" % (
-                name, row["expected"], row["cell"], row["source"], row["execution"], row["found"],
-                row["observed"], row["more_outputs"]))
-            for position, (kind, stream, text) in enumerate(row["outputs"]):
-                lines.append("E1_DIAG %s   output %d %s %s %s" % (name, position, kind, stream, text))
+            shown = [line for line in stdout_lines(found[0]) if "chunks indexed" in line]
+            if shown != [expected]:
+                problems.append("%s %s: not the one count line in its cell's stdout, count lines: %d" % (
+                    name, expected, len(shown)))
+    return problems
+
+
+def e1_fragments(passes):
+    """One line for each count and pass, printed on every run: how many stdout outputs each stretch came in."""
+    lines = []
+    for name, cells in passes.items():
+        for marker, expected in E1_CELLS:
+            for index, cell in cells:
+                if marker in cell_text(cell):
+                    lines.append("E1_DIAG %s cell=%d expected=%r stdout outputs per stretch=%s" % (
+                        name, index, expected, [count for _, count in stdout_runs(cell)][:8]))
     return "\n".join(lines)
 
 
-def e1_shown(first, text):
-    return ("COUNTS 45 41 20" in first and "45 chunks indexed" in text and "41 chunks indexed" in text
-            and "20 chunks indexed" in text)
+def e1_report(passes, problems, first, second):
+    """Diagnostic lines for a failed E1. None of them starts like a result line."""
+    lines = ["E1_DIAG kernel %s | %s" % (e1_clean(line_value(first, "COUNTS")), e1_clean(line_value(second, "COUNTS")))]
+    lines += ["E1_DIAG problem " + problem for problem in problems]
+    for name, cells in passes.items():
+        for index, cell in cells:
+            outputs = cell.get("outputs", [])
+            lines.append("E1_DIAG %s cell=%d source=%s execution=%s outputs=%d" % (
+                name, index, hashlib.sha256(cell_text(cell).encode("utf-8")).hexdigest()[:12],
+                cell.get("execution_count"), len(outputs)))
+            for position, item in enumerate(outputs[:8]):
+                text = "".join(item.get("text", "")) or "".join(item.get("data", {}).get("text/plain", ""))
+                lines.append("E1_DIAG %s   output %d %s %s %s" % (
+                    name, position, item.get("output_type"), item.get("name", ""), e1_clean(text)))
+    return "\n".join(lines[:80])
 
 
 def new_code(source):
@@ -654,12 +679,11 @@ def run_reference(session):
             times.append(time.perf_counter() - started)
         client.execute_cell(probe, 0)
         first = output_text(probe)
-        e1_passes = {"pass1": e1_snapshot(notebook)}
+        e1_probe, e1_pass1 = stdout_lines(probe), e1_cells(notebook)
         for index, cell in enumerate(notebook.cells):
             client.execute_cell(cell, index)
         client.execute_cell(probe, 0)
         second = output_text(probe)
-        e1_passes["pass2"] = e1_snapshot(notebook)
         finish_at = find_source(notebook, "finish()")
         baseline = output_text(notebook.cells[finish_at])
         saved = [
@@ -677,7 +701,7 @@ def run_reference(session):
                 cell["execution_count"] = count
     probes = probes if isinstance(probes, dict) else {"error": probes}
     probes["baseline"] = baseline
-    probes["e1_passes"] = e1_passes
+    probes["e1_probe"], probes["e1_pass1"] = e1_probe, e1_pass1
     return notebook, first, second, probes, times
 
 
@@ -799,8 +823,11 @@ def check_reference(notebook, first, second, probes):
         print(ranking_text(first), flush=True)
     record("E2 ranks", ranks_ok, "" if ranks_ok else ranks + "\n" + ranking_text(first))
     record("E3 recall and MRR", nums == "NUMS " + EXPECTED_NUMS, nums)
-    counted = e1_shown(first, text)
-    record("E1 chunk counts", counted, "" if counted else line_value(first, "COUNTS") + "\n" + e1_report(probes.get("e1_passes"), first, second))
+    # The notebook holds the second pass's outputs again. The first pass's were copied before that pass ran.
+    passes = {"pass1": probes.get("e1_pass1", []), "pass2": e1_cells(notebook)}
+    missing = e1_problems(passes, probes.get("e1_probe", []))
+    print(e1_fragments(passes), flush=True)
+    record("E1 chunk counts", not missing, "" if not missing else line_value(first, "COUNTS") + "\n" + e1_report(passes, missing, first, second))
     record("E4 evaluate is stable", "SAME True True True" in first and "SAME True True True" in second, line_value(first, "SAME"))
     record("E9 rank-25 chunk holds both facts", "CHUNK True True" in first, line_value(first, "CHUNK"))
     cell_13 = output_text(notebook.cells[find_source(notebook, 'step="1.3"')])
