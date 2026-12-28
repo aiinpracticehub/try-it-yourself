@@ -27,7 +27,7 @@ D013_BASELINE = "303173c2428b12e2a066dfb39c63b659d10baff1"
 COMMIT1 = "1e50b58c05e2ae887641869bad4b05e7ea83dd0f"
 RUN1 = "c55b2b40adc5ab29d72d6fd6b70b5320bbbd28ad"
 PUBLISHED = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
-READER_V14 = "6d57655d09cf9f3fa83c9df52e42b69ea43b732c72cd1780629c7dc5e0e2ce82"
+READER_V14 = "1bd78a362c72cb8505c755a4fcc0c863bd5efcc2a600b6a3dd0817b78de65e71"
 UX_TEXT_CELLS = [1, 2, 4, 6, 9, 11, 13, 15, 17, 22, 24, 27, 31, 34, 37, 42, 44, 46, 49, 51, 53, 57, 60, 62, 65]
 RELEASE_CELLS = [3, 6, 10, 28, 42, 43]
 RELEASE_CODE_CELLS = [3, 10, 28, 43]
@@ -255,10 +255,14 @@ def prepare(session, mode, numpy_version=None, fills=True, test_url=""):
         % FAKE_KEY
     ).strip())
     if mode == "colab":
-        notebook.cells[2].source = (
-            "import sys\nfrom pathlib import Path\n"
+        checks = notebook.cells[2].source.split('\nif "google.colab" in sys.modules:\n')[0]
+        notebook.cells[2].source = checks.replace(
+            "/content/try-it-yourself-" + RELEASE_TAG, ROOT.parents[1].as_posix()
+        ) + (
+            "\nimport sys\nfrom pathlib import Path\n"
             "exercise = Path(r'%s')\n"
             "sys.path.insert(0, str(exercise))\n"
+            "require_part5_helpers()\n"
             "from guided import *\n"
             "get_project()\n" % str(ROOT)
         )
@@ -6510,11 +6514,679 @@ def check_cell3_ownership():
             sys.modules["guided.live"] = kept
     if called:
         return False, "a reset called another exercise's connection"
-    return True, "%d guard cases" % len(cases)
+    failures, runs = _complete_cell_cases()
+    if failures:
+        return False, "%d of %d complete-cell cases: %s" % (len(failures), runs, "; ".join(failures))
+    return True, "%d guard cases, %d complete-cell and direct-entry cases" % (len(cases), runs)
+
+
+HELPER_CALLS = (
+    "reset_setup_state", "reset_ready_state", "end_connection", "get_project",
+    "show_requirements", "install_requirements", "require_ready",
+)
+
+
+class _Offline:
+    """Run the complete setup cells with no network, no git, no pip and no kernel.
+
+    Sentinel modules stand for another exercise's helpers and count every call.
+    """
+
+    def __init__(self):
+        self.foreign_calls = []
+        self.commands = []
+        self.connections = []
+        self.shown = []
+        self.namespace = {}
+
+    def __enter__(self):
+        import importlib.metadata
+        import socket
+        import warnings
+
+        self._env = dict(os.environ)
+        self._cwd = os.getcwd()
+        self._path = list(sys.path)
+        self._modules = {
+            name: module for name, module in sys.modules.items()
+            if name == "guided" or name.startswith("guided.")
+        }
+        self._other = {
+            name: sys.modules.get(name)
+            for name in ("subprocess", "google", "google.colab", "IPython.display")
+        }
+        self._version = importlib.metadata.version
+        self._connect = (socket.socket.connect, socket.socket.connect_ex)
+        self._warnings = warnings.catch_warnings()
+        self._warnings.__enter__()
+        self.folder = Path(tempfile.mkdtemp(prefix="part5-own-"))
+        self.marker = self.folder / "imported.txt"
+
+        fake = types.ModuleType("subprocess")
+        fake.run = self._command
+        sys.modules["subprocess"] = fake
+        display = types.ModuleType("IPython.display")
+        display.Markdown = lambda text: text
+        display.display = self.shown.append
+        sys.modules["IPython.display"] = display
+        real = self._version
+        importlib.metadata.version = lambda name: (
+            "offline" if name in ("model2vec", "numpy", "openai", "python-dotenv") else real(name)
+        )
+
+        def refused(sock, address, box=self.connections):
+            box.append(str(address))
+            raise OSError("offline")
+
+        socket.socket.connect = socket.socket.connect_ex = refused
+        return self
+
+    def __exit__(self, *exc):
+        import importlib.metadata
+        import socket
+
+        self._drop_helpers()
+        sys.modules.update(self._modules)
+        for name, module in self._other.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+        importlib.metadata.version = self._version
+        socket.socket.connect, socket.socket.connect_ex = self._connect
+        self._warnings.__exit__(*exc)
+        os.chdir(self._cwd)
+        sys.path[:] = self._path
+        os.environ.clear()
+        os.environ.update(self._env)
+        shutil.rmtree(self.folder, ignore_errors=True)
+        return False
+
+    def _drop_helpers(self):
+        for name in list(sys.modules):
+            if name == "guided" or name.startswith("guided."):
+                del sys.modules[name]
+
+    def _command(self, args, *unused, **kwargs):
+        """git and pip stand-in. Nothing runs."""
+        words = [str(word) for word in args]
+        self.commands.append(words)
+        out = ""
+        if "ls-remote" in words:
+            out = "" if self.unreachable else "1" * 40 + "\trefs/tags/" + RELEASE_TAG
+        elif "rev-parse" in words:
+            if "--short" in words:
+                out = "1111111"
+            elif words[-1].startswith("HEAD:"):
+                out = re.search(r'^HELPERS = "([0-9a-f]{40}|__HELPERS__)"$', self.source(2), re.M).group(1)
+            elif ".source" in " ".join(words):
+                out = SOURCE
+            else:
+                out = "1" * 40
+        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+    def reset(self, colab=False, cwd=None):
+        """A new kernel: no helpers loaded, only the chosen folder's helpers on the path."""
+        import importlib
+
+        self._drop_helpers()
+        for name in ("google", "google.colab"):
+            sys.modules.pop(name, None)
+        if colab:
+            sys.modules["google"] = types.ModuleType("google")
+            sys.modules["google.colab"] = types.ModuleType("google.colab")
+        here = os.path.normcase(str(ROOT))
+        sys.path[:] = [item for item in self._path if os.path.normcase(os.path.abspath(item or ".")) != here]
+        if not colab:
+            sys.path.insert(0, str(cwd or ROOT))
+        os.chdir(cwd or (self.folder if colab else ROOT))
+        os.environ["PART5_GUIDED_SESSION_DIR"] = tempfile.mkdtemp(dir=self.folder)
+        importlib.invalidate_caches()
+        del self.foreign_calls[:], self.commands[:], self.connections[:], self.shown[:]
+        if self.marker.exists():
+            self.marker.unlink()
+        self.colab, self.unreachable, self.namespace = colab, False, {"__name__": "__cell__"}
+
+    def source(self, index):
+        text = cell_text(load_nb().cells[index])
+        here = ROOT.parents[1].as_posix()
+        text = text.replace('"/content/try-it-yourself-" + RELEASE\n', '"%s"\n' % here)
+        return text.replace("/content/try-it-yourself-" + RELEASE_TAG, here)
+
+    def run(self, index):
+        """The exception type name of a complete cell, or "ok"."""
+        try:
+            exec(compile(self.source(index), "cell%d" % (index + 1), "exec"), self.namespace)
+        except Exception as exc:
+            return type(exc).__name__
+        return "ok"
+
+    def count(self, word):
+        return sum(1 for words in self.commands if word in words)
+
+    def sentinel(self, name, folder=None):
+        """A loaded module of another exercise. Every helper call on it is counted."""
+        folder = Path(folder or self.folder / "other" / "guided")
+        leaf = name.partition(".")[2] or "__init__"
+        module = types.ModuleType(name)
+        module.__file__ = str(folder / (leaf + ".py"))
+        if name == "guided":
+            module.__path__ = [str(folder)]
+            module.__all__ = []
+        for call in HELPER_CALLS:
+            setattr(module, call, lambda *a, call=call, **k: self.foreign_calls.append(name + "." + call))
+        return module
+
+    def on_disk(self, folder):
+        """Another exercise's helpers on disk. Importing any of them leaves a mark."""
+        package = Path(folder) / "guided"
+        package.mkdir(parents=True)
+        body = "open(%r, 'a').write('imported')\n" % str(self.marker)
+        for leaf in ("__init__", "setup", "live", "checks", "show"):
+            (package / (leaf + ".py")).write_text(body, encoding="utf-8")
+        return package
+
+    def load_own(self):
+        import importlib
+
+        if self.colab:
+            sys.path.insert(0, str(ROOT))  # as a finished Step 0.1 leaves it
+        for name in ("guided", "guided.setup", "guided.live", "guided.checks"):
+            importlib.import_module(name)
+        return sys.modules["guided"], sys.modules["guided.setup"], sys.modules["guided.live"]
+
+    def helpers_loaded(self):
+        return {name: module for name, module in sys.modules.items()
+                if name == "guided" or name.startswith("guided.")}
+
+    def quiet(self):
+        """Nothing foreign ran, and nothing was installed, fetched or sent."""
+        return (not self.foreign_calls and not self.marker.exists() and not self.connections
+                and not self.count("pip") and not self.count("clone") and not self.count("fetch"))
+
+
+def _complete_cell_cases():
+    from importlib.machinery import ModuleSpec
+
+    failures, runs = [], []
+
+    def check(label, ok, detail=""):
+        runs.append(label)
+        if not ok:
+            failures.append(label + (" (" + detail + ")" if detail else ""))
+
+    def state(box, outcomes):
+        return "%s foreign=%d imported=%s pip=%d" % (
+            "/".join(outcomes), len(box.foreign_calls), box.marker.exists(), box.count("pip"))
+
+    with _Offline() as box:
+        # A clean start and a rerun, local and simulated Colab.
+        for colab in (False, True):
+            where = "colab" if colab else "local"
+            box.reset(colab=colab)
+            for attempt in ("clean start", "rerun"):
+                del box.commands[:]
+                outcomes = [box.run(2), box.run(4)]
+                check("%s %s" % (where, attempt),
+                      outcomes == ["ok", "ok"] and box.count("pip") == 2 and not box.foreign_calls
+                      and not box.connections and not box.count("clone"), state(box, outcomes))
+
+        # Stale names in the notebook do not survive a valid run.
+        box.reset()
+        stale = box.sentinel("guided")
+        for name in HELPER_CALLS + ("require_part5_helpers", "reset_part5_helpers"):
+            box.namespace[name] = getattr(stale, name, lambda *a, **k: box.foreign_calls.append("stale"))
+        outcomes = [box.run(2), box.run(4)]
+        check("stale globals", outcomes == ["ok", "ok"] and not box.foreign_calls, state(box, outcomes))
+
+        def refused(label, colab, arrange, cwd=None, message="", keeps_connection=None):
+            """Step 0.1 stops, Step 0.2 then stops too, and nothing else happens."""
+            box.reset(colab=colab, cwd=cwd)
+            own_live = arrange()
+            before = box.helpers_loaded()
+            outcomes = [box.run(2)]
+            stopped_text = " ".join(box.shown)
+            outcomes.append(box.run(4))
+            after = box.helpers_loaded()
+            ok = outcomes == ["SetupStop", "SetupStop"] and box.quiet() and message in stopped_text
+            ok = ok and all(after.get(name) is module for name, module in before.items())
+            if own_live is not None:
+                ok = ok and own_live._KEY == ""
+            check(("colab " if colab else "local ") + label, ok, state(box, outcomes))
+
+        def arrange_foreign():
+            for name in ("guided", "guided.setup", "guided.live"):
+                sys.modules[name] = box.sentinel(name)
+
+        def mixed(change):
+            def arrange():
+                parent, setup, live = box.load_own()
+                live._KEY = FAKE_KEY
+                change(parent, setup, live)
+                return live
+            return arrange
+
+        def replace_child(name):
+            def change(parent, setup, live):
+                sys.modules["guided." + name] = box.sentinel("guided." + name)
+            return change
+
+        def parent_attribute(parent, setup, live):
+            parent.checks = box.sentinel("guided.checks")
+
+        def extra_child(parent, setup, live):
+            sys.modules["guided.extra"] = box.sentinel("guided.extra")
+
+        def file_of(value):
+            def change(parent, setup, live):
+                module = box.sentinel("guided.checks")
+                if value is None:
+                    del module.__file__
+                else:
+                    module.__file__ = value
+                sys.modules["guided.checks"] = parent.checks = module
+            return change
+
+        def spec_of(origin):
+            def change(parent, setup, live):
+                checks = sys.modules["guided.checks"]
+                checks.__spec__ = ModuleSpec("guided.checks", None, origin=origin)
+            return change
+
+        def second_path(parent, setup, live):
+            parent.__path__.append(str(box.folder / "other" / "guided"))
+
+        def blocked_parent():
+            sys.modules["guided"] = None
+
+        other_checkout = box.folder / "checkout" / "rag" / "part5" / "guided"
+
+        def loaded_elsewhere():
+            for name in ("guided", "guided.setup", "guided.live"):
+                sys.modules[name] = box.sentinel(name, other_checkout)
+
+        def resolved_elsewhere():
+            sys.path.insert(0, str(box.folder / "shadow"))
+
+        box.on_disk(box.folder / "shadow")
+        for colab in (False, True):
+            restart = "Restart session" if colab else "Restart the kernel"
+            refused("foreign parent loaded", colab, arrange_foreign, message=restart)
+            refused("own parent, other live", colab, mixed(replace_child("live")), message=restart)
+            refused("own parent, other setup", colab, mixed(replace_child("setup")), message=restart)
+            refused("other module on the parent", colab, mixed(parent_attribute), message=restart)
+            refused("extra module", colab, mixed(extra_child), message=restart)
+            refused("no __file__", colab, mixed(file_of(None)))
+            refused("relative __file__", colab, mixed(file_of("guided/checks.py")))
+            refused("no spec origin", colab, mixed(spec_of(None)))
+            refused("other spec origin", colab, mixed(spec_of(str(box.folder / "checks.py"))))
+            refused("second package path", colab, mixed(second_path))
+            refused("blocked parent", colab, blocked_parent)
+            refused("different checkout loaded", colab, loaded_elsewhere, message=restart)
+        refused("different checkout first on the path", False, resolved_elsewhere, message="rag/part5")
+
+        # A wrong working directory, with another exercise's helpers or with none.
+        wrong = box.folder / "wrong"
+        box.on_disk(wrong)
+        empty = box.folder / "empty"
+        empty.mkdir()
+        refused("wrong folder with another exercise", False, lambda: None, cwd=wrong, message="rag/part5")
+        refused("wrong folder, nothing to import", False, lambda: None, cwd=empty, message="rag/part5")
+        refused("wrong folder, helpers loaded elsewhere", False, arrange_foreign, cwd=wrong)
+
+        # Step 0.2 with no Step 0.1, and after a Step 0.1 that could not reach GitHub.
+        for colab in (False, True):
+            box.reset(colab=colab)
+            outcomes = [box.run(4)]
+            check("%s step 0.2 alone" % ("colab" if colab else "local"),
+                  outcomes == ["Part5Stop"] and box.quiet() and not box.helpers_loaded(),
+                  state(box, outcomes))
+        box.reset(colab=True)
+        box.unreachable = True
+        outcomes = [box.run(2), box.run(4)]
+        check("colab step 0.2 after no GitHub",
+              outcomes == ["SetupStop", "SetupStop"] and box.quiet() and not box.helpers_loaded(),
+              state(box, outcomes))
+
+        # Direct entry into the setup helpers.
+        for label, name in (("other live", "guided.live"), ("other setup", "guided.setup"),
+                            ("other parent", "guided"), ("other checks", "guided.checks")):
+            for entry in ("get_project", "show_requirements", "install_requirements", "require_ready"):
+                box.reset()
+                parent, setup, live = box.load_own()
+                setup.mark_for_tests(fetched=True, ready=True)
+                live._KEY = FAKE_KEY
+                sys.modules[name] = box.sentinel(name)
+                try:
+                    getattr(setup, entry)()
+                    outcome = "ran"
+                except setup.GuidedStop:
+                    outcome = "stopped"
+                except Exception as exc:
+                    outcome = type(exc).__name__
+                ok = outcome == "stopped" and box.quiet()
+                # A step that resets setup also ends this exercise's own connection.
+                if entry in ("get_project", "install_requirements") and name != "guided":
+                    ok = ok and live._KEY == ""
+                check("direct %s, %s" % (entry, label), ok, state(box, [outcome]))
+    return failures, len(runs)
+
+
+def check_masking():
+    """Every part of every matching key is masked, however the keys overlap."""
+    import hashlib
+
+    mask = "[redacted]"
+    names = ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY")
+    failures, runs = [], []
+
+    with _Focus() as focus:
+        live, setup = focus.live, focus.setup
+        ended = list(live._ENDED_KEYS)
+        real_plain = setup.show_plain
+
+        def arrange(current=(), dropped=()):
+            del live._ENDED_KEYS[:]
+            for name in names:
+                os.environ.pop(name, None)
+            live._KEY = ""
+            for key in dropped:
+                live._KEY = key
+                live.end_connection()
+            for name, key in zip(names, current):
+                os.environ[name] = key
+
+        def check(label, text, wanted, current=(), dropped=()):
+            arrange(current, dropped)
+            runs.append(label)
+            found = setup.scrub(text)
+            if found != wanted:
+                # Name the case only. No key or text is printed.
+                failures.append(label)
+
+        outer, inner = "inv-head-CORE-tail", "CORE"
+        left, right = "inv-left-SHARED", "SHARED-right-inv"
+        joined = "inv-left-SHARED-right-inv"
+        around = "before {} after"
+        try:
+            for label, pair in (("outer first", (outer, inner)), ("inner first", (inner, outer))):
+                check("nested, current, " + label, around.format(outer), around.format(mask), current=pair)
+                check("nested, dropped, " + label, around.format(outer), around.format(mask), dropped=pair)
+                check("nested, mixed, " + label, around.format(outer), around.format(mask),
+                      current=pair[:1], dropped=pair[1:])
+            for label, pair in (("left first", (left, right)), ("right first", (right, left))):
+                check("partial, current, " + label, around.format(joined), around.format(mask), current=pair)
+                check("partial, dropped, " + label, around.format(joined), around.format(mask), dropped=pair)
+                check("partial, mixed, " + label, around.format(joined), around.format(mask),
+                      current=pair[:1], dropped=pair[1:])
+            check("repeated", "a {0} b {0}{0} c".format(outer),
+                  "a {0} b {0}{0} c".format(mask), current=(outer,))
+            check("self overlap, current", "x abababab y", around.replace("before", "x").replace("after", "y").format(mask),
+                  current=("abab",))
+            check("self overlap, dropped", "x ababab y", "x " + mask + " y", dropped=("abab",))
+            check("adjacent", "%s%s." % (left, inner), mask + mask + ".", current=(left, inner))
+            check("literal mask text", "%s %s %s" % (mask, outer, mask),
+                  "%s %s %s" % (mask, mask, mask), current=(outer,))
+            check("key inside the mask word", "x redacted y", "x " + mask + " y", current=("redacted",))
+            check("mask not rescanned", "%s redacted" % outer, "%s %s" % (mask, mask),
+                  current=(outer,), dropped=("redacted",))
+            check("benign text", "nothing to hide: inv-head", "nothing to hide: inv-head", current=(outer,))
+            check("long input", "ab" * 3000, mask, current=("abab",))
+            check("empty", "", "", current=(outer,), dropped=(inner,))
+
+            # Failure output, the log, show_details and request records.
+            arrange(current=(left,), dropped=(right,))
+            runs.append("failure output")
+            session = Path(os.environ["PART5_GUIDED_SESSION_DIR"])
+            shown = []
+            setup.show_plain = lambda line, box=shown: box.append(str(line))
+            real_block, real_notebook = setup.show_block, setup._in_notebook
+            setup._in_notebook = lambda: False
+            try:
+                try:
+                    setup.stop("problem", "failed with " + joined, detail="detail " + joined)
+                except setup.GuidedStop as exc:
+                    shown.append(str(exc))
+                setup.show_details()
+                setup.write_requests([{"text": joined, "rows": [joined]}])
+            finally:
+                setup.show_block, setup._in_notebook = real_block, real_notebook
+                setup.show_plain = real_plain
+            blob = "".join(shown)
+            blob += (session / "part5_pilot_log.json").read_text(encoding="utf-8")
+            blob += (session / "part5_pilot_requests.json").read_text(encoding="utf-8")
+            if mask not in blob or any(part in blob for part in ("inv-", "SHARED", "-right", "left-")):
+                failures.append("failure output")
+            if any(hashlib.sha256(part.encode()).hexdigest() in blob for part in (left, right)):
+                failures.append("fingerprint in output")
+        finally:
+            live._ENDED_KEYS[:] = ended
+            live._KEY = ""
+    if failures:
+        return False, "%d of %d masking cases: %s" % (len(failures), len(runs), "; ".join(failures))
+    return True, "%d masking cases" % len(runs)
+
+
+# Invented settings that must never reach a request. None is a real value.
+CONFLICTING = {
+    "OPENAI_CUSTOM_HEADERS": "Authorization: " + "Bearer " + "planted-auth\nX-Planted: planted-extra",
+    "OPENAI_ORG_ID": "planted-org",
+    "OPENAI_PROJECT_ID": "planted-project",
+    "OPENAI_API_KEY": "planted-envkey",
+    "OPENAI_ADMIN_KEY": "planted-admin",
+    "OPENAI_BASE_URL": "https://planted-base.invalid/v1",
+    "GEMINI_API_KEY": "planted-gemini",
+}
+LIVE_URLS = {
+    "openai": "https://api.openai.com/v1",
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "ollama": "http://localhost:11434/v1",
+}
+SDK_SETTINGS = ("OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
+
+
+def check_prepared_request():
+    """The installed SDK's final request carries the chosen key and nothing inherited."""
+    import httpx2
+    import openai
+
+    real_http = openai.DefaultHttpxClient
+    seen, status, failures = [], [200], []
+
+    def answer(request):
+        seen.append(request)
+        if status[0] != 200:
+            return httpx2.Response(status[0], headers={"Location": "https://elsewhere.invalid/v1/chat/completions"})
+        return httpx2.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT}}]})
+
+    openai.DefaultHttpxClient = lambda **kwargs: real_http(transport=httpx2.MockTransport(answer), **kwargs)
+    try:
+        with _Focus() as focus:
+            live = focus.live
+            import generation
+
+            for provider, url in LIVE_URLS.items():
+                for code_returned in (200, 307):
+                    focus.session()
+                    os.environ.update(CONFLICTING)
+                    os.environ.pop("OPENAI_MODEL", None)
+                    status[0] = code_returned
+                    del seen[:]
+                    focus.typing("yes", READER_KEY)
+                    live.connect_model(provider)
+                    model = generation.model_name(provider)
+                    focus.typing("yes", "")
+                    focus.ask()
+                    label = "%s %d" % (provider, code_returned)
+                    if len(seen) != 1:
+                        failures.append("%s: %d attempts" % (label, len(seen)))
+                        continue
+                    request = seen[0]
+                    body = json.loads(request.content)
+                    wanted = "ollama" if provider == "ollama" else READER_KEY
+                    everything = str(request.url) + str(request.headers.multi_items()) + request.content.decode("utf-8")
+                    problems = []
+                    if request.headers.get_list("authorization") != ["Bearer " + wanted]:
+                        problems.append("credential")
+                    if request.method != "POST" or str(request.url) != url.rstrip("/") + "/chat/completions":
+                        problems.append("destination")
+                    if body.get("model") != model or sorted(body) != ["messages", "model"]:
+                        problems.append("body")
+                    if any(name in request.headers for name in ("openai-organization", "openai-project", "x-planted")):
+                        problems.append("custom or billing header")
+                    if "planted-" in everything:
+                        problems.append("inherited value")
+                    if {name: os.environ.get(name) for name in CONFLICTING} != CONFLICTING:
+                        problems.append("environment")
+                    if code_returned != 200 and focus.connected():
+                        problems.append("redirect kept the connection")
+                    if problems:
+                        failures.append(label + ": " + ", ".join(problems))
+    finally:
+        openai.DefaultHttpxClient = real_http
+    if failures:
+        return False, "; ".join(failures)
+    return True, "chosen key, address and model only, one attempt, no redirect"
+
+
+class _FailingEnviron:
+    """os.environ that raises KeyboardInterrupt at the chosen change."""
+
+    def __init__(self, action, nth, after=False):
+        self.plan, self.count = (action, nth, after), 0
+
+    def _change(self, action, apply):
+        wanted, nth, after = self.plan
+        if action == wanted:
+            self.count += 1
+            if self.count == nth:
+                if after:
+                    apply()
+                raise KeyboardInterrupt()
+        return apply()
+
+    def __contains__(self, name):
+        return name in os.environ
+
+    def __getitem__(self, name):
+        return os.environ[name]
+
+    def __setitem__(self, name, value):
+        os.environ[name] = value
+
+    def __delitem__(self, name):
+        self._change("delete", lambda: os.environ.__delitem__(name))
+
+    def pop(self, name, *default):
+        return self._change("delete", lambda: os.environ.pop(name, *default))
+
+    def get(self, name, default=None):
+        return os.environ.get(name, default)
+
+    def update(self, values):
+        self._change("restore", lambda: os.environ.update(values))
+
+
+def check_environment_restored():
+    """Values, absent and empty settings come back after success, failure and interrupts."""
+    import httpx2
+    import openai
+
+    real_http, real_client = openai.DefaultHttpxClient, openai.OpenAI
+    states = {
+        "values": {name: "planted-" + str(index) for index, name in enumerate(SDK_SETTINGS)},
+        "absent": {},
+        "empty": {name: "" for name in SDK_SETTINGS},
+        "mixed": {SDK_SETTINGS[0]: "X-Planted: planted-extra", SDK_SETTINGS[1]: ""},
+    }
+    failures, runs, during, mode = [], [], [], ["ok"]
+
+    def arrange(planted):
+        for name in SDK_SETTINGS:
+            os.environ.pop(name, None)
+        os.environ.update(planted)
+
+    def answer(request):
+        if mode[0] == "error":
+            raise httpx2.ConnectError("offline")
+        if mode[0] == "interrupt":
+            raise KeyboardInterrupt()
+        return httpx2.Response(200, json={"choices": [{"message": {"content": ANSWER_TEXT}}]})
+
+    def build(**kwargs):
+        during.append([name for name in SDK_SETTINGS if name in os.environ])
+        if mode[0] == "building":
+            raise KeyboardInterrupt()
+        return real_http(transport=httpx2.MockTransport(answer), **kwargs)
+
+    def construct(**kwargs):
+        if mode[0] == "constructing":
+            raise KeyboardInterrupt()
+        return real_client(**kwargs)
+
+    openai.DefaultHttpxClient, openai.OpenAI = build, construct
+    try:
+        with _Focus() as focus:
+            live = focus.live
+            real_os = live.os
+            try:
+                for label, planted in states.items():
+                    for provider, url in LIVE_URLS.items():
+                        for outcome in ("ok", "error", "interrupt", "building", "constructing"):
+                            focus.session()
+                            arrange(planted)
+                            mode[0] = outcome
+                            del during[:]
+                            focus.typing("yes", READER_KEY)
+                            live.connect_model(provider)
+                            focus.typing("yes", "")
+                            before = dict(os.environ)
+                            try:
+                                focus.ask()
+                                raised = False
+                            except KeyboardInterrupt:
+                                raised = True
+                            runs.append(outcome)
+                            case = "%s %s %s" % (label, provider, outcome)
+                            if dict(os.environ) != before:
+                                failures.append(case + " restore")
+                            if raised != (outcome in ("interrupt", "building", "constructing")):
+                                failures.append(case + " propagation")
+                            if during != [[]]:
+                                failures.append(case + " visible during construction")
+                    for point in (("delete", 1), ("delete", 2), ("delete", 3), ("restore", 1)):
+                        for after in (False, True):
+                            if point[1] > len(planted) and point[0] == "delete":
+                                continue
+                            arrange(planted)
+                            mode[0] = "ok"
+                            before = dict(os.environ)
+                            live.os = types.SimpleNamespace(environ=_FailingEnviron(*point, after=after))
+                            try:
+                                live._new_client(False, api_key=READER_KEY, base_url=LIVE_URLS["openai"])[1].close()
+                                raised = False
+                            except KeyboardInterrupt:
+                                raised = True
+                            finally:
+                                live.os = real_os
+                            runs.append("interrupted change")
+                            case = "%s interrupt at %s %d %s" % (label, point[0], point[1], "after" if after else "before")
+                            if not raised:
+                                failures.append(case + " never reached")
+                            if dict(os.environ) != before:
+                                failures.append(case + " lost a value")
+            finally:
+                live.os = real_os
+    finally:
+        openai.DefaultHttpxClient, openai.OpenAI = real_http, real_client
+    if failures:
+        shown = "; ".join(failures[:12])
+        return False, "%d problems in %d cases: %s" % (len(failures), len(runs), shown)
+    return True, "%d cases, settings restored exactly" % len(runs)
 
 
 def check_env_headers_and_proxy():
-    """Environment headers reach live OpenAI only. A stand-in send ignores the proxy."""
+    """Environment headers reach no provider. A stand-in send ignores the proxy."""
     import httpx2
     import openai
 
@@ -6577,7 +7249,7 @@ def check_env_headers_and_proxy():
                 if len(seen) != 1 or made != [options]:
                     return False, provider + " live client options " + repr(made)
                 kept = [mark in seen[0] for mark in ("planted-extra", "planted-org", "planted-project")]
-                if kept != [provider == "openai"] * 3:
+                if any(kept) or READER_KEY not in seen[0] and provider != "ollama":
                     return False, provider + " live environment headers " + repr(kept)
             if {name: os.environ.get(name) for name in names} != planted:
                 return False, "environment not restored exactly"
@@ -6596,7 +7268,7 @@ def check_env_headers_and_proxy():
         openai.DefaultHttpxClient = real_http
         stand.close()
         proxy.close()
-    return True, "headers only to live OpenAI, no proxy for the stand-in"
+    return True, "no environment header to any provider, no proxy for the stand-in"
 
 
 def check_interrupted_send():
@@ -6748,6 +7420,9 @@ def run_closure_checks(reader_cells, local, reader_path):
     _record_check("CAN1", "cancel tail keeps counts and answers", check_cancel_tail)
     _record_check("OWN1", "Step 0.1 calls only its own helpers", check_cell3_ownership)
     _record_check("ENV1", "environment headers and proxy", check_env_headers_and_proxy)
+    _record_check("ENV2", "prepared request carries only the chosen credential", check_prepared_request)
+    _record_check("ENV3", "SDK settings restored after errors and interrupts", check_environment_restored)
+    _record_check("MASK1", "overlapping keys are fully masked", check_masking)
     _record_check("INT1", "interrupted send keeps the connection", check_interrupted_send)
     _record_check("placeholders", "no author placeholders", check_placeholders)
     _checklist()

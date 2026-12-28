@@ -28,6 +28,12 @@ _INCLUDE_UNSCOPED = False
 # A Part 0 restart continues the session only inside this window.
 _RESTART_WINDOW = timedelta(minutes=30)
 
+_OTHER_HELPERS = (
+    "Helpers from another folder or exercise are loaded here, so this step did not run "
+    "and nothing was sent. Restart the kernel (in Colab, Runtime > Restart session), "
+    "then run Step 0.1 again."
+)
+
 CONTACT_LINE = "Still stuck? Write to hello@aiinpracticehub.com. Please leave out API keys, passwords and other private details."
 _STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
@@ -52,6 +58,61 @@ def exercise_dir():
 
 def project_dir():
     return exercise_dir() / ".source" / PROJECT_NAME
+
+
+def _resolved(found):
+    """A full path in one comparable form, or None when it is missing or relative."""
+    if not isinstance(found, str) or not os.path.isabs(found):
+        return None
+    return os.path.normcase(os.path.realpath(found))
+
+
+def _own_module(name, module):
+    """True when a loaded `guided` module is this exercise's own file."""
+    leaf = (name.partition(".")[2] or "__init__") + ".py"
+    wanted = _resolved(str(Path(__file__).resolve().parent / leaf))
+    if _resolved(getattr(module, "__file__", None)) != wanted:
+        return False
+    spec = getattr(module, "__spec__", None)
+    return spec is None or _resolved(spec.origin) == wanted
+
+
+def _own_helpers_only():
+    """True when every loaded `guided` module, and the package itself, is this exercise's."""
+    loaded = [
+        (name, module)
+        for name, module in list(sys.modules.items())
+        if name == "guided" or name.startswith("guided.")
+    ]
+    if not all(_own_module(name, module) for name, module in loaded):
+        return False
+    parent = sys.modules.get("guided")
+    if parent is None:
+        return True
+    folder = _resolved(str(Path(__file__).resolve().parent))
+    if [_resolved(item) for item in getattr(parent, "__path__", [])] != [folder]:
+        return False
+    for child in ("checks", "live", "setup", "show"):
+        held = vars(parent).get(child)
+        if held is not None and not _own_module("guided." + child, held):
+            return False
+    return True
+
+
+def _require_own_helpers():
+    """Stop before a helper step can use a module that is not this exercise's."""
+    if not _own_helpers_only():
+        stop("next", _OTHER_HELPERS)
+
+
+def _own_live():
+    """This exercise's own loaded live helpers. Nothing is imported."""
+    parent = sys.modules.get("guided")
+    found = []
+    for module in (sys.modules.get("guided.live"), getattr(parent, "__dict__", {}).get("live")):
+        if module is not None and module not in found and _own_module("guided.live", module):
+            found.append(module)
+    return found
 
 
 def session_dir():
@@ -127,39 +188,49 @@ def _secrets():
         secret = os.environ.get(name, "")
         if len(secret) >= 4:
             found.append(secret)
-    try:
-        from guided import live as live_mod
-
-        held = getattr(live_mod, "_KEY", "") or ""
-        if len(held) >= 4:
-            found.append(held)
-        fingerprints = list(getattr(live_mod, "ended_key_fingerprints", lambda: [])())
-    except Exception:
-        fingerprints = []
+    for live_mod in _own_live():
+        try:
+            held = getattr(live_mod, "_KEY", "") or ""
+            if len(held) >= 4:
+                found.append(held)
+            fingerprints.extend(getattr(live_mod, "ended_key_fingerprints", lambda: [])())
+        except Exception:
+            continue
     return found, fingerprints
 
 
 def scrub(text):
-    """Drop key values before anything is shown or written."""
+    """Drop key values before anything is shown or written.
+
+    Every match is found in the original text first, so keys that overlap or
+    sit inside one another leave no part behind.
+    """
     import hashlib
 
-    cleaned = str(text or "")
+    original = str(text or "")
     secrets, fingerprints = _secrets()
+    spans = []
     for secret in secrets:
-        if secret in cleaned:
-            cleaned = cleaned.replace(secret, "[redacted]")
+        start = original.find(secret)
+        while start >= 0:
+            spans.append((start, start + len(secret)))
+            start = original.find(secret, start + 1)
     for length, digest in fingerprints:
-        if length < 4 or length > len(cleaned):
+        if length < 4 or length > len(original):
             continue
-        start = 0
-        while start <= len(cleaned) - length:
-            piece = cleaned[start : start + length]
+        for start in range(len(original) - length + 1):
+            piece = original[start : start + length]
             if hashlib.sha256(piece.encode("utf-8")).hexdigest() == digest:
-                cleaned = cleaned[:start] + "[redacted]" + cleaned[start + length :]
-                start += len("[redacted]")
-            else:
-                start += 1
-    return cleaned
+                spans.append((start, start + length))
+    shown = []
+    masked_to = 0
+    for first, last in sorted(spans):
+        if first >= masked_to:
+            shown.append(original[masked_to:first])
+            shown.append("[redacted]")
+        masked_to = max(masked_to, last)
+    shown.append(original[masked_to:])
+    return "".join(shown)
 
 
 def scrub_value(value):
@@ -363,12 +434,7 @@ def _short_commit(folder):
 def get_project():
     global _fetched, _part5_on_path
     reset_setup_state()
-    try:
-        from guided.live import end_connection
-
-        end_connection()
-    except Exception:
-        pass
+    _require_own_helpers()
     if sys.version_info < (3, 12):
         version = ".".join(str(part) for part in sys.version_info[:3])
         stop(
@@ -448,6 +514,7 @@ def _requirements():
 
 
 def show_requirements():
+    _require_own_helpers()
     purposes = {
         "model2vec": "Runs the embedding model on this machine.",
         "numpy": "Holds the vectors and does the math.",
@@ -472,12 +539,8 @@ def _installed_line():
 def install_requirements():
     global _ready
     _ready = False
-    try:
-        from guided.live import end_connection
-
-        end_connection()
-    except Exception:
-        pass
+    _end_own_connection()
+    _require_own_helpers()
     if not _fetched:
         stop(
             "next",
@@ -547,9 +610,7 @@ def install_requirements():
 
 def _end_own_connection():
     """End the connection held by this exercise's own live helpers, if they are loaded."""
-    live_mod = sys.modules.get("guided.live")
-    found = getattr(live_mod, "__file__", None)
-    if found and Path(found).resolve().parent == Path(__file__).resolve().parent:
+    for live_mod in _own_live():
         live_mod.end_connection()
 
 
@@ -569,6 +630,7 @@ def reset_ready_state():
 
 
 def require_ready():
+    _require_own_helpers()
     if not _fetched or not _ready:
         stop(
             "next",

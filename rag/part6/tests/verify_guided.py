@@ -4425,20 +4425,17 @@ def fix_environment_headers():
         stand.close()
     own = captured[1:]
     captured = captured[:1]
-    if not (
-        len(own) == 1
-        and own[0].get("openai-organization") == "env-reader-org"
-        and own[0].get("openai-project") == "env-reader-project"
-        and own[0].get("x-reader") == "env-reader-header"
+    for name, headers in (
+        ("stand-in", [hit["headers"] for hit in stand.hits]),
+        ("gemini", captured),
+        ("openai", own),
     ):
-        problems.append("live openai lost its own settings")
-    for name, headers in (("stand-in", [hit["headers"] for hit in stand.hits]), ("gemini", captured)):
         if len(headers) != 1:
             problems.append(name + " requests " + str(len(headers)))
         elif headers[0].get("authorization") != "Bearer " + FAKE_KEY or "env-reader" in json.dumps(headers[0]):
             found = sorted(key for key, value in headers[0].items() if "env-reader" in value)
             problems.append(name + " received environment values in " + ", ".join(found))
-    return _summary(problems, "stand-in and gemini got the connection's key only; openai kept its settings")
+    return _summary(problems, "stand-in, gemini and openai got the connection's key only")
 
 
 def fix_proxy():
@@ -4903,6 +4900,47 @@ def _loopback_only():
         yield
 
 
+def fix_overlap_masking():
+    """Every match in the text as it arrived is covered, even where keys overlap."""
+    first, second, inner = "abcd-1234-efgh", "efgh-5678-ijkl", "1234-efgh"
+    mask = "[redacted]"
+    joined = "x abcd-1234-efgh-5678-ijkl y"
+    cases = (
+        ("x " + first + " y", "x " + mask + " y"),
+        (joined, "x " + mask + " y"),
+        ("x " + inner + " y", "x " + mask + " y"),
+        ("x " + first + first + " y", "x " + mask + mask + " y"),
+        ("kept " + mask + " kept", "kept " + mask + " kept"),
+    )
+    empty = {"OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "XAI_API_KEY": ""}
+    problems = []
+    for order in ((first, second, inner), (inner, second, first)):
+        live, setup, _session = _fresh()
+        live._MASKS.clear()
+        with _env(**empty):
+            for old in order:
+                live._remember_mask(old)
+            for index, (text, want) in enumerate(cases):
+                if setup.scrub(text) != want:
+                    problems.append("ended keys, case %d" % index)
+        live._MASKS.clear()
+    for held, ended in ((first, second), (second, first)):
+        live, setup, _session = _fresh()
+        live._MASKS.clear()
+        with _env(**dict(empty, OPENAI_API_KEY=held)):
+            live._remember_mask(ended)
+            if setup.scrub(joined) != "x " + mask + " y":
+                problems.append("environment key with ended key")
+        live._MASKS.clear()
+    for value, text, want in (("zzzz", "azzzzzb", "a" + mask + "b"), ("redacted", "redacted", mask)):
+        live, setup, _session = _fresh()
+        live._MASKS.clear()
+        with _env(**dict(empty, OPENAI_API_KEY=value)):
+            if setup.scrub(text) != want:
+                problems.append("value " + ("overlapping itself" if value == "zzzz" else "equal to the mask text"))
+    return _summary(problems, "overlapping, repeated and mask-like values are fully covered")
+
+
 def check_corrections():
     import guided.live as live
 
@@ -4924,6 +4962,7 @@ def check_corrections():
         ("R2F3", "both setup resets end the connection", fix_setup_resets),
         ("R2F4", "an interrupted or unsaved answer keeps the connection", fix_interrupted_send),
         ("R2M1", "key masking finishes and covers old and active keys", fix_masking),
+        ("R2M2", "masking covers overlapping keys", fix_overlap_masking),
     )
     with _loopback_only(), _typed(_raising(EOFError)):
         for number, name, check in checks:

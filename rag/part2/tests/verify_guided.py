@@ -5449,6 +5449,98 @@ def _cr_setup_resets():
     return not wrong, "; ".join(wrong)
 
 
+def _cr_live_headers():
+    import httpx2
+
+    chosen = CR_READER
+    seen = []
+    failure = [None]
+
+    def handle(transport, request):
+        seen.append((str(request.url), dict(request.headers), json.loads(request.content)))
+        if failure[0] is not None:
+            raise failure[0]()
+        body = {"choices": [{"message": {"content": "ok"}}]}
+        return httpx2.Response(200, json=body, request=request)
+
+    wrong = []
+    custom = "Authorization: Bearer " + CR_ENV + "\nX-Reader: " + CR_ENV
+    states = (
+        {"OPENAI_CUSTOM_HEADERS": custom, "OPENAI_ORG_ID": "org-" + CR_ENV, "OPENAI_PROJECT_ID": "proj-" + CR_ENV},
+        {"OPENAI_CUSTOM_HEADERS": custom, "OPENAI_ORG_ID": "", "OPENAI_PROJECT_ID": None},
+    )
+    names = ("OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
+    for state in states:
+        for kind in (None, RuntimeError, KeyboardInterrupt):
+            values = dict(state)
+            values.update({"OPENAI_API_KEY": CR_ENV, "OPENAI_ADMIN_KEY": CR_ENV, "OPENAI_BASE_URL": CR_FOREIGN})
+            with _cr_env(values):
+                before = {name: os.environ.get(name) for name in names}
+                live, _setup, _session = _cr_reset()
+                _cr_live_connection(live, "openai")
+                seen.clear()
+                failure[0] = kind
+                raised = None
+                with _cr_swap(httpx2.HTTPTransport, "handle_request", handle):
+                    try:
+                        live._send(_messages("header check"), 5, model="cr-model")
+                    except BaseException as exc:
+                        raised = type(exc).__name__
+                after = {name: os.environ.get(name) for name in names}
+            label = "%s/%s" % ("set" if state["OPENAI_ORG_ID"] else "empty", getattr(kind, "__name__", "success"))
+            if (raised is None) != (kind is None):
+                wrong.append(label + " raised " + str(raised))
+            if after != before:
+                wrong.append(label + " environment not restored")
+            if len(seen) != 1:
+                wrong.append(label + " attempts " + str(len(seen)))
+                continue
+            url, headers, body = seen[0]
+            if url != CR_LIVE["openai"] + "/chat/completions" or body.get("model") != "cr-model":
+                wrong.append(label + " destination or model")
+            if headers.get("authorization") != "Bearer " + chosen:
+                wrong.append(label + " not the chosen key")
+            extra = sorted(set(headers) & {"openai-organization", "openai-project", "x-reader"})
+            if extra or CR_ENV in json.dumps(headers):
+                wrong.append(label + " environment headers sent " + ",".join(extra))
+    return not wrong, "; ".join(wrong)[:400]
+
+
+def _cr_masking():
+    live, setup, _session = _cr_reset()
+    first, second, inner = "abcd-1234-efgh", "efgh-5678-ijkl", "1234-efgh"
+    mask = "[redacted]"
+    cases = (
+        ("x " + first + " y", "x " + mask + " y"),
+        ("x abcd-1234-efgh-5678-ijkl y", "x " + mask + " y"),
+        ("x " + inner + " y", "x " + mask + " y"),
+        ("x " + first + first + " y", "x " + mask + mask + " y"),
+        ("kept " + mask + " kept", "kept " + mask + " kept"),
+    )
+    wrong = []
+    for label, order in (("current", (first, second, inner)), ("reversed", (inner, second, first))):
+        with _cr_env({"OPENAI_API_KEY": None, "GEMINI_API_KEY": None, "XAI_API_KEY": None}):
+            for old in order:
+                live._remember_secret(old)
+            for text, want in cases:
+                if setup.scrub(text) != want:
+                    wrong.append(label + " fingerprints: case " + str(cases.index((text, want))))
+        live._OLD_SECRETS.clear()
+    for held, ended in ((first, second), (second, first)):
+        with _cr_env({"OPENAI_API_KEY": held, "GEMINI_API_KEY": None, "XAI_API_KEY": None}):
+            live._remember_secret(ended)
+            if setup.scrub("x abcd-1234-efgh-5678-ijkl y") != "x " + mask + " y":
+                wrong.append("environment with fingerprint")
+            live._OLD_SECRETS.clear()
+    with _cr_env({"OPENAI_API_KEY": "zzzz", "GEMINI_API_KEY": None, "XAI_API_KEY": None}):
+        if setup.scrub("azzzzzb") != "a" + mask + "b":
+            wrong.append("self overlapping value")
+    with _cr_env({"OPENAI_API_KEY": "redacted", "GEMINI_API_KEY": None, "XAI_API_KEY": None}):
+        if setup.scrub("redacted") != mask:
+            wrong.append("value equal to the mask text")
+    return not wrong, "; ".join(wrong)[:400]
+
+
 def check_corrections():
     import guided.live as live
 
@@ -5467,6 +5559,8 @@ def check_corrections():
         ("CR12", "a failure while connecting leaves no connection", _cr_connect_cleanup),
         ("CR13", "a failure while recording leaves no connection", _cr_failed_record_cleanup),
         ("CR14", "both setup steps end the connection", _cr_setup_resets),
+        ("CR15", "a live request carries only the chosen key", _cr_live_headers),
+        ("CR16", "masking covers overlapping keys", _cr_masking),
     )
     for number, name, case in cases:
         session = os.environ.get("PART2_GUIDED_SESSION_DIR")

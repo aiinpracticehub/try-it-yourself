@@ -19,6 +19,7 @@ from guided.setup import (
     log_event,
     read_events,
     read_requests,
+    redact_spans,
     require_ready,
     settle_unknown,
     show_block,
@@ -151,30 +152,25 @@ def _remember_mask(secret):
         _MASKS.append(item)
 
 
+def masked_spans(text):
+    """Where earlier keys appear, found by length and fingerprint. Never stores plaintext."""
+    found = []
+    for digest, length in _MASKS:
+        for start in range(len(text) - length + 1):
+            window = text[start : start + length]
+            if hashlib.sha256(window.encode("utf-8")).hexdigest() == digest:
+                found.append((start, start + length))
+    return found
+
+
 def mask_secrets(text):
-    """Replace previously entered keys by length and fingerprint. Never stores plaintext.
+    """Replace previously entered keys.
 
     Keys are looked for in the text as it arrived, so inserted masking text is
     never scanned again.
     """
     cleaned = str(text or "")
-    if not cleaned or not _MASKS:
-        return cleaned
-    found = []
-    for digest, length in _MASKS:
-        for start in range(len(cleaned) - length + 1):
-            window = cleaned[start : start + length]
-            if hashlib.sha256(window.encode("utf-8")).hexdigest() == digest:
-                found.append((start, start + length))
-    pieces = []
-    done = 0
-    for start, end in sorted(found):
-        if start >= done:
-            pieces.append(cleaned[done:start])
-            pieces.append("[redacted]")
-        done = max(done, end)
-    pieces.append(cleaned[done:])
-    return "".join(pieces)
+    return redact_spans(cleaned, masked_spans(cleaned))
 
 
 def end_connection() -> None:
@@ -792,17 +788,22 @@ def _live_base(provider):
 
 
 @contextlib.contextmanager
-def _without_client_environment(hide):
-    """Hide the client's own settings while it is built, then restore them."""
+def _without_client_environment():
+    """Hide environment headers while the client is built, then put them back as they were."""
     saved = {}
-    if hide:
+    try:
         for name in _CLIENT_ENV:
             if name in os.environ:
-                saved[name] = os.environ.pop(name)
-    try:
+                saved[name] = os.environ[name]
+                del os.environ[name]
         yield
     finally:
-        os.environ.update(saved)
+        try:
+            os.environ.update(saved)
+        except BaseException:
+            # An interrupt during the restore still restores every value.
+            os.environ.update(saved)
+            raise
 
 
 def _send(messages, timeout, provider, model):
@@ -823,7 +824,7 @@ def _send(messages, timeout, provider, model):
         # A proxy setting must not carry a loopback request somewhere else.
         options["trust_env"] = False
     with DefaultHttpxClient(**options) as http_client:
-        with _without_client_environment(test or provider != "openai"):
+        with _without_client_environment():
             client = OpenAI(
                 api_key=api_key,
                 base_url=base,

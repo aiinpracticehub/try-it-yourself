@@ -19,6 +19,7 @@ from guided.setup import (
     log_event,
     read_events,
     read_requests,
+    redact_spans,
     require_ready,
     settle_unknown,
     show_block,
@@ -149,19 +150,21 @@ def _remember_secret(value):
         _OLD_SECRETS.append(item)
 
 
-def redact_old_secrets(text):
-    """Replace earlier keys by length and fingerprint. No plaintext history."""
-    cleaned = str(text or "")
+def old_secret_spans(text):
+    """Where earlier keys appear, found by length and fingerprint. No plaintext history."""
+    spans = []
     for length, digest in _OLD_SECRETS:
-        index = 0
-        while index <= len(cleaned) - length:
-            piece = cleaned[index : index + length]
+        for start in range(len(text) - length + 1):
+            piece = text[start : start + length]
             if hashlib.sha256(piece.encode("utf-8")).hexdigest() == digest:
-                cleaned = cleaned[:index] + "[redacted]" + cleaned[index + length :]
-                index += len("[redacted]")
-            else:
-                index += 1
-    return cleaned
+                spans.append((start, start + length))
+    return spans
+
+
+def redact_old_secrets(text):
+    """Replace earlier keys. Every match is found before anything is replaced."""
+    cleaned = str(text or "")
+    return redact_spans(cleaned, old_secret_spans(cleaned))
 
 
 def current_secret():
@@ -735,17 +738,22 @@ def ask(label, messages, prediction, _timeout=None):
     _what(label, messages)
 
 
-def _new_client(client_class, keep_env_headers, **options):
-    """Build the client. Environment headers stay only for the reader's own OpenAI."""
+def _new_client(client_class, **options):
+    """Build the client with environment headers hidden, then put them back as they were."""
     held = {}
-    if not keep_env_headers:
+    try:
         for name in _SDK_HEADER_VARS:
             if name in os.environ:
-                held[name] = os.environ.pop(name)
-    try:
+                held[name] = os.environ[name]
+                del os.environ[name]
         return client_class(**options)
     finally:
-        os.environ.update(held)
+        try:
+            os.environ.update(held)
+        except BaseException:
+            # An interrupt during the restore still restores every value.
+            os.environ.update(held)
+            raise
 
 
 def _send(messages, timeout, provider=None, model=None, link=None):
@@ -773,7 +781,6 @@ def _send(messages, timeout, provider=None, model=None, link=None):
     try:
         client = _new_client(
             OpenAI,
-            provider == "openai" and not test,
             api_key=key,
             base_url=base,
             timeout=60 if timeout is None else timeout,

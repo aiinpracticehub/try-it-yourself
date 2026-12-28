@@ -43,7 +43,7 @@ _LOCAL_URL = re.compile(
     "https?://(?:localhost|127[.]0[.]0[.]1)(?::([0-9]{1,5}))?(?:/[A-Za-z0-9._~/-]*)?",
     re.ASCII | re.IGNORECASE,
 )
-# SDK settings that add headers from the environment. Only a live OpenAI connection keeps them.
+# SDK settings that add headers from the environment. Hidden while any client is built.
 _SDK_HEADER_ENV = ("OPENAI_CUSTOM_HEADERS", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
 RECORDING_PATH = Path(__file__).resolve().parent / "recorded_live_run.json"
 _INTERRUPTED = (
@@ -722,13 +722,22 @@ def _new_client(direct, **kwargs):
         # A proxy setting must not carry a request meant for this computer elsewhere.
         options["trust_env"] = False
     held = {}
-    if kwargs["base_url"] != "https://api.openai.com/v1":
-        held = {name: os.environ.pop(name) for name in _SDK_HEADER_ENV if name in os.environ}
     try:
+        # The SDK reads these only while a client is built. Hidden here, they
+        # cannot add headers to a request made with the key the reader chose.
+        for name in _SDK_HEADER_ENV:
+            if name in os.environ:
+                held[name] = os.environ[name]
+                del os.environ[name]
         http_client = DefaultHttpxClient(**options)
         return OpenAI(http_client=http_client, **kwargs), http_client
     finally:
-        os.environ.update(held)
+        try:
+            os.environ.update(held)
+        except BaseException:
+            # An interrupt during the restore still restores every value.
+            os.environ.update(held)
+            raise
 
 
 def _send(messages, connection, provider, model, timeout):

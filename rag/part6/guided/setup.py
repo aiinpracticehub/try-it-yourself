@@ -137,21 +137,44 @@ def _secrets():
     return found
 
 
+def redact_spans(text, spans):
+    """Mask every matched region of the text as it arrived. Overlaps become one mask."""
+    pieces = []
+    done = 0
+    for start, end in sorted(spans):
+        if start >= done:
+            pieces.append(text[done:start])
+            pieces.append("[redacted]")
+        done = max(done, end)
+    pieces.append(text[done:])
+    return "".join(pieces)
+
+
+def _spans(text, secret):
+    """Every place this value appears, including places that overlap."""
+    found = []
+    start = text.find(secret)
+    while start >= 0:
+        found.append((start, start + len(secret)))
+        start = text.find(secret, start + 1)
+    return found
+
+
 def scrub(text):
     """Drop key values before anything is shown or written."""
     cleaned = str(text or "")
+    spans = []
     for secret in _secrets():
-        if secret in cleaned:
-            cleaned = cleaned.replace(secret, "[redacted]")
+        spans.extend(_spans(cleaned, secret))
     try:
         from guided import live as live_mod
 
-        cleaner = getattr(live_mod, "mask_secrets", None)
-        if callable(cleaner):
-            cleaned = cleaner(cleaned)
+        finder = getattr(live_mod, "masked_spans", None)
+        if callable(finder):
+            spans.extend(finder(cleaned))
     except Exception:
         pass
-    return cleaned
+    return redact_spans(cleaned, spans)
 
 
 def scrub_value(value):
