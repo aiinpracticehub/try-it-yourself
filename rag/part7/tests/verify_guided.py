@@ -150,11 +150,21 @@ def cell_text(cell):
 
 def output_text(cell):
     chunks = []
+    stdout_open = False  # the last chunk is stdout, so the next stdout output continues it
     for item in cell.get("outputs", []):
         if item.get("output_type") == "stream":
             text = item.get("text", "")
-            chunks.append("".join(text) if isinstance(text, list) else text)
-        elif item.get("output_type") == "error":
+            text = "".join(text) if isinstance(text, list) else text
+            stdout = item.get("name") == "stdout"
+            # One print() can arrive as several stdout outputs. Join those with no added line break.
+            if stdout and stdout_open:
+                chunks[-1] += text
+            else:
+                chunks.append(text)
+            stdout_open = stdout
+            continue
+        stdout_open = False
+        if item.get("output_type") == "error":
             chunks.append("\n".join(item.get("traceback", [])))
         else:
             data = item.get("data", {})
