@@ -69,6 +69,23 @@ EMPTY_PREDICTION = (
 EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it."
 YOUR_TURN_STOP = "Stopped for your turn. The message above says what to do and what to run next."
 PROBLEM_STOP = "Stopped by a problem. The message above says how to fix it and what to run again."
+RESTART_STOP = (
+    "**Nothing went wrong.** Colab already loaded a different version of NumPy, the library "
+    "this exercise uses for calculations. A restart lets Colab use the version the exercise "
+    "needs.\n"
+    "\n"
+    "1. Save any work you want to keep.\n"
+    "2. Choose **Runtime → Restart session**.\n"
+    "3. When Colab reconnects, run **Step 0.1: Get the project** again.\n"
+    "4. Run **Step 0.2: Install the four packages** again.\n"
+    "5. Look for **Ready**.\n"
+    "\n"
+    "If Colab asks you to restart again, stop and keep the message."
+)
+RESTART_LOCAL = (
+    "**Nothing went wrong.** This kernel loaded a different version of NumPy than this exercise needs. "
+    "Restart the kernel, then run Steps 0.1 and 0.2 again."
+)
 FILLS = {
     'snapshot = ""': 'snapshot = "It holds one embedding per chunk, made when I ran Step 1.1."',
     'prediction_1 = ""': 'prediction_1 = "The search will not find the new rule."',
@@ -209,19 +226,30 @@ def ensure_kernel():
 
 
 def _host_guard(path):
+    """Record every host this kernel looks up or connects to.
+
+    The guard first makes one control connection to itself. A record without it proves nothing.
+    """
     return textwrap.dedent(
         """
         import socket
-        _real_create = socket.create_connection
-        def _record_connection(address, *args, **kwargs):
-            host = address[0] if isinstance(address, tuple) else str(address)
-            try:
-                with open(r"%s", "a", encoding="utf-8") as handle:
-                    handle.write(host + "\\n")
-            except Exception:
-                pass
-            return _real_create(address, *args, **kwargs)
-        socket.create_connection = _record_connection
+        def _start_host_record(path):
+            real_lookup, real_create = socket.getaddrinfo, socket.create_connection
+            def note(host):
+                name = host.decode("ascii", "replace") if isinstance(host, bytes) else str(host)
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(name + "\\n")
+            def lookup(host, *args, **kwargs):
+                if host is not None:
+                    note(host)
+                return real_lookup(host, *args, **kwargs)
+            def create(address, *args, **kwargs):
+                note(address[0])
+                return real_create(address, *args, **kwargs)
+            socket.getaddrinfo, socket.create_connection = lookup, create
+            with socket.create_server(("127.0.0.1", 0)) as server:
+                socket.create_connection(server.getsockname(), timeout=30).close()
+        _start_host_record(r"%s")
         """
         % path
     ).strip()
@@ -921,7 +949,7 @@ def check_stop_messages():
         sys.modules["numpy"] = fake
         setup.mark_for_tests(fetched=True, ready=False)
         seen = _capture_stop(setup.install_requirements)
-        if "Restart the kernel, then run Steps 0.1 and 0.2 again." not in seen:
+        if RESTART_LOCAL not in seen:
             notes.append("restart-local: " + seen)
     finally:
         setup.sys.version_info = real_version
@@ -1001,7 +1029,7 @@ def check_restart():
     record(
         5,
         "restart",
-        "Colab needs one restart to use the new numpy" in text and not later and "Traceback" not in text,
+        text.count(RESTART_STOP) == 1 and not later and "Traceback" not in text,
         text[-400:],
     )
 
@@ -1059,17 +1087,103 @@ def check_feedback_and_details(notebook):
     record(20, "F feedback message and contact reminder", feedback_ok and source_ok and details_ok and output_ok)
 
 
-def check_hosts():
-    allowed = ("github.com", "huggingface.co", "hf.co")
+MODEL_HOST = "huggingface.co"
+ALLOWED_HOSTS = ("github.com", MODEL_HOST, "hf.co")
+CONTROL_HOST = "127.0.0.1"
+
+
+def host_evidence(session, offline):
+    """The hosts one real run used, and the first problem with that evidence."""
+    path = Path(session) / "hosts.txt"
+    if not path.is_file():
+        return [], "no host record"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    hosts = sorted({line.strip().lower().rstrip(".") for line in lines} - {""})
+    if CONTROL_HOST not in hosts:
+        return hosts, "the record misses its own control connection"
+    outside = [host for host in hosts if host not in (CONTROL_HOST, "localhost", "::1")]
+    for host in outside:
+        if not any(host == item or host.endswith("." + item) for item in ALLOWED_HOSTS):
+            return outside, "unexpected host " + host
+    if not offline and MODEL_HOST not in outside:
+        return outside, "the run loaded the model but its host is not in the record"
+    return outside, ""
+
+
+def host_controls():
+    """The check must see a request to another host, and must refuse a record that proves nothing."""
+    session = tempfile.mkdtemp(prefix="part8-host-control-")
+    other = "model-provider.invalid"
+    notebook = load_nb()
+    notebook.cells = [
+        # The made-up host leads to a stand-in on this computer. Nothing leaves it.
+        new_code(
+            "import socket\n"
+            "_real = socket.getaddrinfo\n"
+            "socket.getaddrinfo = lambda host, *args, **kwargs: _real(\n"
+            "    '127.0.0.1' if host == '%s' else host, *args, **kwargs)\n" % other
+            + _host_guard(str(Path(session) / "hosts.txt"))
+            + "\n"
+        ),
+        new_code(
+            "import http.client, http.server, threading\n"
+            "class StandIn(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_POST(self):\n"
+            "        body = ('STAND-IN SAW ' + self.headers['Host'].split(':')[0]).encode()\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "    def log_message(self, *args):\n"
+            "        pass\n"
+            "server = http.server.HTTPServer(('127.0.0.1', 0), StandIn)\n"
+            "threading.Thread(target=server.serve_forever, daemon=True).start()\n"
+            "link = http.client.HTTPConnection('%s', server.server_port, timeout=30)\n"
+            "link.request('POST', '/v1/chat/completions')\n"
+            "print(link.getresponse().read().decode())\n"
+            "server.shutdown()\n" % other
+        ),
+    ]
+    notebook = execute(notebook, session)
+    notes = []
+    if "STAND-IN SAW " + other not in output_text(notebook.cells[1]):
+        notes.append("stand-in: " + output_text(notebook.cells[1])[-200:])
+    if host_evidence(session, True) != ([other], "unexpected host " + other):
+        notes.append("a request to another host: " + str(host_evidence(session, True)))
+    no_record = "no host record"
+    no_control = "the record misses its own control connection"
+    no_model = "the run loaded the model but its host is not in the record"
+    cases = (
+        (None, True, no_record),
+        ("", True, no_control),
+        ("huggingface.co\n", True, no_control),
+        ("127.0.0.1\n", False, no_model),
+        ("127.0.0.1\ngithub.com\n", False, no_model),
+        ("127.0.0.1\n", True, ""),
+        ("127.0.0.1\nHuggingFace.co.\ncdn.hf.co\n", False, ""),
+        ("127.0.0.1\nhuggingface.co.example.invalid\n", False, "unexpected host huggingface.co.example.invalid"),
+        ("127.0.0.1\nnothf.co\n", True, "unexpected host nothf.co"),
+    )
+    for text, offline, expected in cases:
+        folder = Path(tempfile.mkdtemp(prefix="part8-host-case-"))
+        if text is not None:
+            (folder / "hosts.txt").write_text(text, encoding="utf-8")
+        found = host_evidence(folder, offline)[1]
+        if found != expected:
+            notes.append(repr(text) + ": " + (found or "accepted"))
+    return notes
+
+
+def check_hosts(sessions):
+    """The hosts the reference runs really used, read from the record each run wrote."""
+    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in ("1", "ON", "YES", "TRUE")
     bad = []
-    for path in (ROOT / ".session").rglob("hosts.txt"):
-        for host in path.read_text(encoding="utf-8").splitlines():
-            host = host.strip()
-            if not host:
-                continue
-            if any(host == item or host.endswith("." + item) for item in allowed):
-                continue
-            bad.append(host)
+    for name, session in sessions.items():
+        hosts, problem = host_evidence(session, offline)
+        print("HOSTS " + name + " " + (", ".join(hosts) or "none") + (" (offline)" if offline else ""), flush=True)
+        if problem:
+            bad.append(name + ": " + problem)
+    bad += ["control: " + note for note in host_controls()]
     urls = []
     for path in list((ROOT / "guided").glob("*.py")) + [NOTEBOOK]:
         text = path.read_text(encoding="utf-8")
@@ -2147,6 +2261,326 @@ def _scope_control_steps(repo, folder, no_history):
     return True, "named " + name + " in the working tree, tracked files and history"
 
 
+STATUS_PROBLEM = (
+    "We couldn't check the project files in %s. Leave the folder as it is and run Step 0.1 again. "
+    "If the problem continues, keep this message and contact us."
+)
+WRONG_COPY = "The project folder %s is not the expected copy. Rename or remove that folder. Then run Step 0.1 again."
+PROJECT_STATUS_SCRIPT = r'''
+import contextlib, hashlib, io, json, os, subprocess, sys
+from pathlib import Path
+import guided.setup as setup
+
+folder = Path(sys.argv[1])
+real_run = subprocess.run
+
+
+def git(*args):
+    return real_run(["git", "-C", str(folder), "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                     "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", *args],
+                    capture_output=True, text=True, check=True).stdout.strip()
+
+
+folder.mkdir(parents=True)
+git("init", "-q")
+(folder / "part5").mkdir()
+(folder / "part5" / "a.txt").write_text("one\n", encoding="utf-8")
+git("add", "."); git("commit", "-q", "-m", "one")
+wanted = git("rev-parse", "HEAD")
+git("commit", "-q", "--allow-empty", "-m", "two")
+other = git("rev-parse", "HEAD")
+git("checkout", "-q", "--detach", wanted)
+setup.SOURCE_COMMIT = wanted
+setup.project_dir = lambda: folder
+fault = {}
+
+
+def faulty(args, *rest, **named):
+    words = [str(word) for word in args] if isinstance(args, (list, tuple)) else []
+    for name, (code, out, err) in fault.items():
+        if name in words and str(folder) in words:
+            return subprocess.CompletedProcess(args, code, out, err)
+    return real_run(args, *rest, **named)
+
+
+subprocess.run = faulty
+
+
+def files():
+    return {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def step(name):
+    before, out = files(), io.StringIO()
+    stopped = ""
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        try:
+            setup.get_project()
+        except BaseException as problem:
+            stopped = type(problem).__name__ + " " + str(problem)
+    print("CASE " + json.dumps({"name": name, "text": out.getvalue() + "\n" + stopped, "stopped": bool(stopped),
+                                "fetched": bool(setup._fetched), "same": files() == before}))
+
+
+step("clean")
+for name, faults in (
+    ("status fails, no text", {"status": (128, "", "")}),
+    ("status fails, message", {"status": (128, "", "fatal: fixture message")}),
+    ("status fails, partial list", {"status": (1, " M part5/a.txt\n", "")}),
+    ("commit check fails, no text", {"rev-parse": (128, "", "")}),
+    ("commit check fails, right commit", {"rev-parse": (1, wanted + "\n", "fatal: fixture message")}),
+):
+    fault.update(faults); step(name); fault.clear(); step("again after " + name)
+index = folder / ".git" / "index"
+kept = index.read_bytes()
+index.write_bytes(b"broken"); step("broken index"); index.write_bytes(kept); step("again after broken index")
+(folder / "part5" / "a.txt").write_text("two\n", encoding="utf-8"); step("changed file")
+(folder / "part5" / "a.txt").write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+(folder / "part5" / "b.txt").write_text("new\n", encoding="utf-8"); step("extra file"); (folder / "part5" / "b.txt").unlink()
+git("checkout", "-q", "--detach", other); step("other commit")
+'''
+
+
+def check_project_status():
+    """Step 0.1 keeps three results apart: ready, wrong copy, and a check that could not finish."""
+    with tempfile.TemporaryDirectory(prefix="project status ", ignore_cleanup_errors=True) as home:
+        folder = Path(home) / "fixture"
+        env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+        env["PART8_GUIDED_SESSION_DIR"] = str(Path(home) / "session")
+        done = subprocess.run([sys.executable, "-c", PROJECT_STATUS_SCRIPT, str(folder)], cwd=home, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
+        rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
+        shown = str(folder)
+    if done.returncode != 0 or len(rows) != 17:
+        return False, "%d of 17 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    wrong = {"changed file", "extra file", "other commit"}
+    problems = []
+    for row in rows:
+        name, text = row["name"], " ".join(row["text"].split())
+        ready = name == "clean" or name.startswith("again after ")
+        counts = (text.count("Project ready:"), text.count(WRONG_COPY % shown), text.count(STATUS_PROBLEM % shown))
+        expected = (1, 0, 0) if ready else (0, 1, 0) if name in wrong else (0, 0, 1)
+        found = tuple(min(1, count) for count in counts)
+        if found != expected or row["stopped"] == ready or row["fetched"] != ready or not row["same"]:
+            problems.append(name)
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "17 cases"
+
+
+KEPT_NUMPY = (
+    "**NumPy 2.4.6 is already available in Colab. We tested this version with the exercise. "
+    "You can continue without restarting.**"
+)
+NUMPY_ROUTES_SCRIPT = r'''
+import importlib, importlib.metadata as metadata, json, subprocess, sys, types
+from pathlib import Path
+
+home = Path(sys.argv[1])
+(home / "part5").mkdir(parents=True)
+pins = {"model2vec": "0.10.0", "numpy": "2.5.4", "openai": "3.29.0", "python-dotenv": "1.2.4"}
+source = "".join(name + "==" + version + "\n" for name, version in pins.items())
+(home / "part5" / "requirements.txt").write_text(source, encoding="utf-8")
+metadata.distributions = lambda **named: [types.SimpleNamespace(version=item) for item in versions.get(named["name"], [])]
+metadata.version = lambda name: versions[name][0]
+
+
+def pip(args, *rest, **named):
+    words = [str(word) for word in args]
+    assert words[1:4] == ["-m", "pip", "install"], words
+    calls.append(" -c " in " ".join(words))
+    if "-r" in words:
+        for line in Path(words[words.index("-r") + 1]).read_text(encoding="utf-8").splitlines():
+            name, version = line.split("==")
+            versions[name] = [version]
+    return subprocess.CompletedProcess(args, 0, "", "")
+
+
+subprocess.run = pip
+for case, colab, python, installed, loaded, tokenizers in (
+    ("kept, loaded", True, (3, 13, 18), "2.4.6", "2.4.6", "0.23.3"),
+    ("kept, not loaded", True, (3, 13, 18), "2.4.6", None, "0.23.3"),
+    ("another NumPy", True, (3, 13, 18), "2.4.7", "2.4.7", "0.23.3"),
+    ("another tokenizers", True, (3, 13, 18), "2.4.6", "2.4.6", "0.24.0"),
+    ("another Python", True, (3, 12, 13), "2.4.6", "2.4.6", "0.23.3"),
+    ("own computer", False, (3, 13, 18), "2.4.6", None, "0.23.3"),
+):
+    versions = {"numpy": [installed], "tokenizers": [tokenizers]}
+    calls, shown = [], []
+    for name in [name for name in sys.modules if name.split(".")[0] in ("guided", "numpy")]:
+        del sys.modules[name]
+    if loaded:
+        sys.modules["numpy"] = types.ModuleType("numpy")
+        sys.modules["numpy"].__version__ = loaded
+    setup = importlib.import_module("guided.setup")
+    setup.sys = types.SimpleNamespace(modules=sys.modules, executable=sys.executable, path=sys.path, prefix="venv",
+                                      base_prefix="base", version_info=(*python, "final", 0))
+    setup.project_dir = lambda: home
+    setup.in_colab = lambda colab=colab: colab
+    setup.show_plain = setup.show_markdown = lambda text: shown.append(str(text))
+    setup.mark_for_tests(fetched=True)
+
+    def stopped(call):
+        try:
+            call()
+        except setup.GuidedStop as problem:
+            return str(problem)
+        return ""
+
+    setup.show_requirements()
+    message = stopped(setup.install_requirements)
+    later = stopped(setup.require_ready)
+    end = versions["numpy"][0]
+    versions["numpy"] = ["2.0.0"]
+    print("CASE " + json.dumps({"name": case, "shown": shown, "message": message, "later": later, "numpy": end,
+                                "held": calls, "changed": stopped(setup.require_ready),
+                                "source": (home / "part5" / "requirements.txt").read_text(encoding="utf-8") == source}))
+'''
+
+
+def check_numpy_routes():
+    """The tested Colab versions stay without a restart. Every other state uses the project's pin. Versions and pip are simulated."""
+    with tempfile.TemporaryDirectory(prefix="numpy routes ", ignore_cleanup_errors=True) as home:
+        env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+        env["PART8_GUIDED_SESSION_DIR"] = str(Path(home) / "session")
+        done = subprocess.run([sys.executable, "-c", NUMPY_ROUTES_SCRIPT, str(Path(home) / "project")], cwd=home, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
+        rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
+    if done.returncode != 0 or len(rows) != 6:
+        return False, "%d of 6 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    problems = []
+    for row in rows:
+        kept, restart = row["name"].startswith("kept"), row["name"].startswith("another")
+        wanted = "2.4.6" if kept else "2.5.4"
+        ready = [place for place, text in enumerate(row["shown"]) if text.startswith("Ready.")]
+        lines = [place for place, text in enumerate(row["shown"]) if text == KEPT_NUMPY]
+        good = (
+            row["numpy"] == wanted
+            and "| `numpy` | %s |" % wanted in row["shown"][0]
+            and row["held"] == [kept, kept]
+            and row["source"]
+            and row["changed"]
+            and ((RESTART_STOP in row["message"] and row["later"] and not ready) if restart
+                 else (not row["message"] and not row["later"] and len(ready) == 1))
+            and (len(lines) == 1 and lines[0] == ready[0] - 1 if kept else not lines)
+        )
+        if not good:
+            problems.append(row["name"])
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "6 states, versions and pip simulated"
+
+
+INSTALL_FAILED = "The install did not finish. Check your internet connection. Then run Step 0.2 again."
+VERSION_WRONG = (
+    "The install finished, but a package version is not the one this exercise needs. Run Step 0.2 again. "
+    "If the problem continues, keep this message and contact us."
+)
+INSTALL_STOPS_SCRIPT = r'''
+import importlib, importlib.metadata as metadata, json, subprocess, sys, types
+from pathlib import Path
+
+home = Path(sys.argv[1])
+(home / "part5").mkdir(parents=True)
+pins = {"model2vec": "0.10.0", "numpy": "2.5.4", "openai": "3.29.0", "python-dotenv": "1.2.4"}
+source = "".join(name + "==" + version + "\n" for name, version in pins.items())
+(home / "part5" / "requirements.txt").write_text(source, encoding="utf-8")
+metadata.distributions = lambda **named: [types.SimpleNamespace(version=item) for item in versions.get(named["name"], [])]
+metadata.version = lambda name: versions[name][0]
+
+
+def pip(args, *rest, **named):
+    words = [str(word) for word in args]
+    assert words[1:4] == ["-m", "pip", "install"], words
+    calls.append(" -c " in " ".join(words))
+    if "-r" in words:
+        for line in Path(words[words.index("-r") + 1]).read_text(encoding="utf-8").splitlines():
+            name, version = line.split("==")
+            versions[name] = [version]
+    versions.update(wrong)
+    failed = fails == len(calls)
+    return subprocess.CompletedProcess(args, int(failed), "", "pip output" if failed else "")
+
+
+subprocess.run = pip
+for case, colab, fails, wrong in (
+    ("Colab, tokenizers wrong", True, 0, {"tokenizers": ["0.24.0"]}),
+    ("Colab, NumPy wrong", True, 0, {"numpy": ["2.4.9"]}),
+    ("project pin, NumPy wrong", False, 0, {"numpy": ["2.4.9"]}),
+    ("first install fails", True, 1, {}),
+    ("second install fails", True, 2, {}),
+):
+    loaded, python = None, (3, 13, 18)
+    versions = {"numpy": ["2.4.6"], "tokenizers": ["0.23.3"]}
+    calls, shown = [], []
+    for name in [name for name in sys.modules if name.split(".")[0] in ("guided", "numpy")]:
+        del sys.modules[name]
+    if loaded:
+        sys.modules["numpy"] = types.ModuleType("numpy")
+        sys.modules["numpy"].__version__ = loaded
+    setup = importlib.import_module("guided.setup")
+    setup.sys = types.SimpleNamespace(modules=sys.modules, executable=sys.executable, path=sys.path, prefix="venv",
+                                      base_prefix="base", version_info=(*python, "final", 0))
+    setup.project_dir = lambda: home
+    setup.in_colab = lambda colab=colab: colab
+    setup.show_plain = setup.show_markdown = lambda text: shown.append(str(text))
+    setup.mark_for_tests(fetched=True)
+    details = []
+    keep = setup.stop
+
+    def noted(kind, text, detail=None):
+        details.append([kind, text, detail])
+        keep(kind, text, detail=detail)
+
+    setup.stop = noted
+
+    def stopped(call):
+        try:
+            call()
+        except setup.GuidedStop as problem:
+            return str(problem)
+        return ""
+
+    message = stopped(setup.install_requirements)
+    print("CASE " + json.dumps({"name": case, "shown": shown, "message": message, "stops": details[:1],
+                                "later": stopped(setup.require_ready), "calls": len(calls)}))
+'''
+
+
+def check_install_stops():
+    """A failed install and a wrong installed version get different messages. Versions and pip are simulated."""
+    with tempfile.TemporaryDirectory(prefix="install stops ", ignore_cleanup_errors=True) as home:
+        env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+        env["PART8_GUIDED_SESSION_DIR"] = str(Path(home) / "session")
+        done = subprocess.run([sys.executable, "-c", INSTALL_STOPS_SCRIPT, str(Path(home) / "project")], cwd=home, env=env,
+                              capture_output=True, text=True, encoding="utf-8", timeout=120)
+        rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
+    if done.returncode != 0 or len(rows) != 5:
+        return False, "%d of 5 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    kept = "Expected NumPy 2.4.6 and tokenizers 0.23.3. Installed now: {'numpy': '%s', 'tokenizers': '%s'}."
+    wanted = {
+        "Colab, tokenizers wrong": (VERSION_WRONG, kept % ("2.4.6", "0.24.0"), 2),
+        "Colab, NumPy wrong": (VERSION_WRONG, kept % ("2.4.9", "0.23.3"), 2),
+        "project pin, NumPy wrong": (
+            VERSION_WRONG, "Expected NumPy 2.5.4. Installed now: {'numpy': '2.4.9', 'tokenizers': '0.23.3'}.", 2),
+        "first install fails": (INSTALL_FAILED, None, 1),
+        "second install fails": (INSTALL_FAILED, None, 2),
+    }
+    problems = []
+    for row in rows:
+        text, detail, calls = wanted[row["name"]]
+        kind, said, noted = row["stops"][0] if row["stops"] else ("", "", "")
+        good = (
+            kind == "problem"
+            and said == text
+            and text in row["message"]
+            and (noted == detail if detail else "pip output" in str(noted))
+            and row["calls"] == calls
+            and row["later"]
+            and not any(line.startswith("Ready.") for line in row["shown"])
+        )
+        if not good:
+            problems.append(row["name"])
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "5 states, versions and pip simulated"
+
+
 def release_scope_controls(repo, no_history):
     """In a fresh clone, one unlisted file beside a listed one is named in all three places.
 
@@ -2247,6 +2681,31 @@ def _record_pair(number, name, result):
         print(str(number) + " evidence " + detail, flush=True)
 
 
+def _with_scope_folder(prefix):
+    """Give a check one new temporary folder and remove that folder however the check ends.
+
+    A folder left behind fails the check. An error or interrupt continues as itself.
+    """
+
+    def wrap(check):
+        def run():
+            folder = Path(tempfile.mkdtemp(prefix=prefix))
+            left = ""
+            try:
+                ok, detail = check(folder)
+            finally:
+                left = _remove_scope_clone(folder)
+                if left:
+                    print(prefix + " " + left, flush=True)
+            if left:
+                return False, str(detail) + "; " + left
+            return ok, detail
+
+        return run
+
+    return wrap
+
+
 def _clone_for_scope(source, dest):
     """Clone this branch. Create a temporary main only when the source has none."""
     source = Path(source)
@@ -2256,7 +2715,7 @@ def _clone_for_scope(source, dest):
     created = _temporary_main(source)
     try:
         return subprocess.run(
-            ["git", "clone", "--branch", branch, str(source), str(dest)],
+            ["git", "clone", "--no-hardlinks", "--branch", branch, str(source), str(dest)],
             capture_output=True,
             text=True,
         )
@@ -2313,7 +2772,8 @@ def _commit_file(repo, path, message):
     )
 
 
-def check_s13_fresh():
+@_with_scope_folder("part8-s13-")
+def check_s13_fresh(parent):
     ok, detail = check_scope()
     if not ok or "refs/" not in detail:
         return False, detail
@@ -2321,7 +2781,6 @@ def check_s13_fresh():
     branch = _branch_name(source)
     if not branch:
         return False, _no_history(source)
-    parent = Path(tempfile.mkdtemp(prefix="part8-s13-"))
     dest = parent / "clone"
     cloned = _clone_for_scope(source, dest)
     if cloned.returncode != 0:
@@ -2356,12 +2815,12 @@ def check_s13_fresh():
     return True, branch + " " + heads + "; " + detail + "; clone " + fresh_detail + "; after main " + still_detail
 
 
-def check_s14():
+@_with_scope_folder("part8-s14-")
+def check_s14(parent):
     source = ROOT.parents[1]
     branch = _branch_name(source)
     if not branch:
         return False, _no_history(source)
-    parent = Path(tempfile.mkdtemp(prefix="part8-s14-"))
     shallow = parent / "shallow"
     cloned = _clone_shallow(source, shallow, branch)
     if cloned.returncode != 0:
@@ -2490,11 +2949,11 @@ def save_executed(notebook):
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_PART = "rag/part8"
-RELEASE_TAG = "rag-v1.3"
-RELEASE_CLONE = "git clone --branch rag-v1.3 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_TAG = "rag-v1.4"
+RELEASE_CLONE = "git clone --branch rag-v1.4 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_NOTE = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.3."
+    "That is expected: you have the fixed release rag-v1.4."
 )
 RELEASE_BASE = "f27973a0dc1ccc9b43f5a81e9677beb1a4bcf964"
 PROBLEM_LINE = "Stopped by a problem. The message above says how to fix it and what to run again."
@@ -2517,7 +2976,7 @@ def _cell3_without_fetch():
 
 
 def _make_release_repo(root):
-    """A temporary repository from HEAD, tagged rag-v1.3 and served as a bundle."""
+    """A temporary repository from HEAD, tagged rag-v1.4 and served as a bundle."""
     src = os.path.join(root, "src")
     _release_sh("git", "clone", "-q", str(ROOT.parents[1]), src)
     for key, value in (("user.email", "release-check@example.com"), ("user.name", "Release Check")):
@@ -2621,7 +3080,7 @@ def _run_release_cell(content, bundle, marker, preload_guided_from=None, fail_ls
             lines.extend(exc._render_traceback_())
         if probe is not None:
             probe.append(any(
-                item.replace("\\", "/").endswith("try-it-yourself-rag-v1.3/rag/part8")
+                item.replace("\\", "/").endswith("try-it-yourself-rag-v1.4/rag/part8")
                 for item in sys.path
             ))
     finally:
@@ -3017,7 +3476,7 @@ def main():
     _guard(check_rerun)
     _guard(check_isolation)
     check_feedback_and_details(local)
-    check_hosts()
+    check_hosts({"local": session, "colab": colab_session})
     check_session_reruns()
     check_second_session()
     check_restart_continues_session()
@@ -3027,6 +3486,9 @@ def main():
     check_portable()
     _record_pair("S13", "scope in this worktree and a fresh clone", check_s13_fresh())
     _record_pair("S14", "shallow clone fails and an outside path is named", check_s14())
+    _record_pair("STAT1", "a project check that cannot finish is not Ready", check_project_status())
+    _record_pair("KEEP1", "the tested Colab NumPy stays and every other state uses the pin", check_numpy_routes())
+    _record_pair("INST1", "a wrong installed version gets its own message", check_install_stops())
     if RELEASE_SCOPE is not None:
         _record_pair("RSCOPE", "release scope controls", release_scope_controls(ROOT.parents[1], _no_history(ROOT.parents[1])))
     executed = None
