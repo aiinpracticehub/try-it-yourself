@@ -60,6 +60,20 @@ EMPTY_SENTENCE = "There is no answer yet. Type one sentence between the quotes i
 PART0_STOP = (
     "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, then run this cell again."
 )
+RESTART_COLAB = (
+    "**Nothing went wrong.** Colab already loaded a different version of NumPy, the library "
+    "this exercise uses for calculations. A restart lets Colab use the version the exercise needs.\n\n"
+    "1. Save any work you want to keep.\n"
+    "2. Choose **Runtime \u2192 Restart session**.\n"
+    "3. When Colab reconnects, run **Step 0.1: Get the project** again.\n"
+    "4. Run **Step 0.2: Install the four packages** again.\n"
+    "5. Look for **Ready**.\n\n"
+    "If Colab asks you to restart again, stop and keep the message."
+)
+KEPT_NUMPY = (
+    "**NumPy 2.4.6 is already available in Colab. We tested this version with the exercise. "
+    "You can continue without restarting.**"
+)
 STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
@@ -749,11 +763,140 @@ def _check_restart():
     later = any(cell.get("outputs") for cell in notebook.cells[index + 1 :])
     problems = stop_problems(
         text,
-        "Colab needs one restart to use the new numpy. Do Step 0.3. "
-        "This is expected. You may see it again in a new runtime.",
+        RESTART_COLAB,
         "next",
     )
     record(16, "restart stop", not problems and not later, " ".join(problems) + "\n" + text[-500:])
+
+
+# Pretended versions. The packages on this computer are the project's own.
+_TESTED_COLAB = """
+import importlib.metadata as _md, platform as _platform, types as _types
+import numpy as _np, guided.setup as _setup
+_np.__version__ = "2.4.6"
+_setup._COLAB_TESTED = dict(_setup._COLAB_TESTED, python=%s)
+_version, _all = _md.version, _md.distributions
+_md.version = lambda name: "2.4.6" if name == "numpy" else _version(name)
+_md.distributions = lambda **k: (
+    [_types.SimpleNamespace(version="2.4.6")] if k.get("name") == "numpy" else _all(**k)
+)
+"""
+
+
+def check_kept_numpy():
+    """The tested Colab set keeps its NumPy and needs no restart. Another Python does not qualify."""
+    try:
+        notes = _check_kept_numpy()
+    except (KernelStartError, KeyError) as exc:
+        notes = [_one_line(exc)]
+    record("NP1", "tested colab numpy is kept, another set is not", not notes, " | ".join(notes))
+
+
+def _check_kept_numpy():
+    notes = []
+    helper = (ROOT / "guided" / "setup.py").read_text(encoding="utf-8")
+    if '_COLAB_TESTED = {"python": "3.13.18", "numpy": "2.4.6", "tokenizers": "0.23.3"}\n' not in helper:
+        notes.append("the tested set in the helper changed")
+    session = tempfile.mkdtemp(prefix="part3-kept-")
+    notebook = prepare(session, "colab")
+    notebook.cells[find_source(notebook, "get_project()")].source += _TESTED_COLAB % "_platform.python_version()"
+    notebook = execute(notebook, session)
+    text = output_text(notebook.cells[find_source(notebook, "install_requirements")])
+    lines = text.splitlines()
+    if failed_cells(notebook):
+        notes.append("a cell failed: " + failed_cells(notebook)[0][1][:200])
+    if "| `numpy` | 2.4.6 |" not in text or "2.5.4" in text:
+        notes.append("the table does not show the kept version")
+    if lines.count(KEPT_NUMPY) != 1 or not lines or lines[-1] != "Ready. Continue with Part 1.":
+        notes.append("kept line or Ready")
+    if "Restart session" in text:
+        notes.append("asked for a restart")
+    shown = combined(notebook)
+    if any(name not in shown or score not in shown for name, score in TOP1 + TOP2):
+        notes.append("search results")
+    session = tempfile.mkdtemp(prefix="part3-notkept-")
+    notebook = prepare(session, "colab", fills=False)
+    notebook.cells[find_source(notebook, "get_project()")].source += _TESTED_COLAB % "'3.0.0'"
+    notebook = execute(notebook, session, stop_on_error=True)
+    text = output_text(notebook.cells[find_source(notebook, "install_requirements")])
+    if "| `numpy` | 2.5.4 |" not in text or KEPT_NUMPY in text or "Ready." in text or "Problem:" not in text:
+        notes.append("another set was accepted")
+    return notes
+
+
+def check_project_outcomes():
+    """A wrong copy, a check that failed and a clean copy are three different results."""
+    try:
+        notes = _check_project_outcomes()
+    except KernelStartError as exc:
+        notes = [_one_line(exc)]
+    record("S01", "wrong copy, failed check and clean copy are kept apart", not notes, " | ".join(notes))
+
+
+def _check_project_outcomes():
+    folder = str(ROOT / ".source" / "rag-in-practice-samples")
+    wrong = "The project folder " + folder + " is not the expected copy. Rename or remove that folder. Then run Step 0.1 again."
+    unsure = (
+        "We couldn't check the project files in " + folder + ". Leave the folder as it is and run Step 0.1 again. "
+        "If the problem continues, keep this message and contact us."
+    )
+    cases = [
+        ("clean, before any failure", 0, SOURCE, 0, "", "", ""),
+        ("status fails without text", 0, SOURCE, 128, "", "", unsure),
+        ("status fails with a diagnostic", 0, SOURCE, 128, "", "fatal: index file corrupt", unsure),
+        ("status fails after a listed change", 0, SOURCE, 1, " M part5/corpus.py", "", unsure),
+        ("commit check fails without text", 128, "", 0, "", "", unsure),
+        ("another commit", 0, "0" * 40, 0, "", "", wrong),
+        ("a listed change", 0, SOURCE, 0, " M part5/corpus.py", "", wrong),
+        ("clean", 0, SOURCE, 0, "", "", ""),
+    ]
+    session = tempfile.mkdtemp(prefix="part3-s01-")
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os\nos.environ['PART3_GUIDED_SESSION_DIR'] = r'%s'\n"
+            "import types, guided.setup as setup\n"
+            "from guided import get_project, show_details\n"
+            "def answer(head_code, head, code, text, error):\n"
+            "    def run(args, cwd=None):\n"
+            "        if 'status' in args:\n"
+            "            return types.SimpleNamespace(returncode=code, stdout=text, stderr=error)\n"
+            "        if '--short' in args:\n"
+            "            return types.SimpleNamespace(returncode=0, stdout='9414fbb', stderr='')\n"
+            "        return types.SimpleNamespace(returncode=head_code, stdout=head, stderr='')\n"
+            "    setup._run = run\n" % session
+        )
+    ]
+    for _name, head_code, head, code, text, error, _message in cases:
+        notebook.cells.append(new_code("answer(%r, %r, %r, %r, %r)\nget_project()\n" % (head_code, head, code, text, error)))
+        notebook.cells.append(new_code("print('FETCHED', setup._fetched)\nshow_details()\n"))
+    notebook = execute_all(notebook, session)
+    notes = []
+    for number, (name, _head_code, _head, code, _text, error, message) in enumerate(cases):
+        shown = output_text(notebook.cells[1 + 2 * number])
+        after = output_text(notebook.cells[2 + 2 * number])
+        if message:
+            problems = stop_problems(shown, message, "problem")
+            if "FETCHED False" not in after:
+                problems.append("an earlier success was kept")
+            if message == unsure and "git status with code " + str(code) not in after:
+                problems.append("no exit code in the detail")
+            if error and error not in after:
+                problems.append("no diagnostic in the detail")
+        else:
+            problems = [] if "Project ready:" in shown and "FETCHED True" in after else ["not ready"]
+        notes += [name + ": " + ", ".join(problems)] if problems else []
+    return notes
+
+
+def check_step_23_text():
+    """The heading, the step text and the code do not answer Prediction 2 before it is asked."""
+    notebook = load_nb()
+    search = find_source(notebook, "hits_2 = search")
+    before = "\n".join(cell_text(cell) for cell in notebook.cells[search - 2 : search + 1])
+    given = [part for part in ("same index", "prepared again", "index was reused") if part in before]
+    ok = not given and "### Step 2.3: A second question\n" in before and "1,000 ms is 1 s." in before
+    record("P23", "step 2.3 does not answer its own prediction", ok, " ".join(given))
 
 
 def check_parts():
@@ -1556,7 +1699,10 @@ def check_r7(notebook):
         and READER_WHAT[0] not in text_23
         and READER_WHAT[1] not in text_21
     )
-    return bool(times) and texts_ok, text_23[:500]
+    # Step 2.1 times its search without printing it. Step 2.3 prints the line above its table.
+    quiet = not re.search(r"\d ms\b", text_21) and "Prepared once" not in text_21
+    above = bool(times) and times.start() < text_23.find("| Rank |")
+    return above and quiet and texts_ok, text_23[:500]
 
 
 _CHUNK_ID = re.compile(r"^[A-Za-z0-9_.-]+#\d+$")
@@ -2459,6 +2605,31 @@ def check_scope(repo=None):
     return True, detail
 
 
+def _with_scope_folder(prefix):
+    """Give a check one new temporary folder and remove that folder however the check ends.
+
+    A folder left behind fails the check. An error or interrupt continues as itself.
+    """
+
+    def wrap(check):
+        def run():
+            folder = Path(tempfile.mkdtemp(prefix=prefix))
+            left = ""
+            try:
+                ok, detail = check(folder)
+            finally:
+                left = _remove_scope_clone(folder)
+                if left:
+                    print(prefix + " " + left, flush=True)
+            if left:
+                return False, str(detail) + "; " + left
+            return ok, detail
+
+        return run
+
+    return wrap
+
+
 def _clone_for_scope(source, dest):
     """Clone this branch. Create a temporary main only when the source has none."""
     source = Path(source)
@@ -2468,7 +2639,7 @@ def _clone_for_scope(source, dest):
     created = _temporary_main(source)
     try:
         return subprocess.run(
-            ["git", "clone", "--branch", branch, str(source), str(dest)],
+            ["git", "clone", "--no-hardlinks", "--branch", branch, str(source), str(dest)],
             capture_output=True,
             text=True,
         )
@@ -2525,7 +2696,8 @@ def _commit_file(repo, path, message):
     )
 
 
-def check_s13_fresh():
+@_with_scope_folder("part3-s13-")
+def check_s13_fresh(parent):
     ok, detail = check_scope()
     if not ok or "refs/" not in detail:
         return False, detail
@@ -2533,7 +2705,6 @@ def check_s13_fresh():
     branch = _branch_name(source)
     if not branch:
         return False, _no_history(source)
-    parent = Path(tempfile.mkdtemp(prefix="part3-s13-"))
     dest = parent / "clone"
     cloned = _clone_for_scope(source, dest)
     if cloned.returncode != 0:
@@ -2568,12 +2739,12 @@ def check_s13_fresh():
     return True, branch + " " + heads + "; " + detail + "; clone " + fresh_detail + "; after main " + still_detail
 
 
-def check_s14():
+@_with_scope_folder("part3-s14-")
+def check_s14(parent):
     source = REPO
     branch = _branch_name(source)
     if not branch:
         return False, _no_history(source)
-    parent = Path(tempfile.mkdtemp(prefix="part3-s14-"))
     shallow = parent / "shallow"
     cloned = _clone_shallow(source, shallow, branch)
     if cloned.returncode != 0:
@@ -2615,13 +2786,13 @@ def check_s14():
 
 
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_NAME = "rag-v1.3"
+RELEASE_NAME = "rag-v1.4"
 RELEASE_HOME = "try-it-yourself-" + RELEASE_NAME
 RELEASE_README_BASE = "43df72e6fef51d591c549d563c5eb21dd2b1ddd1"
-RELEASE_CLONE = "git clone --branch rag-v1.3 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.4 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_NOTE = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.3."
+    "That is expected: you have the fixed release rag-v1.4."
 )
 RENDERED = []
 
@@ -2741,7 +2912,7 @@ def _run_release_cell(
             release_part = _release_home(content) / "rag" / "part3"
             probe.append(
                 any(
-                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.3/rag/part3")
+                    Path(item).as_posix().rstrip("/").endswith("try-it-yourself-rag-v1.4/rag/part3")
                     or Path(item).resolve() == release_part.resolve()
                     for item in sys.path
                 )
@@ -3200,7 +3371,15 @@ def _checklist():
         ("4", has("part 1 runs after part 0", "part 2 without part 1 stops")),
         ("5", None),
         ("6", has("parse and chunk counts", "matrix shape", "recorded top three")),
-        ("7", has("every stop and problem", "restart stop")),
+        (
+            "7",
+            has(
+                "every stop and problem",
+                "restart stop",
+                "tested colab numpy is kept, another set is not",
+                "wrong copy, failed check and clean copy are kept apart",
+            ),
+        ),
         ("8", has("source unchanged and no tracked file changed", "scope in this worktree and a fresh clone")),
         ("9", None),
         ("10", has("no model provider and no key read")),
@@ -3279,6 +3458,9 @@ def main():
 
     check_colab()
     check_restart()
+    check_kept_numpy()
+    check_project_outcomes()
+    check_step_23_text()
     check_parts()
     check_fast_stops()
     check_isolation(before)
