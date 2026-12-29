@@ -228,7 +228,7 @@ def show_block(kind, text):
 
 
 _LITERAL_STYLE = (
-    "white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; margin: 0;"
+    "white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; font-family: inherit; margin: 0;"
 )
 
 
