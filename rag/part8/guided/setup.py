@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 import warnings
 from datetime import datetime
@@ -18,8 +19,32 @@ SESSION_ENV = "PART8_GUIDED_SESSION_DIR"
 LOG_NAME = "part8_pilot_log.json"
 CONTACT_LINE = "Still stuck? Write to hello@aiinpracticehub.com. Please leave out API keys, passwords and other private details."
 
+# Colab already has NumPy. This one combination is kept as it is, with no restart.
+# Any other version, and every local computer, uses the project's pinned NumPy.
+_COLAB_TESTED = {"python": "3.13.18", "numpy": "2.4.6", "tokenizers": "0.23.3"}
+_RESTART_COLAB = (
+    "**Nothing went wrong.** Colab already loaded a different version of NumPy, the library "
+    "this exercise uses for calculations. A restart lets Colab use the version the exercise "
+    "needs.\n\n"
+    "1. Save any work you want to keep.\n"
+    "2. Choose **Runtime → Restart session**.\n"
+    "3. When Colab reconnects, run **Step 0.1: Get the project** again.\n"
+    "4. Run **Step 0.2: Install the four packages** again.\n"
+    "5. Look for **Ready**.\n\n"
+    "If Colab asks you to restart again, stop and keep the message."
+)
+_RESTART_HERE = (
+    "**Nothing went wrong.** This kernel loaded a different version of NumPy than this "
+    "exercise needs. Restart the kernel, then run Steps 0.1 and 0.2 again."
+)
+_INSTALL_STOP = (
+    "The install did not finish. Check your internet connection. Then run Step 0.2 again."
+)
+
 _fetched = False
 _ready = False
+# The NumPy version Step 0.2 ended with. Later cells hold to it.
+_numpy_in_use = None
 _part5_on_path = False
 # Kept for this process and this session folder. A new kernel starts empty.
 _session_id = None
@@ -236,6 +261,8 @@ def _short_commit(folder):
 
 def get_project():
     global _fetched, _part5_on_path
+    # A failed check must not leave an earlier success behind.
+    _fetched = False
     if sys.version_info < (3, 12):
         version = ".".join(str(part) for part in sys.version_info[:3])
         stop(
@@ -271,7 +298,9 @@ def get_project():
             )
     head = _run(["git", "-C", str(folder), "rev-parse", "HEAD"])
     status = _run(["git", "-C", str(folder), "status", "--porcelain"])
-    if head.returncode != 0 or head.stdout.strip() != SOURCE_COMMIT or status.stdout.strip():
+    # A copy that was checked and is wrong is one result. A check that failed is another.
+    changed = status.returncode == 0 and bool(status.stdout.strip())
+    if head.returncode == 0 and (head.stdout.strip() != SOURCE_COMMIT or changed):
         stop(
             "problem",
             "The project folder "
@@ -279,6 +308,22 @@ def get_project():
             + " is not the expected copy. Rename or remove that folder. "
             "Then run Step 0.1 again.",
             detail=(head.stderr or "") + "\n" + (status.stdout or "") + (status.stderr or ""),
+        )
+    if head.returncode != 0 or status.returncode != 0:
+        stop(
+            "problem",
+            "We couldn't check the project files in "
+            + str(folder)
+            + ". Leave the folder as it is and run Step 0.1 again. "
+            "If the problem continues, keep this message and contact us.",
+            detail="git rev-parse ended with code "
+            + str(head.returncode)
+            + ", git status with code "
+            + str(status.returncode)
+            + ".\n"
+            + (head.stderr or "")
+            + (status.stdout or "")
+            + (status.stderr or ""),
         )
     part5 = str(folder / "part5")
     if not _part5_on_path:
@@ -314,6 +359,43 @@ def _requirements():
     return rows
 
 
+def _installed_version(name):
+    """The installed version, read without importing the package. None when unclear."""
+    from importlib import invalidate_caches
+    from importlib.metadata import distributions
+
+    invalidate_caches()
+    found = {item.version for item in distributions(name=name)}
+    return found.pop() if len(found) == 1 else None
+
+
+def _loaded_numpy():
+    """The loaded NumPy version, or "" when none is loaded. NumPy is never imported here."""
+    loaded = sys.modules.get("numpy")
+    return "" if loaded is None else str(getattr(loaded, "__version__", "") or "unknown")
+
+
+def _numpy_version():
+    """The one NumPy version for this session: the tested Colab one, or the project's pin."""
+    if in_colab() and _loaded_numpy() in ("", _COLAB_TESTED["numpy"]):
+        now = {
+            "python": ".".join(str(part) for part in sys.version_info[:3]),
+            "numpy": _installed_version("numpy"),
+            "tokenizers": _installed_version("tokenizers"),
+        }
+        if now == _COLAB_TESTED:
+            return _COLAB_TESTED["numpy"]
+    return dict(_requirements())["numpy"]
+
+
+def _packages(numpy_version):
+    """The project's packages, with the NumPy version this session uses."""
+    return [
+        (name, numpy_version if name == "numpy" else version)
+        for name, version in _requirements()
+    ]
+
+
 def show_requirements():
     purposes = {
         "model2vec": "Runs the embedding model on this machine.",
@@ -322,7 +404,7 @@ def show_requirements():
         "python-dotenv": "Pinned by the project. This exercise does not use it.",
     }
     lines = ["| Package | Version | Purpose |", "|---|---|---|"]
-    for name, version in _requirements():
+    for name, version in _packages(_numpy_version()):
         lines.append("| `" + name + "` | " + version + " | " + purposes[name] + " |")
     show_markdown("\n".join(lines))
 
@@ -337,66 +419,92 @@ def _installed_line():
 
 
 def install_requirements():
-    global _ready
+    global _ready, _numpy_in_use
+    _ready = False
     if not in_colab() and sys.prefix == sys.base_prefix:
         stop(
             "next",
             "Create and activate a virtual environment first. "
             "The steps are in rag/part8/README.md. Then run Steps 0.1 and 0.2 again.",
         )
+    chosen = _numpy_version()
+    kept = chosen != dict(_requirements())["numpy"]
     requirements = project_dir() / "part5" / "requirements.txt"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pip",
-            "install",
-            "-q",
-            "--no-warn-conflicts",
-            "--root-user-action=ignore",
-            "-r",
-            str(requirements),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        tail = (result.stdout + "\n" + result.stderr).splitlines()[-20:]
-        show_plain("\n".join(tail))
+    limits = []
+    with tempfile.TemporaryDirectory(prefix="guided-install-") as folder:
+        if kept:
+            # The project's own file stays as it is. Both installs are held to these versions.
+            requirements = Path(folder) / "requirements.txt"
+            requirements.write_text(
+                "".join(name + "==" + version + "\n" for name, version in _packages(chosen)),
+                encoding="utf-8",
+            )
+            held = Path(folder) / "constraints.txt"
+            held.write_text(
+                "numpy==" + chosen + "\ntokenizers==" + _COLAB_TESTED["tokenizers"] + "\n",
+                encoding="utf-8",
+            )
+            limits = ["-c", str(held)]
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--no-warn-conflicts",
+                "--root-user-action=ignore",
+                "-r",
+                str(requirements),
+                *limits,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            tail = (result.stdout + "\n" + result.stderr).splitlines()[-20:]
+            show_plain("\n".join(tail))
+            log_event("install_failed")
+            stop("problem", _INSTALL_STOP, detail="\n".join(tail))
+        # model2vec 0.10.0 calls Tokenizer.get_vocab, which tokenizers 1.0 removed.
+        second = subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "tokenizers>=0.21,<1", *limits],
+            capture_output=True,
+            text=True,
+        )
+        if second.returncode != 0:
+            tail = (second.stdout + "\n" + second.stderr).splitlines()[-20:]
+            show_plain("\n".join(tail))
+            stop("problem", _INSTALL_STOP, detail="\n".join(tail))
+    installed = {name: _installed_version(name) for name in ("numpy", "tokenizers")}
+    if installed["numpy"] != chosen or (kept and installed["tokenizers"] != _COLAB_TESTED["tokenizers"]):
         log_event("install_failed")
         stop(
             "problem",
-            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
-            detail="\n".join(tail),
-        )
-    # model2vec 0.10.0 calls Tokenizer.get_vocab, which tokenizers 1.0 removed.
-    pinned = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "tokenizers>=0.21,<1"],
-        capture_output=True,
-        text=True,
-    )
-    if pinned.returncode != 0:
-        tail = (pinned.stdout + "\n" + pinned.stderr).splitlines()[-20:]
-        show_plain("\n".join(tail))
-        stop(
-            "problem",
-            "The install did not finish. Check your internet connection. Then run Step 0.2 again.",
-            detail="\n".join(tail),
+            _INSTALL_STOP,
+            detail="Expected NumPy " + chosen + ". Installed now: " + str(installed) + ".",
         )
     show_plain(_installed_line())
-    pinned_numpy = dict(_requirements())["numpy"]
-    loaded = sys.modules.get("numpy")
-    if loaded is not None and getattr(loaded, "__version__", "") != pinned_numpy:
-        log_event("restart_needed", numpy=getattr(loaded, "__version__", ""))
-        if in_colab():
-            stop(
-                "next",
-                "Colab needs one restart to use the new numpy. Do Step 0.3. "
-                "This is expected. You may see it again in a new runtime.",
-            )
-        stop("next", "Restart the kernel, then run Steps 0.1 and 0.2 again.")
+    loaded = _loaded_numpy()
+    if loaded and loaded != chosen:
+        log_event("restart_needed", numpy=loaded)
+        stop("next", _RESTART_COLAB if in_colab() else _RESTART_HERE)
+    if not _fetched:
+        stop(
+            "next",
+            "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
+            "then run this cell again.",
+        )
+    _numpy_in_use = chosen
     _ready = True
     log_event("ready")
+    if kept:
+        show_markdown(
+            "**NumPy "
+            + chosen
+            + " is already available in Colab. We tested this version with the exercise. "
+            "You can continue without restarting.**"
+        )
     show_plain("Ready. Continue with Part 1.")
 
 
@@ -407,9 +515,8 @@ def require_ready():
             "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
             "then run this cell again.",
         )
-    loaded = sys.modules.get("numpy")
-    pinned = dict(_requirements())["numpy"]
-    if loaded is not None and getattr(loaded, "__version__", "") != pinned:
+    chosen = _numpy_in_use or dict(_requirements())["numpy"]
+    if _loaded_numpy() not in ("", chosen) or _installed_version("numpy") != chosen:
         stop(
             "next",
             "Part 0 is not finished in this session. Run Steps 0.1 and 0.2, "
