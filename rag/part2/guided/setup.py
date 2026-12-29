@@ -673,8 +673,14 @@ def install_requirements():
         log_event("install_failed")
         stop(
             "problem",
-            _INSTALL_STOP,
-            detail="Expected NumPy " + chosen + ". Installed now: " + str(installed) + ".",
+            "The install finished, but a package version is not the one this exercise needs. "
+            "Run Step 0.2 again. If the problem continues, keep this message and contact us.",
+            detail="Expected NumPy "
+            + chosen
+            + (" and tokenizers " + _COLAB_TESTED["tokenizers"] if kept else "")
+            + ". Installed now: "
+            + str(installed)
+            + ".",
         )
     show_plain(_installed_line())
     loaded = _loaded_numpy()
