@@ -23,6 +23,7 @@ from guided.setup import (
     require_ready,
     settle_unknown,
     show_block,
+    show_labeled,
     show_markdown,
     show_plain,
     stop,
@@ -42,7 +43,7 @@ _GEMINI_LIVE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 _OLLAMA_LIVE = "http://localhost:11434/v1"
 _CANCELED_CONNECT = (
     "Canceled. This step did not ask for your key or connect to a model. Nothing was sent. "
-    "No model is connected. To try again, run this cell again. With no key, run show_recorded_run()."
+    "No model is connected. To try again, run this cell again. With no key, go back to Recorded answers at the start of Part 2."
 )
 _CANCELED_REQUEST = (
     "Nothing was sent, and no attempt was used. To be asked again, run this cell again."
@@ -50,11 +51,11 @@ _CANCELED_REQUEST = (
 _NO_ATTEMPTS_CONNECT = (
     "You have used all your attempts, so this step did not ask for a key. "
     "Answers you already have can still be shown: run their steps. "
-    "The recorded answers need no key: run show_recorded_run()."
+    "The recorded answers need no key: go back to Recorded answers at the start of Part 2."
 )
 _NO_CONNECTION = (
     "No model is connected, and this step has no stored answer to show. "
-    "Run Step 2.1 first, or run show_recorded_run()."
+    "Run Step 2.1 first, or go back to Recorded answers at the start of Part 2."
 )
 _INTERRUPTED = (
     "An earlier request for this step was interrupted. Its outcome is unknown, "
@@ -63,7 +64,7 @@ _INTERRUPTED = (
 _INTERRUPTED_CAP = (
     "An earlier request for this step was interrupted. Its outcome is unknown, "
     "and it used one of your four attempts. You have used your four attempts, so "
-    "nothing can be sent. Run show_recorded_run() to see a recorded run."
+    "nothing can be sent. To see a recorded run, go back to Recorded answers at the start of Part 2."
 )
 # True only for the exercise's own two prompts. Reader copy v2, word for word.
 _WHAT = {
@@ -365,7 +366,7 @@ def connect_model(provider: str | None = None) -> None:
             stop(
                 "next",
                 "No key was entered. Run this cell again to try once more, "
-                "or run show_recorded_run(). It needs no key. No model is connected now.",
+                "or go back to Recorded answers at the start of Part 2. They need no key. No model is connected now.",
             )
     try:
         _remember_mask(key)
@@ -388,14 +389,13 @@ def connect_model(provider: str | None = None) -> None:
             )
             return
         show_plain(
-            "Key found for "
-            + chosen
+            "Key ready for "
+            + title
             + ", model "
             + model
-            + ". Nothing has been sent yet. "
+            + ". This step sent no request. "
             + str(left)
-            + " of 4 attempts left."
-            + extra
+            + " of 4 attempts remain. The notebook will ask for your permission before each request."
         )
     except BaseException:
         end_connection()
@@ -422,7 +422,7 @@ def _colab_secret(name):
             "No secret named "
             + name
             + " was found. Add it in Secrets (the key icon), then run this cell again. "
-            + "No key? Run show_recorded_run() to see a recorded run. No model is connected now.",
+            + "No key? To see a recorded run, go back to Recorded answers at the start of Part 2. No model is connected now.",
         )
     if not str(value or "").strip():
         stop(
@@ -430,7 +430,7 @@ def _colab_secret(name):
             "No secret named "
             + name
             + " was found. Add it in Secrets (the key icon), then run this cell again. "
-            + "No key? Run show_recorded_run() to see a recorded run. No model is connected now.",
+            + "No key? To see a recorded run, go back to Recorded answers at the start of Part 2. No model is connected now.",
         )
     return str(value).strip()
 
@@ -528,18 +528,15 @@ def _show_answer(record, again):
 
     label = "Stand-in" if record.get("kind") == "stand-in" else "Live"
     when = str(record.get("time", "")).replace("T", " ")
-    heading = (
-        "**"
-        + label
-        + "** "
-        + str(record.get("provider") or "")
+    note = (
+        str(record.get("provider") or "")
         + ", "
         + str(record.get("model") or "")
         + ", "
         + when
         + "."
     )
-    show_markdown(heading + "\n\n" + record.get("text", ""))
+    show_labeled(label, record.get("text", ""), note)
     if again:
         show_plain("Shown again from " + when + ". Nothing was sent this time.")
     other = _other_model(record)
@@ -673,7 +670,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
             stop("next", _INTERRUPTED_CAP)
         stop(
             "next",
-            "You have used your four attempts. Run show_recorded_run() to see a recorded run.",
+            "You have used your four attempts. To see a recorded run, go back to Recorded answers at the start of Part 2.",
         )
     if not _connected():
         end_connection()
@@ -756,7 +753,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
                 + phrase
                 + ". It used your last attempt, so no new request can be sent. "
                 "The connection has ended. Answers you already have can still be shown: run their steps. "
-                "The recorded answers need no key: run show_recorded_run()."
+                "The recorded answers need no key: go back to Recorded answers at the start of Part 2."
             )
         else:
             message = (
@@ -764,7 +761,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
                 + phrase
                 + ". It used one of your attempts. The connection has ended, and the notebook no longer uses this key. "
                 "Check the key and your internet connection. Then run Step 2.1 again and come back to this step. "
-                "To go on without a key, run show_recorded_run()."
+                "To go on without a key, go back to Recorded answers at the start of Part 2."
             )
         stop("problem", message, detail=_failure_detail(type_name, status))
     record["outcome"] = "ok"
@@ -899,17 +896,21 @@ def show_recorded_run() -> None:
         show_plain("No recorded run is available yet.")
         return
     for item in data.get("answers", []):
-        show_markdown(
-            "**Recorded** "
-            + data.get("provider", "")
+        show_labeled(
+            "Recorded",
+            str(item.get("text", "")),
+            data.get("provider", "")
             + ", "
             + data.get("model", "")
             + ", "
             + data.get("date", "")
             + ". "
             + str(item.get("label", ""))
-            + ".\n\n"
-            + str(item.get("text", ""))
+            + ".",
         )
-    show_plain("These answers were recorded earlier. Showing them sent no request to a model.")
+    show_plain(
+        "These answers were saved earlier. Reading them sent no request and used no attempt. "
+        "If you haven't completed Part 1 in this session, run it first. Then run both code cells "
+        "in Step 2.4. Complete Stop point 2 and run the final cell."
+    )
     log_event("recorded_run_viewed")

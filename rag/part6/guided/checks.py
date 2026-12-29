@@ -9,6 +9,7 @@ from guided.setup import (
     read_events,
     require_ready,
     settle_unknown,
+    show_labeled,
     show_markdown,
     show_plain,
     stop,
@@ -21,7 +22,15 @@ _STOP2_SENT = (
     "**Stop point 2.** This is the end of the exercise. This notebook has an answer to each of the two prompts, and Step 2.4 shows how each prompt grows with the questions and with the library. Compare the two answers directly only if they name the same provider and model. Before you leave, run the last cell. It prints your session summary."
 )
 _STOP2_OPEN = (
-    "**Stop point 2.** This is the end of the exercise. Step 2.4 shows how each prompt grows with the questions and with the library. This notebook has not received an answer of its own to both prompts. The recorded answers cover both: run `show_recorded_run()` if you have not read them. It needs no key. Before you leave, run the last cell. It prints your session summary."
+    "**Stop point 2.** This is the end of the exercise. Step 2.4 shows how each prompt grows with the questions and with the library. This notebook has not received an answer of its own to both prompts. The recorded answers cover both: go back to Recorded answers at the start of Part 2 if you have not read them. They need no key. Before you leave, run the last cell. It prints your session summary."
+)
+_COMPARE = (
+    "**Compare the two.** Which idea is in both answers? What did the example add? "
+    "A different answer can be sound too."
+)
+_NOT_REACHED = (
+    "**Not reached** beside a time means the notebook couldn't measure that interval. You may have "
+    "skipped one of the steps it uses to start or stop the timer."
 )
 
 
@@ -31,22 +40,28 @@ def checkpoint(n: int, sentence: str) -> None:
         stop("next", "Fill in the empty quotes in this cell, then run it again.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
-        show_plain(
-            "Compare with your sentence: the long-context prompt carries all five documents. "
+        show_labeled("Your answer", str(sentence))
+        show_labeled(
+            "Example answer",
+            "The long-context prompt carries all five documents. "
             "This question needs one sentence of the return policy. The firmware changelog, "
             "the specification tables, the troubleshooting guide and the warranty terms are "
-            "sent with it anyway."
+            "sent with it anyway.",
         )
+        show_markdown(_COMPARE)
         show_markdown(
             '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 1.** This is a good place to pause. You have built a RAG prompt and a long-context prompt for the same question and measured both.\n\n**Going on now?** Continue with Part 2. The prompts are still in memory. You can read two recorded answers with no API key, or ask a real model with your own key. Step 2.4 needs no key.\n\n**Coming back later?** The prompts and their sizes are lost when this session ends or restarts. Run Part 0 again. That is enough to read the recorded answers. For Step 2.4 or your own live answers, run Part 1 again too. You don\'t need to answer the Stop point 1 question again.\n\n</div>'
         )
         return
-    show_plain(
-        "Compare with your sentence: the article points to a small library that rarely "
+    show_labeled("Your answer", str(sentence))
+    show_labeled(
+        "Example answer",
+        "The article points to a small library that rarely "
         "changes, or a prototype, where sending everything is simpler than building a search. "
         "RAG fits better as the library grows, when it changes often, or when answers must "
-        "show their sources."
+        "show their sources.",
     )
+    show_markdown(_COMPARE)
     # The first form is only true once both prompts have an answer.
     sentence = _STOP2_SENT if _prompts_answered() else _STOP2_OPEN
     show_markdown(
@@ -263,6 +278,14 @@ def _active_line(start, end, events):
     return _field("Estimated active learning time", value)
 
 
+def _key_found(events):
+    """yes once a key was found in this session. A provider that needs no key does not count."""
+    used = [event for event in events if event.get("event") == "connect" and event.get("result") == "ok"]
+    if any(event.get("provider") != "ollama" for event in used):
+        return "yes"
+    return "Not applicable" if used else "no"
+
+
 def finish() -> None:
     events = read_events()
     requests = settle_unknown()
@@ -307,6 +330,8 @@ def finish() -> None:
     lines = [
         "  This session",
         _field("Execution level", level),
+        _field("Recorded answers viewed", "yes" if viewed else "no"),
+        _field("API key found during this session", _key_found(ours)),
         _field("Started", _clock(setups[0]["time"]) if setups else "not reached")
         + "   Finished: "
         + _clock(now.isoformat(timespec="seconds")),
@@ -315,8 +340,8 @@ def finish() -> None:
         _field("Time to stop point 2", _time_value(start, stop2_at, ours)),
         _field("Key setup time", _time_value(stop1_at, connect_at, ours)),
         _field("Time to first model answer", _time_value(start, answer_at, ours)),
-        _field("Live answers received in this session", str(len(this_live))),
-        _field("Stored answers shown again", str(shown_n)),
+        _field("New live answers received", str(len(this_live))),
+        _field("Earlier answers shown again", str(shown_n)),
         _active_line(start, now, ours),
         "  Attempt record (a restart keeps it)",
         _field("Attempts used", str(len(requests)) + " of 4"),
@@ -329,5 +354,5 @@ def finish() -> None:
         _field("stop point 1", _last_text(ours, "stop_point", "sentence", number=1)),
         _field("stop point 2", _last_text(ours, "stop_point", "sentence", number=2)),
     ]
-    show_markdown("**Your session summary**\n\n" + opening + "\n\n```\n" + "\n".join(lines) + "\n```")
+    show_markdown("**Your session summary**\n\n" + opening + "\n\n```\n" + "\n".join(lines) + "\n```\n\n" + _NOT_REACHED)
     log_event("finish", level=level)
