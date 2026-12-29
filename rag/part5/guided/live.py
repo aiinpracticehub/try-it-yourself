@@ -21,7 +21,7 @@ from guided.setup import (
     require_ready,
     settle_unknown,
     show_block,
-    show_markdown,
+    show_labeled,
     show_plain,
     stop,
     write_requests,
@@ -60,12 +60,12 @@ _NO_ANSWER = {
     "recursive-500-0": (
         "This step has used its three attempts, and no answer was received. "
         "There is nothing to label for it. Skip Step 3.4 and continue with Step 3.5. "
-        "To see a recorded run, run show_recorded_run()."
+        "To see a recorded run, go back to Recorded answers at the start of Part 3."
     ),
     "fixed-1000-100": (
         "This step has used its three attempts, and no answer was received. "
         "There is nothing to label for it. Skip the labels below and go to Part 4. "
-        "To see a recorded run, run show_recorded_run()."
+        "To see a recorded run, go back to Recorded answers at the start of Part 3."
     ),
 }
 
@@ -243,7 +243,7 @@ def connect_model(provider=None):
     if left <= 0:
         stop(
             "next",
-            "You have used all your attempts, so this step did not ask for a key. Answers you already have can still be shown: run their steps. The recorded answers need no key: run show_recorded_run().",
+            "You have used all your attempts, so this step did not ask for a key. Answers you already have can still be shown: run their steps. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
         )
     model = generation.model_name(chosen)
     label = _provider_label(chosen)
@@ -271,7 +271,7 @@ def connect_model(provider=None):
         stop(
             "next",
             _CANCELED
-            + " No model is connected. To try again, run this cell again. With no key, run show_recorded_run(). Then go to Part 4.",
+            + " No model is connected. To try again, run this cell again. With no key, go back to Recorded answers at the start of Part 3. Then go to Part 4.",
         )
     spec = generation.PROVIDERS[chosen]
     key = ""
@@ -302,13 +302,13 @@ def connect_model(provider=None):
             )
             return
         show_plain(
-            "Key found for "
-            + chosen
+            "Key ready for "
+            + label
             + ", model "
             + model
-            + ". Nothing has been sent yet. "
+            + ". This step sent no request. "
             + str(left)
-            + " of 6 attempts left. The notebook asks for your yes before each request."
+            + " of 6 attempts remain. The notebook will ask for your permission before each request."
         )
     except BaseException:
         # A connection that did not finish is not left behind.
@@ -404,8 +404,8 @@ def show_message(qid, setting):
     question = next(item["text"] for item in evidence.load_rules()["questions"] if item["id"] == qid)
     chunks = _chunks_for(qid, setting)
     messages = _messages(question, chunks)
-    show_markdown("**Instruction**\n\n" + messages[0]["content"])
-    show_markdown("**Message**\n\n" + messages[1]["content"])
+    show_labeled("Instruction", messages[0]["content"])
+    show_labeled("Message", messages[1]["content"])
 
 
 def _classify(exc):
@@ -537,7 +537,7 @@ def _require_connection(answered):
             "next",
             "No model is connected, so no new request was sent. To ask for another answer, run Step 3.1, then run this cell again. You decide before each request.",
         )
-    stop("next", "No model is connected. Run Step 3.1 first, or run show_recorded_run() and go to Part 4.")
+    stop("next", "No model is connected. Run Step 3.1 first, or go back to Recorded answers at the start of Part 3, and then go to Part 4.")
 
 
 def _cap_follow_up(name, answers):
@@ -674,7 +674,7 @@ def ask_model(qid, setting, expectation, _timeout=None):
                     "problem",
                     "The request did not get an answer: "
                     + phrase
-                    + ". It used your last attempt, so no new request can be sent. The connection has ended. Answers you already have can still be shown: run their steps. The recorded answers need no key: run show_recorded_run().",
+                    + ". It used your last attempt, so no new request can be sent. The connection has ended. Answers you already have can still be shown: run their steps. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
                     detail=_failure_detail(type_name, status),
                 )
             if left_after <= 0:
@@ -682,14 +682,14 @@ def ask_model(qid, setting, expectation, _timeout=None):
                     "problem",
                     "The request did not get an answer: "
                     + phrase
-                    + ". It used this step’s last attempt. The connection has ended. Run this cell again to see any answers you have and what to do next. That sends nothing. The recorded answers need no key: run show_recorded_run().",
+                    + ". It used this step’s last attempt. The connection has ended. Run this cell again to see any answers you have and what to do next. That sends nothing. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
                     detail=_failure_detail(type_name, status),
                 )
             stop(
                 "problem",
                 "The request did not get an answer: "
                 + phrase
-                + ". It used one of your attempts. The connection has ended, and the notebook no longer uses this key. Check the key and your internet connection. Then run Step 3.1 again and come back to this step. To go on without a key, run show_recorded_run(). Then go to Part 4.",
+                + ". It used one of your attempts. The connection has ended, and the notebook no longer uses this key. Check the key and your internet connection. Then run Step 3.1 again and come back to this step. To go on without a key, go back to Recorded answers at the start of Part 3. Then go to Part 4.",
                 detail=_failure_detail(type_name, status),
             )
         record["outcome"] = "ok"
@@ -801,20 +801,17 @@ def _show_stored(records):
     for record in records:
         label = "Stand-in" if record.get("kind") == "stand-in" else "Live"
         when = str(record.get("time", "")).replace("T", " ")
-        show_markdown(
-            "**"
-            + label
-            + "** "
-            + record.get("provider", "")
+        show_labeled(
+            label,
+            record.get("text", ""),
+            record.get("provider", "")
             + ", "
             + record.get("model", "")
             + ". "
             + str(record.get("number", ""))
-            + ".\n\n"
-            + "Shown again from "
+            + ". Shown again from "
             + when
-            + ". Nothing was sent this time.\n\n"
-            + record.get("text", "")
+            + ". Nothing was sent this time.",
         )
         _maybe_mixed_note(record)
         # kind is log_event's own argument, so the answer's kind uses another name.
@@ -847,17 +844,15 @@ def _maybe_mixed_note(record):
 def _show_answers(records):
     for record in records:
         label = "Stand-in" if record.get("kind") == "stand-in" else "Live"
-        show_markdown(
-            "**"
-            + label
-            + "** "
-            + record.get("provider", _PROVIDER)
+        show_labeled(
+            label,
+            record.get("text", ""),
+            record.get("provider", _PROVIDER)
             + ", "
             + record.get("model", "")
             + ". "
             + str(record.get("number", ""))
-            + ".\n\n"
-            + record.get("text", "")
+            + ".",
         )
         _maybe_mixed_note(record)
 
@@ -875,9 +870,10 @@ def show_recorded_run():
         return
     for setting, answers in data.get("answers", {}).items():
         for index, text in enumerate(answers, start=1):
-            show_markdown(
-                "**Recorded** "
-                + data.get("provider", "")
+            show_labeled(
+                "Recorded",
+                text,
+                data.get("provider", "")
                 + ", "
                 + data.get("model", "")
                 + ", "
@@ -886,8 +882,7 @@ def show_recorded_run():
                 + setting
                 + " "
                 + str(index)
-                + ".\n\n"
-                + text
+                + ".",
             )
-    show_plain("These answers were recorded earlier. Showing them sent no request to a model. Continue with Part 4.")
+    show_plain("These answers were saved earlier. Reading them sent no request and used no attempt. Continue with Part 4. It needs no key.")
     log_event("recorded_run_viewed")

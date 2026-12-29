@@ -16,6 +16,7 @@ from guided.setup import (
     session_dir,
     session_events,
     settle_unknown,
+    show_labeled,
     show_markdown,
     show_plain,
     stop,
@@ -47,28 +48,42 @@ _NO_LABEL = {
 }
 
 
+_COMPARE = (
+    "**Compare the two.** Which idea is in both answers? What did the "
+    "example add? A different answer can be sound too."
+)
+
+
+def _show_both(sentence, example):
+    """The reader's own words stay literal. The example is this notebook's text."""
+    show_labeled("Your answer", str(sentence))
+    show_labeled("Example answer", example)
+    show_markdown(_COMPARE)
+
+
 def checkpoint(n, sentence):
     require_ready()
     if not str(sentence).strip():
         stop("next", "Fill in the empty quotes in this cell, then run it again.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
-        show_markdown(
-            "Compare with your sentence: two of the three chunks returned mention "
-            "the WH-1000 by name. The paragraph with the answer never does, and "
-            "the search ranked it lower."
+        _show_both(
+            sentence,
+            "Two of the three chunks returned mention the WH-1000 by name. "
+            "The paragraph with the answer never does, and the search ranked it lower.",
         )
         show_markdown(
             '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 1.** This is a good place to pause. You have run a real embedding model and a real search, and explained a miss.\n\n**Going on now?** Continue with Part 2. It needs no key.\n\n**Coming back later?** The loaded model and the searches are lost when this session ends or restarts. Run Part 0 again, then go straight to Part 2. You don\'t need to run Part 1 again.\n\n</div>'
         )
         return
-    show_markdown(
-        "Compare with your sentence: in the project's recorded results, a larger "
+    _show_both(
+        sentence,
+        "In the project's recorded results, a larger "
         "recursive chunk size still missed the answer, while fixed-size cuts put "
         "the policy paragraph with nearby sections and returned it in the top three. "
         "Overlap left the answer's chunk and its score unchanged but changed what "
         "ranked around it. If your tables differ, compare your Before and After rows "
-        "to explain what changed."
+        "to explain what changed.",
     )
     show_markdown(
         '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 2.** This is a good place to pause. You changed one setting at a time and saw which change mattered. Everything so far ran on this machine.\n\n**Coming back later?** Run Part 0 again, then go to Part 3 or Part 4. You don\'t need to run Parts 1 and 2 again.\n\n</div>'
@@ -116,6 +131,7 @@ def _phrases(q5):
 
 
 def add_question(q5):
+    global _CHECK_PASSED
     require_ready()
     if (
         q5.get("id") != "Q5"
@@ -157,6 +173,8 @@ def add_question(q5):
         }
     )
     rules["questions"] = kept
+    # A pass belongs to the Q5 it checked, so a newly saved Q5 needs its own check.
+    _CHECK_PASSED = False
     rules_path.write_text(json.dumps(rules, indent=2) + "\n", encoding="utf-8")
     log_event("q5_added", phrases=list(phrases), requests=len(read_requests()))
     show_plain("Q5 added to your working copy of evidence_rules.json.")
@@ -279,6 +297,8 @@ def _question_block(output, qid):
 
 def check_task():
     global _CHECK_PASSED
+    # An earlier pass never covers a later check, whatever stops this one.
+    _CHECK_PASSED = False
     require_ready()
     if not _has_q5():
         stop("next", "Add Q5 first, in Step 4.1.")
@@ -366,7 +386,22 @@ def check_task():
 
 
 def check_passed():
+    """True only while the latest check of the saved Q5 has passed in this kernel."""
     return _CHECK_PASSED
+
+
+def _require_current_check():
+    if not _CHECK_PASSED:
+        stop("next", "Run the check above first.")
+
+
+def show_review_chunk(chunk_id, setting=None):
+    """Show one chunk for the review, only while the current check is passed."""
+    require_ready()
+    _require_current_check()
+    from guided.show import show_chunk
+
+    show_chunk(chunk_id, setting)
 
 
 def last_task_rows():
@@ -381,8 +416,7 @@ _Q5_REVIEW_IDS = ("warranty-terms#2", "warranty-terms#1", "return-policy#1")
 
 def record_review(q5_review, q5_explanation):
     require_ready()
-    if not _CHECK_PASSED:
-        stop("next", "Run the check above first.")
+    _require_current_check()
     answers = q5_review if isinstance(q5_review, dict) else {}
     missing = False
     recorded = {}
@@ -644,6 +678,36 @@ _SUMMARY_STEPS = (
 )
 
 
+_NOT_REACHED = (
+    "**Not reached** beside a time means the notebook couldn't measure that "
+    "interval. You may have skipped one of the steps it uses to start or "
+    "stop the timer."
+)
+_CLOSING_EXAMPLE = (
+    "**Example answer**\n\n"
+    "**What failed:** with chunks of up to 500 characters, the paragraph "
+    "that answers Q1 was not in the top three."
+    "\n\n"
+    "**What changed it:** cutting the text every 1,000 characters put that "
+    "paragraph in a longer chunk with the sections after it."
+    "\n\n"
+    "**How you know:** in the Step 2.2 table, the chunk labeled **all** is "
+    "in the top three on the After side only."
+)
+
+
+def _key_found(events):
+    """Whether Step 3.1 found a key in this session. Ollama needs none."""
+    providers = [
+        event.get("provider")
+        for event in events
+        if event["event"] == "connect" and event.get("result") == "ok"
+    ]
+    if any(provider != "ollama" for provider in providers):
+        return "yes"
+    return "Not applicable" if providers else "no"
+
+
 def finish(what_failed, what_changed, how_you_know):
     # Live answers and the labels on them persist, so the level counts them
     # from every session. The search, the comparisons and the Q5 check are
@@ -729,7 +793,8 @@ def finish(what_failed, what_changed, how_you_know):
     lines = [
         "This session",
         "  Execution level: " + level,
-        "  Recorded run viewed: " + ("yes" if viewed_record else "no"),
+        "  Recorded answers viewed: " + ("yes" if viewed_record else "no"),
+        "  API key found during this session: " + _key_found(events),
         "  Started: " + _clock(setups[0]["time"] if setups else "") + "   Finished: " + _clock(now_text),
         "  Time to Ready: " + _time_value(start, _parse(ready["time"]) if ready else None, events),
         "  Time to first search: "
@@ -744,14 +809,14 @@ def finish(what_failed, what_changed, how_you_know):
         ),
         "  Time to first model answer: "
         + _time_value(start, _parse(first_answer["time"]) if first_answer else None, events),
-        "  Live answers received in this session: " + str(len(live_now)),
-        "  Stored answers shown again: " + str(shown_n),
+        "  New live answers received: " + str(len(live_now)),
+        "  Earlier answers shown again: " + str(shown_n),
         "  Q5: key added "
         + ("yes" if q5_added else "no")
-        + ", check passed "
-        + ("yes" if q5_passed else "no")
         + ", review recorded "
         + ("yes" if review else "no"),
+        "  Q5 check passed at least once this session: " + ("yes" if q5_passed else "no"),
+        "  Ready to review Q5 now: " + ("yes" if check_passed() else "no"),
         "  Explain-back lines filled: " + str(filled) + " of 3",
         "  Estimated active learning time: " + _active_value(start, now, events),
         "Attempt record (a restart keeps it)",
@@ -780,8 +845,11 @@ def finish(what_failed, what_changed, how_you_know):
         ("how you know", how_you_know),
     ):
         lines.append("  " + label + ": " + (str(value).strip() or "not filled"))
+    if filled == 3:
+        show_markdown(_CLOSING_EXAMPLE)
     show_markdown(opening)
     show_markdown("**Your session summary**\n\n```\n" + "\n".join(lines) + "\n```")
+    show_markdown(_NOT_REACHED)
     log_event(
         "finish",
         level=level,

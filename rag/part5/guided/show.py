@@ -22,11 +22,18 @@ _WHAT_HAPPENED = {
         "follow it and the start of a fourth, and that chunk is returned."
     ),
     (("fixed", 1000, 0), ("fixed", 1000, 100)): (
-        "**What happened.** The answer's chunk and its score did not change. "
-        "Overlap changed where the other documents were cut, and the chunk "
-        "that ranked above the answer now scores lower."
+        "**What happened.** Find the chunk labeled **all** on each side. Its "
+        "score stayed the same, but its rank improved. Adding overlap changed "
+        "how other chunks were formed. Fewer of them now score above this one. A "
+        "chunk can move up even when its own score stays the same."
     ),
 }
+_COUNT_EXAMPLE = (
+    "For example, **3 of 4** means that for three of the four original "
+    "questions, at least one of the top three chunks holds the whole answer. "
+    "This measures the search, not a model's answers. Your own Q5, from Part "
+    "4, is not counted."
+)
 _OTHER_SETTINGS = (
     "You can try the project's other recorded settings: the recursive chunker "
     "at 250, 500 or 1,000 characters, or the fixed one at those sizes with an "
@@ -102,7 +109,11 @@ def show_document(name):
     if name not in corpus.FILES:
         stop(
             "problem",
-            "There is no document named " + name + ". Use one of the five project files.",
+            "There is no document named "
+            + str(name)
+            + ". Use one of these: return-policy.md, warranty-terms.md, "
+            "troubleshooting-guide.md, firmware-changelog.md or product-specs.html. "
+            "Then run this cell again.",
         )
     text = texts[name]
     show_markdown("**" + name + "**\n\n" + str(len(text)) + " characters\n\n```\n" + text + "\n```")
@@ -439,15 +450,15 @@ def compare(qid, before, after, prediction=None):
     left_count, total = _all_in_top3(left, rules)
     right_count, _total = _all_in_top3(right, rules)
     show_markdown(
-        "**"
+        "**Questions with the whole answer in the top three.** "
         + _setting_name(before)
-        + ":** "
+        + ": "
         + str(left_count)
         + " of "
         + str(total)
-        + ". **"
+        + ". "
         + _setting_name(after)
-        + ":** "
+        + ": "
         + str(right_count)
         + " of "
         + str(total)
@@ -457,6 +468,8 @@ def compare(qid, before, after, prediction=None):
         step = {0: "2.1", 1: "2.2", 2: "2.3"}[_GUIDED_PAIRS.index(pair)]
         log_event("prediction", step=step, text=str(prediction))
     log_event("comparison", before=list(before), after=list(after))
+    if pair == _GUIDED_PAIRS[0]:
+        show_markdown(_COUNT_EXAMPLE)
     if pair in _WHAT_HAPPENED:
         show_markdown(_WHAT_HAPPENED[pair])
     if pair == _GUIDED_PAIRS[2]:
