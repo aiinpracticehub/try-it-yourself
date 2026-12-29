@@ -9,6 +9,7 @@ from guided.setup import (
     read_events,
     require_ready,
     settle_unknown,
+    show_labeled,
     show_markdown,
     show_plain,
     stop,
@@ -21,7 +22,11 @@ _STOP2_SENT = (
     "**Stop point 2.** This is the end of the exercise. This notebook has an answer to each of the three prompts. Compare them directly only if they name the same provider and model. Then the policy text is the only thing you changed between them. Before you leave, run the last cell. It prints your session summary."
 )
 _STOP2_OPEN = (
-    "**Stop point 2.** This is the end of the exercise. This notebook has not received an answer of its own to all three prompts. The recorded answers cover all three: run `show_recorded_run()` if you have not read them. It needs no key. Before you leave, run the last cell. It prints your session summary."
+    "**Stop point 2.** This is the end of the exercise. This notebook has not received an answer of its own to all three prompts. The recorded answers cover all three: go back to Recorded answers at the start of Part 2 if you have not read them. They need no key. Before you leave, run the last cell. It prints your session summary."
+)
+_NOT_REACHED = (
+    "**Not reached** beside a time means the notebook couldn't measure that interval. You may have "
+    "skipped one of the steps it uses to start or stop the timer."
 )
 
 
@@ -31,10 +36,9 @@ def checkpoint(n, sentence):
         stop("next", "There is no answer yet. Type one sentence between the quotes in this cell, then run it again. The example answer appears after that, so you have your own words to compare with it.")
     log_event("stop_point", number=n, sentence=str(sentence))
     if n == 1:
-        show_markdown("**Your answer**")
-        show_plain(str(sentence))
-        show_markdown("**Example answer**")
-        show_plain(
+        show_labeled("Your answer", str(sentence))
+        show_labeled(
+            "Example answer",
             "The two prompts have the same instruction "
             "and the same question. The second also carries the passage with "
             "TechNova's 15-day return window. That passage is the only difference."
@@ -47,10 +51,9 @@ def checkpoint(n, sentence):
             '<div style="border-left: 4px solid #1D9E75; padding-left: 12px;">\n\n**Stop point 1.** This is a good place to pause. You have run a real search and built the two prompts a RAG system chooses between.\n\n**Going on now?** Continue with Part 2. The prompts are still in memory. You can read three recorded answers with no API key, or ask a real model with your own key.\n\n**Coming back later?** The prompts are lost when this session ends or restarts. Run Part 0 again. That is enough to read the recorded answers. For Step 2.4 or your own live answers, run Part 1 again too. You don\'t need to answer the Stop point 1 question again.\n\n</div>'
         )
         return
-    show_markdown("**Your answer**")
-    show_plain(str(sentence))
-    show_markdown("**Example answer**")
-    show_plain(
+    show_labeled("Your answer", str(sentence))
+    show_labeled(
+        "Example answer",
         "The instruction and the question were the same in all three requests. The policy text changed: none, then the real passage, then the changed copy. The model was the same too, if all three answers name the same provider and model. A model usually uses the passage it is given, but that is not guaranteed, which is why answers are checked against their sources."
     )
     show_markdown(
@@ -267,6 +270,14 @@ def _active_line(start, end, events):
     return "  Estimated active learning time: " + value
 
 
+def _key_found(events):
+    """yes once a key was found in this session. A provider that needs no key does not count."""
+    used = [event for event in events if event.get("event") == "connect" and event.get("result") == "ok"]
+    if any(event.get("provider") != "ollama" for event in used):
+        return "yes"
+    return "Not applicable" if used else "no"
+
+
 def finish():
     events = read_events()
     requests = settle_unknown()
@@ -323,7 +334,8 @@ def finish():
     lines = [
         "This session",
         "  Execution level: " + level,
-        "  Recorded run viewed: " + ("yes" if viewed else "no"),
+        "  Recorded answers viewed: " + ("yes" if viewed else "no"),
+        "  API key found during this session: " + _key_found(ours),
         "  Started: " + (_clock(setups[0]["time"]) if setups else "not reached")
         + "   Finished: "
         + _clock(now.isoformat(timespec="seconds")),
@@ -333,8 +345,8 @@ def finish():
         "  Key setup time: " + _time_value(stop1_at, connect_at, ours),
         "  Time to first model answer: " + _time_value(start, live_at, ours),
         "  Time to stop point 2: " + _time_value(start, stop2_at, ours),
-        "  Live answers received in this session: " + str(len(this_live)),
-        "  Stored answers shown again: " + str(shown_n),
+        "  New live answers received: " + str(len(this_live)),
+        "  Earlier answers shown again: " + str(shown_n),
         _active_line(start, now, ours),
         "Attempt record (a restart keeps it)",
         "  Attempts used: " + str(len(requests)) + " of 4",
@@ -348,5 +360,5 @@ def finish():
         "  stop point 1: " + _last_text(ours, "stop_point", "sentence", number=1),
         "  stop point 2: " + _last_text(ours, "stop_point", "sentence", number=2),
     ]
-    show_markdown("**Your session summary**\n\n" + opening + "\n\n```\n" + "\n".join(lines) + "\n```")
+    show_markdown("**Your session summary**\n\n" + opening + "\n\n```\n" + "\n".join(lines) + "\n```\n\n" + _NOT_REACHED)
     log_event("finish", level=level)
