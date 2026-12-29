@@ -1713,11 +1713,308 @@ def list_worktree_outside(part):
     return bad
 
 
+# Release scope. This block is identical in the seven verify_guided.py files.
+# Without --release-scope none of it runs, and the one-part rule applies.
+RELEASE_SCOPE = None
+
+
+def load_release_scope(path, repo):
+    """Read the approved base commit and exact file paths, and refuse a loose list."""
+    path = Path(path).resolve()
+    if Path(repo).resolve() in path.parents:
+        raise ValueError("keep the scope file outside the repository under test")
+    data = path.read_bytes()
+    scope = json.loads(data.decode("utf-8"))
+    if not isinstance(scope, dict) or set(scope) != {"base", "paths"}:
+        raise ValueError("the scope file needs exactly base and paths")
+    base, paths = scope["base"], scope["paths"]
+    if not isinstance(base, str) or not re.fullmatch("[0-9a-f]{40}", base):
+        raise ValueError("base must be a full commit id")
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("paths must list at least one file")
+    for number, item in enumerate(paths, 1):
+        exact = isinstance(item, str) and re.fullmatch("[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*", item)
+        if not exact or {".", ".."} & set(item.split("/")):
+            raise ValueError("path %d is not an exact file path in the repository" % number)
+    if len(set(paths)) != len(paths):
+        raise ValueError("a path is listed twice")
+    return {"base": base, "paths": frozenset(paths), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def use_release_scope(parser, path, repo):
+    global RELEASE_SCOPE
+    if path is None:
+        return
+    try:
+        RELEASE_SCOPE = load_release_scope(path, repo)
+    except OSError as exc:
+        parser.error("--release-scope: the file could not be read, " + type(exc).__name__)
+    except ValueError as exc:
+        parser.error("--release-scope: " + str(exc))
+
+
+def in_release_scope(path):
+    """True only for an exact listed file, and only in a release-scope run."""
+    return RELEASE_SCOPE is not None and path in RELEASE_SCOPE["paths"]
+
+
+SCOPE_GIT_SECONDS = 120
+# Git messages can hold private paths, addresses and keys. Only these words are repeated.
+SCOPE_GIT_WORDS = frozenset(
+    "a access already ambiguous an and another any argument as at author bad be branch broken by cannot "
+    "clone commit config copy corrupt could create data denied destination detected device directory disk "
+    "does dubious empty error exist exists expected failed failure fatal file filename for found from git "
+    "gpg hardlink have ignoring in index invalid is it large left link lock long loose make memory missing "
+    "name no not object objects of on open or out ownership pack parent path permission permitted process "
+    "read ref reference repository revision running sign space such system than the to too tree unable "
+    "unknown unpack usage valid warning was with worktree write".split()
+)
+
+
+class ScopeGitError(Exception):
+    """A Git command that did not do its work. The text holds no path and no value."""
+
+
+def _scope_reason(data):
+    lines = [line.strip() for line in data.decode("utf-8", "replace").splitlines() if line.strip()]
+    lines = [line for line in lines if line.startswith(("fatal:", "error:"))] or lines
+    words = []
+    for word in " ".join(lines[-2:]).split():
+        shown = word if word.strip(",.:;()").lower() in SCOPE_GIT_WORDS else "..."
+        if shown != "..." or words[-1:] != ["..."]:
+            words.append(shown)
+    return " ".join(words)[:200] or "no message"
+
+
+SCOPE_STOP_SECONDS = 30
+
+
+def _end_scope_process(process):
+    """Kill one process that this check started and reap it. True when it has ended."""
+    try:
+        if process.poll() is None:
+            process.kill()
+    except OSError:
+        pass
+    try:
+        process.wait(timeout=SCOPE_STOP_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return True
+
+
+def _stop_scope_git(process):
+    """Stop Git and the programs it started. Return what is not confirmed, or nothing.
+
+    On Windows, git itself is often a launcher. Its exit says nothing about the
+    programs it started, so only a successful taskkill confirms those.
+    """
+    tree = False
+    try:
+        if os.name == "nt":
+            quiet = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
+            killer = subprocess.Popen(["taskkill", "/F", "/T", "/PID", str(process.pid)], **quiet)
+            try:
+                tree = killer.wait(timeout=SCOPE_STOP_SECONDS) == 0
+            finally:
+                _end_scope_process(killer)
+        else:
+            import signal
+
+            os.killpg(process.pid, signal.SIGKILL)
+            tree = True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        ended = _end_scope_process(process)
+    left = [] if tree else ["programs it started may still be running"]
+    return " and ".join(left if ended else left + ["git itself may still be running"])
+
+
+def _scope_git(repo, *args, no=None):
+    """Git's output as text, within a time limit.
+
+    None means Git answered no: the exit code given in no, with nothing on
+    stderr. Every other failure raises. Output goes to files, because a program
+    left behind by a stopped Git could hold a pipe open.
+    """
+    name = "git " + args[2 * args.count("-c")]
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            process = subprocess.Popen(
+                ["git", *args],
+                cwd=str(repo),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                env=dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0"),
+                start_new_session=os.name != "nt",
+            )
+        except OSError as exc:
+            raise ScopeGitError(name + " could not start, " + type(exc).__name__) from None
+        try:
+            code = process.wait(timeout=SCOPE_GIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            left = _stop_scope_git(process)
+            ending = "and cleanup is not confirmed: " + left if left else "and was stopped"
+            raise ScopeGitError("%s passed its %s second limit %s" % (name, SCOPE_GIT_SECONDS, ending)) from None
+        except BaseException:
+            left = _stop_scope_git(process)
+            if left:
+                try:
+                    print(name + " was interrupted and cleanup is not confirmed: " + left, flush=True)
+                except (OSError, ValueError):
+                    pass
+            raise
+        out.seek(0)
+        err.seek(0)
+        problem = err.read()
+        if code == 0:
+            return out.read().decode("utf-8", "replace")
+        if code == no and not problem.strip():
+            return None
+        raise ScopeGitError("%s failed, exit %d: %s" % (name, code, _scope_reason(problem)))
+
+
+def _scope_main(repo):
+    for ref in ("refs/heads/main", "refs/remotes/origin/main"):
+        found = _scope_git(repo, "rev-parse", "--verify", "--quiet", ref, no=1)
+        if found:
+            return ref, found.strip()
+    return None, None
+
+
+def release_scope_places(repo, no_history):
+    """Unlisted files in each place, or the reason there is no answer. NUL output keeps names exact.
+
+    The base comes from the approved file, never from the commit under test. It
+    must be in the history HEAD shares with main, so a later base cannot hide a
+    change. Renames are off, so a moved file shows its old name as well.
+    """
+    base = RELEASE_SCOPE["base"]
+    ref, _main = _scope_main(repo)
+    shared = _scope_git(repo, "merge-base", ref, "HEAD", no=1) if ref else None
+    if not shared:
+        return no_history, None, 0
+    known = _scope_git(repo, "rev-parse", "--verify", "--quiet", base + "^{commit}", no=1)
+    if known is None:
+        return "the release base is unknown here, so it is not in the history shared with " + ref, None, 0
+    if _scope_git(repo, "merge-base", "--is-ancestor", base, shared.strip(), no=1) is None:
+        return "the release base is not in the history shared with " + ref, None, 0
+    found = {}
+    for place, args in (
+        ("base", ("ls-tree", "-r", "--name-only", "-z", base)),
+        ("tracked", ("ls-files", "-z")),
+        ("working tree", ("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")),
+        ("history", ("diff-tree", "-r", "--no-renames", "--name-only", "-z", base, "HEAD")),
+    ):
+        found[place] = {item for item in _scope_git(repo, *args).split(chr(0)) if item}
+    changed = len(found["history"])
+    found["working tree"] = {item[3:] for item in found["working tree"]}
+    found["tracked"] -= found.pop("base")
+    return "", {place: sorted(names - RELEASE_SCOPE["paths"]) for place, names in found.items()}, changed
+
+
+def release_scope_report(repo, no_history):
+    try:
+        error, places, changed = release_scope_places(repo, no_history)
+        main = _scope_main(repo)[0]
+    except ScopeGitError as exc:
+        return False, str(exc)
+    if error:
+        return False, error
+    detail = "%s, %d paths, %d listed, base %s, scope file %s" % (
+        main,
+        changed,
+        len(RELEASE_SCOPE["paths"]),
+        RELEASE_SCOPE["base"],
+        RELEASE_SCOPE["sha256"],
+    )
+    problems = [place + " " + ", ".join(names) for place, names in places.items() if names]
+    return not problems, "; ".join([detail] + problems)
+
+
+def _remove_scope_clone(folder):
+    """Delete the temporary clone and say so if it is still there. Git marks its files read-only."""
+    import time
+
+    def writable(func, path, _exc):
+        os.chmod(path, 0o700)
+        func(path)
+
+    problem = ""
+    for wait in (0, 0.5, 2):
+        time.sleep(wait)
+        try:
+            shutil.rmtree(folder, onerror=writable)
+        except OSError as exc:
+            problem = type(exc).__name__
+        if not os.path.lexists(folder):
+            return ""
+    return "the temporary clone was not removed, " + (problem or "unknown reason")
+
+
+def _scope_control_steps(repo, folder, no_history):
+    head = _scope_git(repo, "rev-parse", "HEAD").strip()
+    main = _scope_main(repo)[1]
+    if not main:
+        return False, no_history
+    dest = folder / "clone"
+    planted = dest / Path(min(RELEASE_SCOPE["paths"])).parent / "unlisted-scope-control.txt"
+    name = planted.relative_to(dest).as_posix()
+    _scope_git(folder, "clone", "--quiet", "--no-hardlinks", "--no-checkout", str(repo), str(dest))
+    _scope_git(dest, "update-ref", "refs/remotes/origin/main", main)
+    _scope_git(dest, "checkout", "--quiet", "--detach", head)
+    error, places, _changed = release_scope_places(dest, no_history)
+    if error or planted.exists() or any(name in names for names in places.values()):
+        return False, error or "the control file was there before the control"
+    planted.parent.mkdir(parents=True, exist_ok=True)
+    planted.write_text("not on the list\n", encoding="utf-8")
+    error, places, _changed = release_scope_places(dest, no_history)
+    if error or name not in places["working tree"]:
+        return False, error or "an untracked unlisted file was not named"
+    _scope_git(dest, "add", "--", name)
+    settings = ("user.name=Scope Check", "user.email=scope-check@example.com", "gc.auto=0")
+    options = [item for value in settings for item in ("-c", value)]
+    _scope_git(dest, *options, "commit", "--quiet", "--no-verify", "-m", "Unlisted file")
+    error, places, _changed = release_scope_places(dest, no_history)
+    if error or name not in places["tracked"] or name not in places["history"]:
+        return False, error or "a committed unlisted file was not named"
+    return True, "named " + name + " in the working tree, tracked files and history"
+
+
+def release_scope_controls(repo, no_history):
+    """In a fresh clone, one unlisted file beside a listed one is named in all three places.
+
+    The clone is removed however the control ends. A clone left behind fails the control.
+    """
+    left = ""
+    try:
+        folder = Path(tempfile.mkdtemp(prefix="release-scope-"))
+    except OSError as exc:
+        return False, "no temporary folder for the control, " + type(exc).__name__
+    try:
+        ok, detail = _scope_control_steps(repo, folder, no_history)
+    except ScopeGitError as exc:
+        ok, detail = False, str(exc)
+    except OSError as exc:
+        ok, detail = False, "a control file step failed, " + type(exc).__name__
+    finally:
+        left = _remove_scope_clone(folder)
+        if left:
+            print("RSCOPE " + left, flush=True)
+    if left:
+        return False, detail + "; " + left
+    return ok, detail
+
+
 def scope_report(part):
     missing = (
         "No main reference with shared history. Use a full clone "
         "made with git clone --branch part%d-guided-pilot." % part
     )
+    if RELEASE_SCOPE is not None:
+        return release_scope_report(REPO, missing)
     tracked = list_tracked_outside(part)
     if tracked is None:
         return False, "could not list tracked files"
@@ -1750,6 +2047,9 @@ def check_scope(before_hash):
         (head.stdout + status.stdout + head.stderr).strip(),
     )
     scope_ok, detail = scope_report(4)
+    if RELEASE_SCOPE is not None:
+        controls_ok, controls = release_scope_controls(REPO, "No main reference with shared history.")
+        record("RSCOPE", "release scope controls", controls_ok, controls)
     hash_ok = notebook_hash() == before_hash
     if scope_ok and not hash_ok:
         detail = detail + "\nnotebook hash changed"
@@ -2575,8 +2875,10 @@ def check_release():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reader-copy")
+    parser.add_argument("--release-scope", help="file with the approved base and exact paths of a release")
     parser.add_argument("--measure", action="store_true")
     args = parser.parse_args()
+    use_release_scope(parser, args.release_scope, ROOT.parents[1])
     if args.measure:
         sys.exit(run_measure())
     if not args.reader_copy:
