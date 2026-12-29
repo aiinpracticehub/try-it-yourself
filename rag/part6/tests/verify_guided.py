@@ -47,7 +47,7 @@ FEEDBACK = (
     "We would love to hear from you. Please leave out API keys, passwords and other private details."
 )
 LOGO_LINE_SHA = "a3e496ebaa93b083a095f2217892d5e8789f7ed3ef6726a229ee2422b32eb63f"
-READER_V4_SHA = "9559bbafbc2c13db4f5393a3f78c0a9307bc6662cb78900bae3f9ed59ec3b090"
+READER_V4_SHA = "b8701ebe346d904e0e0478d5f93205bd5f0094d244da8be2bda4ad0d9015102e"
 PARENT_COMMIT = "7d9b29ccfc820b113ef381aba8f271089b4b116d"
 PUBLISHED_COMMIT = "5757c744a0722c75a80ad53d0bafa24efaf212ef"
 PARENT_TO_PUBLISHED = [3, 19, 20, 29]
@@ -55,17 +55,22 @@ PUBLISHED_TO_PHASE1 = [1, 2, 3, 4, 5, 7, 15, 17, 19, 20, 27, 28, 32]
 PARENT_TO_CURRENT = [1, 2, 3, 4, 5, 7, 15, 17, 19, 20, 27, 28, 29, 32]
 BASE_COMMIT = "7b42aaffb8e9aa8ec3d762c00a7718b27a8be42b"
 BASE_TO_CURRENT = [1, 3, 5, 19, 20, 27, 28]
+# The lists above end at rag-v1.3. These three compare the same old notebooks with this one directly.
+# Labels are one-based positions in the old notebook.
+PARENT_TO_PHASE3 = [1, 2, 3, 4, 5, 6, 7, 15, 17, 18, 19, 20, 21, 24, 25, 27, 28, 29, 30, 31, 32]
+PUBLISHED_TO_PHASE3 = [1, 2, 3, 4, 5, 6, 7, 15, 17, 18, 19, 20, 21, 24, 25, 27, 28, 30, 31, 32]
+BASE_TO_PHASE3 = [1, 2, 3, 4, 5, 6, 17, 18, 19, 20, 21, 24, 25, 27, 28, 30, 31]
 RELEASE_URL = "https://github.com/aiinpracticehub/try-it-yourself.git"
-RELEASE_TAG = "rag-v1.3"
+RELEASE_TAG = "rag-v1.4"
 RELEASE_PART = "rag/part6"
 RELEASE_PROBLEM_LINE = (
     "Stopped by a problem. The message above says how to fix it and what to run again."
 )
 RELEASE_RENDERED = []
-RELEASE_CLONE = "git clone --branch rag-v1.3 https://github.com/aiinpracticehub/try-it-yourself.git"
+RELEASE_CLONE = "git clone --branch rag-v1.4 https://github.com/aiinpracticehub/try-it-yourself.git"
 RELEASE_DETACHED = (
     'Git reports that the copy is in "detached HEAD" state. '
-    "That is expected: you have the fixed release rag-v1.3."
+    "That is expected: you have the fixed release rag-v1.4."
 )
 REPO = ROOT.parents[1]
 PNG_SHA = "de8916f5ca133d774394e1f2d9a98cbfd19232f7159ea4ceb7a9d914a62973c5"
@@ -81,7 +86,7 @@ INTERRUPTED = (
 INTERRUPTED_CAP = (
     "An earlier request for this step was interrupted. Its outcome is unknown, "
     "and it used one of your four attempts. You have used your four attempts, so "
-    "nothing can be sent. Run show_recorded_run() to see a recorded run."
+    "nothing can be sent. To see a recorded run, go back to Recorded answers at the start of Part 2."
 )
 CANCELED_REQUEST = "Nothing was sent, and no attempt was used."
 TIME_LABELS = (
@@ -557,7 +562,7 @@ def filled_reader_cells(reader_cells):
 def check_notebook(reader_cells):
     notebook = load_nb()
     reader_cells = filled_reader_cells(reader_cells)
-    same = len(notebook.cells) == len(reader_cells) == 33
+    same = len(notebook.cells) == len(reader_cells) == 35
     if same:
         for cell, (kind, source) in zip(notebook.cells, reader_cells):
             expected = "markdown" if kind == "MD" else "code"
@@ -1160,7 +1165,8 @@ def main():
     record(
         5,
         "restart",
-        "Colab needs one restart to use the new numpy" in restart_text
+        "Colab already loaded a different version of NumPy" in restart_text
+        and "If Colab asks you to restart again, stop and keep the message." in restart_text
         and "Traceback" not in restart_text
         and produced
         and produced[-1] == find_prepared(restart, "install_requirements()"),
@@ -1246,6 +1252,11 @@ def main():
     _record_pair("W1", "what happened prints only for the exercise prompts", check_w1(local_requests))
     _record_pair("W2", "stop point 2 has two forms", check_w2())
     _record_pair("N1", "notebook and printed texts match reader copy v6", check_n1(args.reader_copy, reader_cells))
+    _record_pair("P3MAP", "the comparison notices each planted change", check_phase3_controls(reader_cells))
+    _record_pair("P3REPLAY", "recorded answers add one event and change nothing", check_phase3_replay())
+    _record_pair("P3WORDS", "redirects, key line and key answer", check_phase3_words())
+    _record_pair("P3ROUTE", "recorded answers after setup alone and the full no-key route", check_phase3_routes())
+    _record_pair("P3LITERAL", "answers and sentences are shown as typed characters", check_phase3_literal())
     check_release()
     _record_pair("RS1", "genuine shallow release clone", check_rs1())
     check_helpers_value()
@@ -1267,7 +1278,7 @@ def check_s9(url, full_text):
     session = tempfile.mkdtemp(prefix="part6-s9-")
     notebook = prepare(session, "local", test_url=url)
     part0 = list(range(0, 6))
-    model_steps = list(range(18, 31))
+    model_steps = list(range(18, 33))
     indexes = [0] + [index + 1 for index in part0 + model_steps]
     from nbclient import NotebookClient
 
@@ -1596,7 +1607,7 @@ def check_e4(full_text):
     session = tempfile.mkdtemp(prefix="part6-e4-")
     try:
         notebook = prepare(session, "local", test_url=stand.url)
-        indexes = [0] + [index + 1 for index in list(range(0, 18)) + [27, 28]]
+        indexes = [0] + [index + 1 for index in list(range(0, 18)) + [29, 30]]
         execute_indexes(notebook, indexes, session)
         text = combined(notebook)
         quiet = (
@@ -1607,7 +1618,7 @@ def check_e4(full_text):
             and "40,310,000" in text
             and "403,100" in text
             and "This notebook has no matching pair of reported counts" in text
-            and "Key found" not in text
+            and "Key ready for" not in text
         )
     finally:
         stand.close()
@@ -1628,6 +1639,7 @@ def check_e6():
     shown = []
     live.show_plain = lambda text, box=shown: box.append(text)
     live.show_markdown = lambda text, box=shown: box.append(text)
+    live.show_labeled = _label_box(shown)
     try:
         _caught(live, "one passage", messages)
         first = len(stand.requests)
@@ -1654,8 +1666,8 @@ def check_e6():
         and "Shown again from" in blob
         and "Nothing was sent this time." in blob
         and "Input tokens reported by the provider:" in blob
-        and "Live answers received in this session: 0" in summary_text
-        and "Stored answers shown again: 1" in summary_text
+        and "New live answers received: 0" in summary_text
+        and "Earlier answers shown again: 1" in summary_text
         and "You received " not in summary_text
     )
 
@@ -1690,7 +1702,7 @@ def check_q1():
     blob = "\n".join(shown + summary)
     records = read_request_file(session)
     return (
-        "3 of 4 attempts left." in blob
+        "3 of 4 attempts remain." in blob
         and "Unknown: 1." in line
         and "Outcome unknown: 1" in blob
         and records[0]["outcome"] == "unknown"
@@ -1916,6 +1928,7 @@ def check_q9():
         shown = []
         live.show_plain = lambda text, box=shown: box.append(text)
         live.show_markdown = lambda text, box=shown: box.append(text)
+        live.show_labeled = _label_box(shown)
         _reconnect(live, stand.url)
         second = _caught(live, "one passage", messages)
         blob = second + "\n" + "\n".join(shown)
@@ -2682,7 +2695,7 @@ def check_o1():
                 "You sent 1 request to a model in this session, and no answer was received. "
                 "1 stored answer was shown again.",
                 "Attempts failed: 1",
-                "Stored answers shown again: 1",
+                "Earlier answers shown again: 1",
             ],
             [
                 {
@@ -2807,6 +2820,31 @@ def _temporary_main(source):
     return False
 
 
+def _with_scope_folder(prefix):
+    """Give a check one new temporary folder and remove that folder however the check ends.
+
+    A folder left behind fails the check. An error or interrupt continues as itself.
+    """
+
+    def wrap(check):
+        def run():
+            folder = Path(tempfile.mkdtemp(prefix=prefix))
+            left = ""
+            try:
+                ok, detail = check(folder)
+            finally:
+                left = _remove_scope_clone(folder)
+                if left:
+                    print(prefix + " " + left, flush=True)
+            if left:
+                return False, str(detail) + "; " + left
+            return ok, detail
+
+        return run
+
+    return wrap
+
+
 def _clone_for_scope(source, dest):
     """Clone this branch. Create a temporary main only when the source has none."""
     source = Path(source)
@@ -2816,7 +2854,7 @@ def _clone_for_scope(source, dest):
     created = _temporary_main(source)
     try:
         return subprocess.run(
-            ["git", "clone", "--branch", branch, str(source), str(dest)],
+            ["git", "clone", "--no-hardlinks", "--branch", branch, str(source), str(dest)],
             capture_output=True,
             text=True,
         )
@@ -2873,7 +2911,8 @@ def _commit_file(repo, path, message):
     )
 
 
-def check_s13_fresh():
+@_with_scope_folder("part6-s13-")
+def check_s13_fresh(parent):
     ok, detail = check_scope()
     if not ok or "refs/" not in detail:
         return False, detail
@@ -2881,7 +2920,6 @@ def check_s13_fresh():
     branch = _branch_name(source)
     if not branch:
         return False, _no_history(source)
-    parent = Path(tempfile.mkdtemp(prefix="part6-s13-"))
     dest = parent / "clone"
     cloned = _clone_for_scope(source, dest)
     if cloned.returncode != 0:
@@ -2916,12 +2954,12 @@ def check_s13_fresh():
     return True, branch + " " + heads + "; " + detail + "; clone " + fresh_detail + "; after main " + still_detail
 
 
-def check_s14():
+@_with_scope_folder("part6-s14-")
+def check_s14(parent):
     source = ROOT.parents[1]
     branch = _branch_name(source)
     if not branch:
         return False, _no_history(source)
-    parent = Path(tempfile.mkdtemp(prefix="part6-s14-"))
     shallow = parent / "shallow"
     cloned = _clone_shallow(source, shallow, branch)
     if cloned.returncode != 0:
@@ -3115,6 +3153,7 @@ def check_w1(local_requests):
         shown = []
         armed.show_plain = lambda text, box=shown: box.append(text)
         armed.show_markdown = lambda text, box=shown: box.append(text)
+        armed.show_labeled = _label_box(shown)
         blobs = {}
         _send_yes(armed, 3)
         for label in ("one passage", "whole library"):
@@ -3153,6 +3192,8 @@ def check_w2():
     real_plain = checks.show_plain
     checks.show_markdown = lambda text, box=shown: box.append(text)
     checks.show_plain = lambda text, box=shown: box.append(text)
+    real_labeled = checks.show_labeled
+    checks.show_labeled = _label_box(shown)
     try:
         checks.checkpoint(2, "A small library.")
         none = "\n".join(shown)
@@ -3174,6 +3215,7 @@ def check_w2():
     finally:
         checks.show_markdown = real_md
         checks.show_plain = real_plain
+        checks.show_labeled = real_labeled
     ok = (
         checks._STOP2_OPEN in none
         and checks._STOP2_SENT not in none
@@ -3190,6 +3232,531 @@ def _reader_sentence(line):
     return line[start:].strip() if start >= 0 else ""
 
 
+# Phase 3, rag-v1.4. The comparison goes through a hand-written cell map, because two cells are new.
+RELEASE_COMMIT = "bde97388431e6d668a229e83c3080291ea2dec6a"  # rag-v1.3
+PHASE3_ROUTE = 18  # zero-based position of the route cell, the same in both notebooks
+PHASE3_IDS = ("a94e07d1", "c3f86b52")
+PHASE3_REPLAY = (
+    "# Recorded answers. No key needed. Using your own key? Skip this cell.\n"
+    "show_recorded_run()"
+)
+PHASE3_PAIRS = tuple((at, at) for at in range(0, PHASE3_ROUTE + 1)) + tuple(
+    (at, at + 2) for at in range(PHASE3_ROUTE + 1, 33)
+)
+PHASE3_GO_BACK = "go back to Recorded answers at the start of Part 2"
+TO_END = None
+# The approved changes. Zero-based position in rag-v1.3: (first words, last words, approved text).
+# Empty last words: only the first words are replaced. TO_END: everything to the end of the cell.
+PHASE3_EDITS = {
+    0: (
+        ("Updated December 27, 2026 · Release [rag-v1.3](https://github.com/aiinpracticehub/try-it-yourself/tree/rag-v1.3/rag/part6)", "", "Updated December 29, 2026 · Release [rag-v1.4](https://github.com/aiinpracticehub/try-it-yourself/tree/rag-v1.4/rag/part6)"),
+        ("**How to run a cell:**", "nothing you did is lost.", "**How to run a cell:** Click it and press **Shift+Enter**. Follow the steps in order. When you see a choice between recorded and live answers, follow just one route."),
+    ),
+    1: (
+        ("**Look for.** \"Project ready\".", "", "**Look for.** **Project ready** in the output below the cell. It means the project files are available."),
+    ),
+    2: (
+        ("RELEASE = \"rag-v1.3\"", "", "RELEASE = \"rag-v1.4\""),
+    ),
+    3: (
+        ("**Look for.**", TO_END, "**Look for.** **Ready** in the output below the cell. It means setup can continue. After **Ready**, skip Step 0.3 and go to Part 1.\n\nIf Colab asks you to restart, nothing went wrong. Follow Step 0.3. If the cell stops with another message, do what the message says, then run the step it names."),
+    ),
+    5: (
+        ("Colab already had an older numpy", TO_END, "**Nothing went wrong.** Colab already loaded a different version of NumPy, the library this exercise uses for calculations. A restart lets Colab use the version the exercise needs.\n\n1. Save any work you want to keep.\n2. Choose **Runtime → Restart session**.\n3. When Colab reconnects, run **Step 0.1: Get the project** again.\n4. Run **Step 0.2: Install the four packages** again.\n5. Look for **Ready**.\n\nIf Colab asks you to restart again, stop and keep the message."),
+    ),
+    16: (
+        ("### Stop point 1", "", "### 🎯 Stop point 1"),
+        ("Type your sentence between", "\n\n</div>", "Type one sentence between the quotes in the next cell, then run that cell. This is a self-check, and it is not graded. You'll see your answer above an example answer. Compare the idea, not the wording.\n\nPausing here? Run the cell first. The message under it says what to repeat when you come back.\n\n</div>"),
+    ),
+    17: (
+        ("not_needed = \"\"", "", "not_needed = \"\"   # one sentence, in your own words"),
+    ),
+    18: (
+        ("**Choose how to see the answers.**", TO_END, "**Three words you'll see**\n- **Recorded:** An answer saved from an earlier run. Reading it uses no API key and sends no request.\n- **Key ready:** The notebook found your key. The provider has not yet confirmed that it works.\n- **Live:** An answer received from a request you approved. **Shown again** means the notebook is displaying an earlier answer without sending another request.\n\nAnswers appear as plain text, so you may see symbols such as `**` in them.\n\nRun one cell at a time here. **Run all** can show saved answers before you predict.\n\n**Choose one route**\n- **No API key:** follow **Recorded answers** below.\n- **Your own API key:** skip the next code cell, because it shows the saved answers. Go to Step 2.1. Each cell that calls `ask` asks for your yes before it sends one request to the provider you choose, unless the notebook already has an answer to that prompt.\n\n### Recorded answers\n\nThe author sent these two prompts to a real model on December 20, 2026, and the notebook keeps the answers.\n\n**Predict first.** Will the two answers differ? How many times as much input do you expect the longer prompt to use?\n\n**No API key?** Decide on your predictions, then run the recorded answers cell. Your next steps appear under the answers."),
+    ),
+    20: (
+        ("**Predict.**", "", "✍️ **Predict.**"),
+    ),
+    23: (
+        ("**Predict.**", "", "✍️ **Predict.**"),
+    ),
+    24: (
+        ("prediction_long = \"\"", "", "prediction_long = \"\"   # your guess: how many times as much input?"),
+    ),
+    26: (
+        ("It never mixes the two kinds.\n", "", "It never mixes the two kinds.\n\nIn the author's run on December 20, 2026, the provider counted 250 input tokens for the one-passage prompt and 3,556 for the whole library. Those counts belong to that run. Recorded answers do not add live counts to your session, so without your own pair of live answers this step uses the estimates.\n"),
+    ),
+    29: (
+        ("### Stop point 2", "", "### 🎯 Stop point 2"),
+        ("\n\n</div>", "", "\n\nType one sentence between the quotes in the next cell, then run that cell. This is a self-check, and it is not graded. You'll see your answer above an example answer. Compare the idea, not the wording.\n\n</div>"),
+    ),
+    30: (
+        ("when_long_context = \"\"", "", "when_long_context = \"\"   # one sentence: one situation"),
+    ),
+}
+PHASE3_KEY_EDITS = (
+    ("If you use Run all, the notebook waits at each question.", "", "If you use Run all, the notebook waits at each question. Your yes to the key does not approve a request. Each request needs its own yes.\n\nThe first cell that can send a request is the **second code cell** in Step 2.2."),
+    ("4. Turn on **Notebook access** for it.", "", "4. Turn on **Notebook access** for it.\n\nPaste your API key into the **Value** field in Colab Secrets. Turn on **Notebook access** for this notebook. When the next cell asks for permission, type `yes`. You won't be asked to type your API key into the notebook."),
+    ("In the author's run the two prompts were", " With OpenAI, GPT-6", "As an example, take the longer prompt from the author's run on December 20, 2026. At these Gemini rates, four requests of that size cost under half a cent for input tokens on the paid tier. Billed output tokens are extra and were not measured. Your cost can be different. With OpenAI, GPT-6"),
+    ("**Last checked live:**", "\n", "**Last live check:** December 20, 2026, with Gemini, `gemini-3.5-flash-lite`, during an earlier local author test.\n"),
+    ("**No key?**", TO_END, "**No key?** Go back to **Recorded answers** at the start of Part 2."),
+)
+
+
+def _cell_source(cell):
+    source = cell["source"]
+    return "".join(source) if isinstance(source, list) else source
+
+
+def edited_text(text, edits):
+    """Apply each approved block once. A block that is missing or repeated is a problem."""
+    for number, (before, after) in enumerate(edits, start=1):
+        found = text.count(before)
+        if not before or before == after:
+            return "", "edit " + str(number) + " changes nothing"
+        if found != 1:
+            return "", "edit " + str(number) + " block found " + str(found) + " times"
+        text = text.replace(before, after, 1)
+    return text, ""
+
+
+def map_problem(pairs, inserted, old_count, new_count):
+    """Every old cell once, every new cell once, in order."""
+    olds = [old for old, _new in pairs]
+    news = [new for _old, new in pairs]
+    if olds != list(range(old_count)):
+        return "map does not cover the old cells once, in order"
+    if news != sorted(set(news)):
+        return "map does not keep the order of the new cells"
+    if set(news) & set(inserted):
+        return "a new cell is both mapped and inserted"
+    if sorted(news + list(inserted)) != list(range(new_count)):
+        return "map does not cover the new cells once"
+    return ""
+
+
+def release_problem(old, new, pairs, inserted, edits, old_count, new_count):
+    """The last release against this notebook. Everything not approved must be identical.
+
+    pairs     ((old position, new position), ...) for every old cell
+    inserted  {new position: (cell type, id, exact text)}
+    edits     {old position: ((approved old block, approved new block), ...)}
+    """
+    if len(old["cells"]) != old_count:
+        return "old notebook has " + str(len(old["cells"])) + " cells"
+    if len(new["cells"]) != new_count:
+        return "this notebook has " + str(len(new["cells"])) + " cells"
+    problem = map_problem(pairs, inserted, old_count, new_count)
+    if problem:
+        return problem
+    if not set(edits) <= set(range(old_count)):
+        return "an edit names no old cell"
+    for field in ("metadata", "nbformat", "nbformat_minor"):
+        if old[field] != new[field]:
+            return "notebook " + field + " changed"
+    ids = [cell.get("id") for cell in new["cells"]]
+    if None in ids or len(set(ids)) != len(ids):
+        return "cell ids are not unique"
+    old_ids = {cell.get("id") for cell in old["cells"]}
+    for before_at, after_at in pairs:
+        before, after = old["cells"][before_at], new["cells"][after_at]
+        where = " " + str(before_at) + " -> " + str(after_at)
+        if before["cell_type"] != after["cell_type"]:
+            return "type changed" + where
+        if before.get("id") != after.get("id"):
+            return "id changed" + where
+        if before["metadata"] != after["metadata"]:
+            return "metadata changed" + where
+        wanted, problem = edited_text(_cell_source(before), edits.get(before_at, ()))
+        if problem:
+            return problem + where
+        if _cell_source(after) != wanted:
+            return ("approved edit differs" if before_at in edits else "unapproved change") + where
+    for at, (kind, cell_id, text) in sorted(inserted.items()):
+        cell = new["cells"][at]
+        if cell["cell_type"] != kind or cell.get("id") != cell_id or cell["metadata"] != {}:
+            return "inserted cell " + str(at) + " type, id or metadata"
+        if cell_id in old_ids:
+            return "inserted cell " + str(at) + " reuses an old id"
+        if _cell_source(cell) != text:
+            return "inserted cell " + str(at) + " text"
+    return ""
+
+
+def changed_labels(old, new, pairs):
+    """One-based labels of the OLD cells whose type or text differs from the mapped cell."""
+    changed = []
+    for before_at, after_at in pairs:
+        before, after = old["cells"][before_at], new["cells"][after_at]
+        if before["cell_type"] != after["cell_type"] or _cell_source(before) != _cell_source(after):
+            changed.append(before_at + 1)
+    return changed
+
+
+def _phase3_blocks(text, rows):
+    """Turn (first words, last words, approved text) into the exact released block and its replacement."""
+    blocks = []
+    for first, last, approved in rows:
+        if text.count(first) != 1:
+            return (), "released text found " + str(text.count(first)) + " times: " + first[:40]
+        start = text.index(first)
+        if last is TO_END:
+            end = len(text)
+        elif last:
+            end = text.index(last, start) + len(last)
+        else:
+            end = start + len(first)
+        blocks.append((text[start:end], approved))
+    return tuple(blocks), ""
+
+
+def _committed_notebook(commit):
+    shown = subprocess.run(
+        ["git", "show", commit + ":rag/part6/part6_guided.ipynb"], cwd=ROOT.parents[1], capture_output=True
+    )
+    if shown.returncode != 0:
+        raise RuntimeError("notebook missing at " + commit)
+    return json.loads(shown.stdout.decode("utf-8"))
+
+
+def _phase3_expected(release):
+    """The approved edits and the two new cells, from the released text."""
+    edits = {}
+    for at, rows in PHASE3_EDITS.items():
+        edits[at], problem = _phase3_blocks(_cell_source(release["cells"][at]), rows)
+        if problem:
+            raise RuntimeError(problem)
+    line = re.search(r'^HELPERS = "[0-9a-f]{40}"$', _cell_source(release["cells"][2]), re.M).group(0)
+    edits[2] += ((line, 'HELPERS = "' + helpers_tree() + '"'),)
+    route = _cell_source(release["cells"][PHASE3_ROUTE])
+    key = route[route.index("### Step 2.1: Add your key (live answers only)"):]
+    blocks, problem = _phase3_blocks(key.rstrip("\n"), PHASE3_KEY_EDITS)
+    text, again = edited_text(key.rstrip("\n"), blocks)
+    if problem or again:
+        raise RuntimeError(problem or again)
+    text += key[len(key.rstrip("\n")):]
+    inserted = {
+        PHASE3_ROUTE + 1: ("code", PHASE3_IDS[0], PHASE3_REPLAY),
+        PHASE3_ROUTE + 2: ("markdown", PHASE3_IDS[1], text),
+    }
+    return edits, inserted
+
+
+def phase3_problem(release, current):
+    edits, inserted = _phase3_expected(release)
+    return release_problem(release, current, PHASE3_PAIRS, inserted, edits, 33, 35)
+
+
+def placeholder_problem(reader_cells):
+    """The reader copy may leave exactly one value for the build to fill in."""
+    found = sum(source.count("__HELPERS__") for _kind, source in reader_cells)
+    if found != 1 or 'HELPERS = "__HELPERS__"\n' not in reader_cells[2][1]:
+        return "placeholders " + str(found)
+    return ""
+
+
+def check_phase3_controls(reader_cells):
+    """The comparison must notice each planted change."""
+    release = _committed_notebook(RELEASE_COMMIT)
+    current = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    problem = phase3_problem(release, current) or placeholder_problem(reader_cells)
+    if problem:
+        return False, problem
+
+    def swap(cells, one, two):
+        cells[one], cells[two] = cells[two], cells[one]
+
+    def text(cells, at, value):
+        cells[at]["source"] = _cell_source(cells[at]) + value
+
+    r = PHASE3_ROUTE
+    planted = {
+        "unapproved text": lambda cells: text(cells, 7, " "),
+        "extra text in an edited cell": lambda cells: text(cells, 1, " "),
+        "extra text in the key cell": lambda cells: text(cells, r + 2, " "),
+        "changed replay cell": lambda cells: text(cells, r + 1, "\n"),
+        "cell type": lambda cells: cells[7].update(cell_type="markdown" if cells[7]["cell_type"] == "code" else "code"),
+        "cell id": lambda cells: cells[7].update(id="00000000"),
+        "repeated id": lambda cells: cells[r + 1].update(id=cells[7]["id"]),
+        "metadata": lambda cells: cells[7]["metadata"].update(tags=["x"]),
+        "order": lambda cells: swap(cells, 8, 9),
+        "new cells swapped": lambda cells: swap(cells, r + 1, r + 2),
+        "a missing cell": lambda cells: cells.pop(7),
+        "an extra cell": lambda cells: cells.append(json.loads(json.dumps(cells[-1]))),
+    }
+    missed = []
+    for name, plant in planted.items():
+        copy = json.loads(json.dumps(current))
+        plant(copy["cells"])
+        if not phase3_problem(release, copy):
+            missed.append(name)
+    second = [(kind, source + ("\n__HELPERS__" if at == 9 else "")) for at, (kind, source) in enumerate(reader_cells)]
+    if not placeholder_problem(second):
+        missed.append("a second placeholder")
+    short = PHASE3_PAIRS[:-1]
+    twice = PHASE3_PAIRS[:-1] + ((31, 34),)
+    if not map_problem(short, (r + 1, r + 2), 33, 35) or not map_problem(twice, (r + 1, r + 2), 33, 35):
+        missed.append("an incomplete map")
+    return not missed, "missed " + ", ".join(missed) if missed else str(len(planted) + 3) + " planted changes noticed"
+
+
+def _label_text(label, body, note=""):
+    return label + (" " + note if note else "") + "\n\n" + str(body)
+
+
+def _label_box(box):
+    """Stand in for show_labeled and keep its plain text."""
+    return lambda label, body, note="": box.append(_label_text(label, body, note))
+
+
+def _phase3_connected(live, url):
+    live.route_for_tests(url, FAKE_KEY, ["yes"])
+    live.connect_model("gemini")
+
+
+@contextlib.contextmanager
+def _phase3_no_input(live, asked):
+    """Every way to reach a key or a question records itself and stops the test."""
+    import builtins
+    import getpass
+
+    def refuse(*args, **kwargs):
+        asked.append("asked")
+        raise RuntimeError("the replay asked for something")
+
+    saved = [(getpass, "getpass", getpass.getpass), (builtins, "input", builtins.input)]
+    for name in ("_colab_secret", "_local_secret", "_send", "connect_model"):
+        if hasattr(live, name):
+            saved.append((live, name, getattr(live, name)))
+    try:
+        for owner, name, _real in saved:
+            setattr(owner, name, refuse)
+        yield
+    finally:
+        for owner, name, real in saved:
+            setattr(owner, name, real)
+
+
+def check_phase3_replay():
+    """Fresh, connected, and after an answer: one viewed event and nothing else."""
+    from fake_provider import StandIn
+    import guided.live as live
+    import guided.setup as setup
+
+    wrong = []
+    real = (live.show_plain, live.show_markdown, live.show_labeled)
+    for case in ("no connection", "connected", "after an answer"):
+        stand = StandIn(["ok"] * 2).start()
+        session = tempfile.mkdtemp(prefix="part6-replay-")
+        os.environ["PART6_GUIDED_SESSION_DIR"] = session
+        shown = []
+        live.show_plain = live.show_markdown = shown.append
+        live.show_labeled = _label_box(shown)
+        try:
+            setup.reset_kernel_for_tests()
+            setup.mark_for_tests(fetched=True, ready=True)
+            project_on_path()
+            live.clear_test_route()
+            live.end_connection()
+            if case != "no connection":
+                _phase3_connected(live, stand.url)
+            if case == "after an answer":
+                live.route_for_tests(stand.url, FAKE_KEY, ["yes"])
+                live.ask("one passage", _messages("an earlier prompt"), "because", _timeout=5)
+            path = Path(session) / REQUEST_NAME
+            record_before = path.read_bytes() if path.exists() else None
+            state = (live._PROVIDER, live._KEY, len(stand.requests))
+            events = read_log(session)
+            shown.clear()
+            asked = []
+            with _phase3_no_input(live, asked):
+                live.show_recorded_run()
+            after = read_log(session)
+            new = [event.get("event") for event in after[len(events):]]
+            record_after = path.read_bytes() if path.exists() else None
+            sent = 1 if case == "after an answer" else 0
+            if (
+                after[: len(events)] != events
+                or new != ["recorded_run_viewed"]
+                or asked
+                or (live._PROVIDER, live._KEY, len(stand.requests)) != state
+                or state[2] != sent
+                or (case == "after an answer") != (record_before is not None and b'"ok"' in record_before)
+                or record_after != record_before
+                or len(shown) != 2 + 1
+                or not shown[-1].startswith("These answers were saved earlier. Reading them sent no request and used no attempt.")
+            ):
+                wrong.append(case + " events " + str(new) + " asked " + str(asked))
+        finally:
+            live.show_plain, live.show_markdown, live.show_labeled = real
+            live.clear_test_route()
+            live.end_connection()
+            stand.close()
+    return not wrong, "; ".join(wrong) or "three states, one event each, record unchanged"
+
+
+def check_phase3_words():
+    """Redirects, the key line and the summary's key answer."""
+    import ast
+
+    import guided.checks as checks
+    import guided.live as live
+    import guided.setup as setup
+    from guided.setup import GuidedStop
+
+    strings = []
+    for name in ("live.py", "checks.py"):
+        for node in ast.walk(ast.parse((ROOT / "guided" / name).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                strings.append(node.value)
+    pointing = [text for text in strings if PHASE3_GO_BACK in text]
+    old = [text for text in strings if "show_recorded_run()" in text]
+    if len(pointing) != 11 or old:
+        return False, "redirects " + str(len(pointing)) + " old " + str(len(old))
+    session = tempfile.mkdtemp(prefix="part6-words-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    setup.reset_kernel_for_tests()
+    setup.mark_for_tests(fetched=True, ready=True)
+    project_on_path()
+    shown = []
+    real = live.show_plain
+    live.show_plain = shown.append
+    canceled = ""
+    try:
+        live.clear_test_route()
+        live.end_connection()
+        live.route_for_tests("http://127.0.0.1:9/v1", FAKE_KEY, [""])
+        try:
+            live.connect_model("gemini")
+        except GuidedStop as exc:
+            canceled = str(exc)
+        none = [text for text in shown if "Key ready for" in text]
+        shown.clear()
+        _phase3_connected(live, "http://127.0.0.1:9/v1")
+        ready = [text for text in shown if text.startswith("Key ready for")]
+        model = live._MODEL if hasattr(live, "_MODEL") else (ready or ["model . "])[0].split("model ")[1].split(". ")[0]
+    finally:
+        live.show_plain = real
+        live.clear_test_route()
+        live.end_connection()
+    wanted = (
+        "Key ready for Gemini, model " + model + ". This step sent no request. 4 of 4 attempts remain. "
+        "The notebook will ask for your permission before each request."
+    )
+
+    def connect(provider, result="ok"):
+        return {"event": "connect", "provider": provider, "result": result}
+
+    found = (
+        checks._key_found([]),
+        checks._key_found([connect("gemini", "failed")]),
+        checks._key_found([connect("ollama")]),
+        checks._key_found([connect("ollama"), connect("openai")]),
+    )
+    ok = (
+        ready == [wanted]
+        and not none
+        and PHASE3_GO_BACK in canceled
+        and found == ("no", "no", "Not applicable", "yes")
+    )
+    return ok, "11 redirects, key line and key answer" if ok else str((ready, none, canceled, found))
+
+
+def _phase3_run(cells):
+    """Run Part 0, then the named zero-based cells, in one kernel. Return their outputs and the request count."""
+    from fake_provider import StandIn
+
+    stand = StandIn(["ok"] * 2).start()
+    session = tempfile.mkdtemp(prefix="part6-route-")
+    try:
+        notebook = prepare(session, "local", test_url=stand.url)
+        execute_indexes(notebook, [0] + [at + 1 for at in list(range(0, 6)) + list(cells)], session)
+        return {at: output_text(notebook.cells[at + 1]) for at in cells}, len(stand.requests), read_log(session)
+    finally:
+        stand.close()
+
+
+def check_phase3_routes():
+    """After setup alone the recorded answers show and Step 2.4 stops kindly. After Part 1 the no-key route ends."""
+    replay, step, stop2, last = PHASE3_ROUTE + 1, 29, 32, 34
+    out, sent, events = _phase3_run([replay, step])
+    names = [event.get("event") for event in events]
+    first = (
+        out[replay].count("Recorded gemini") == 2
+        and "These answers were saved earlier." in out[replay]
+        and names.count("recorded_run_viewed") == 1
+        and "Part 1 has not run in this session" in out[step]
+        and STOP_LINE["next"] in out[step]
+        and "NameError" not in out[step]
+        and "Traceback" not in out[step]
+    )
+    route = list(range(6, PHASE3_ROUTE)) + [replay] + [29, 30] + [stop2, last]
+    done, later, events = _phase3_run(route)
+    blob = "\n".join(done.values())
+    names = [event.get("event") for event in events]
+    second = (
+        "Error" not in blob
+        and "Problem:" not in blob
+        and "Your turn:" not in blob
+        and "Key ready for" not in blob
+        and "connect" not in names
+        and "Recorded answers viewed: yes" in done[last]
+        and "API key found during this session: no" in done[last]
+        and "Attempts used: 0 of 4" in done[last]
+        and "**Not reached** beside a time means" in done[last]
+        and PHASE3_GO_BACK in done[stop2]
+        and "**Compare the two.**" in done[stop2]
+    )
+    ok = first and second and sent == 0 and later == 0
+    return ok, "both routes, no request" if ok else str((first, second, sent, later)) + blob[-900:]
+
+
+def check_phase3_literal():
+    """Active-looking text in an answer or a sentence is shown as typed characters, with ended keys masked."""
+    hostile = "<script>alert(1)</script><img src=x onerror=alert(2)> [a](javascript:alert(3)) **b** $x$ & ``` end "
+    session = tempfile.mkdtemp(prefix="part6-literal-")
+    os.environ["PART6_GUIDED_SESSION_DIR"] = session
+    notebook = load_nb()
+    notebook.cells = [
+        new_code(
+            "import os, sys\n"
+            "os.environ['PART6_GUIDED_SESSION_DIR'] = %r\n"
+            "sys.path.insert(0, %r)\n"
+            "sys.path.insert(0, %r)\n"
+            "import guided.live as live, guided.setup as setup, guided.checks as checks\n"
+            "setup.mark_for_tests(fetched=True, ready=True)\n"
+            "live.route_for_tests('http://127.0.0.1:9/v1', %r, ['yes'])\n"
+            "live.connect_model('gemini')\n"
+            "live.end_connection()\n"
+            % (session, str(ROOT), str(ROOT / ".source" / "rag-in-practice-samples" / "part5"), FAKE_KEY)
+        ),
+        new_code(
+            "live._show_answer({'kind': 'live', 'provider': 'gemini', 'model': 'm', 'label': 'x', 'text': %r,"
+            " 'time': '2026-12-17T12:00:00'}, True)\n" % (hostile + FAKE_KEY)
+        ),
+        new_code("checks.checkpoint(1, %r)\n" % (hostile + FAKE_KEY)),
+    ]
+    execute_indexes(notebook, [0, 1, 2], session)
+    wrong = []
+    for at, label in ((1, "Live"), (2, "Your answer")):
+        outputs = notebook.cells[at].get("outputs", [])
+        blocks = [item["data"] for item in outputs if hostile.strip()[:8] in json.dumps(item.get("data", {}).get("text/plain", ""))]
+        everything = json.dumps(outputs)
+        if (
+            len(blocks) != 1
+            or set(blocks[0]) != {"text/html", "text/plain"}
+            or not blocks[0]["text/plain"].startswith(label)
+            or hostile + "[redacted]" not in blocks[0]["text/plain"]
+            or "<script" in blocks[0]["text/html"]
+            or "<img" in blocks[0]["text/html"]
+            or "<a " in blocks[0]["text/html"]
+            or "&lt;script&gt;" not in blocks[0]["text/html"]
+            or FAKE_KEY in everything
+        ):
+            wrong.append(label + " " + everything[:600])
+    return not wrong, "; ".join(wrong) or "one literal block each, ended key masked"
+
+
 def check_n1(reader_path, reader_cells):
     import guided.checks as checks
     import guided.live as live
@@ -3198,6 +3765,7 @@ def check_n1(reader_path, reader_cells):
     if digest != READER_V4_SHA:
         return False, "reader hash " + digest
     notebook = load_nb()
+    raw_cells = reader_cells
     reader_cells = filled_reader_cells(reader_cells)
     if len(notebook.cells) != len(reader_cells):
         return False, "cells " + str(len(notebook.cells))
@@ -3217,6 +3785,8 @@ def check_n1(reader_path, reader_cells):
         return False, "parent notebook missing"
     import nbformat
 
+    release = _committed_notebook(RELEASE_COMMIT)
+    release_nb = nbformat.reads(json.dumps(release), as_version=4)
     old = nbformat.reads(previous.stdout, as_version=4)
     published = subprocess.run(
         ["git", "show", PUBLISHED_COMMIT + ":rag/part6/part6_guided.ipynb"],
@@ -3227,7 +3797,7 @@ def check_n1(reader_path, reader_cells):
     if published.returncode != 0:
         return False, "published notebook missing"
     published_nb = nbformat.reads(published.stdout, as_version=4)
-    if len(old.cells) != len(notebook.cells) or len(published_nb.cells) != len(notebook.cells):
+    if len(old.cells) != len(release_nb.cells) or len(published_nb.cells) != len(release_nb.cells):
         return False, "parent cell count"
     published_changed = []
     for index, (before, after) in enumerate(zip(old.cells, published_nb.cells), start=1):
@@ -3237,7 +3807,7 @@ def check_n1(reader_path, reader_cells):
         return False, "published changed cells " + str(published_changed)
     changed = []
     published_to_current = []
-    for index, (before, after) in enumerate(zip(old.cells, notebook.cells), start=1):
+    for index, (before, after) in enumerate(zip(old.cells, release_nb.cells), start=1):
         if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
             changed.append(index)
         if before.get("id") != after.get("id"):
@@ -3259,13 +3829,26 @@ def check_n1(reader_path, reader_cells):
         return False, "base notebook missing"
     base_nb = nbformat.reads(base.stdout, as_version=4)
     base_changed = []
-    for index, (before, after) in enumerate(zip(base_nb.cells, notebook.cells), start=1):
+    for index, (before, after) in enumerate(zip(base_nb.cells, release_nb.cells), start=1):
         if before.cell_type != after.cell_type or cell_text(before) != cell_text(after):
             base_changed.append(index)
     if base_changed != BASE_TO_CURRENT:
         return False, "base to current " + str(base_changed)
     if old.metadata != notebook.metadata:
         return False, "metadata changed"
+    current = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    problem = phase3_problem(release, current) or placeholder_problem(raw_cells)
+    if problem:
+        return False, problem
+    for name, commit, wanted_labels in (
+        ("parent", PARENT_COMMIT, PARENT_TO_PHASE3),
+        ("published", PUBLISHED_COMMIT, PUBLISHED_TO_PHASE3),
+        ("base", BASE_COMMIT, BASE_TO_PHASE3),
+    ):
+        before = _committed_notebook(commit)
+        found = changed_labels(before, current, PHASE3_PAIRS)
+        if len(before["cells"]) != 33 or found != wanted_labels:
+            return False, "direct from " + name + " " + str(found)
     reader = Path(reader_path).read_text(encoding="utf-8")
     wanted = {}
     for line in reader.splitlines():
@@ -3300,7 +3883,7 @@ def release_cell3_source():
 
 
 def make_release_repo(root):
-    """A temporary repository of HEAD, tagged rag-v1.3, plus two later commits."""
+    """A temporary repository of HEAD, tagged rag-v1.4, plus two later commits."""
     src = os.path.join(root, "src")
     head = release_git("git", "-C", str(REPO), "rev-parse", "HEAD")
     os.makedirs(src)
@@ -3421,7 +4004,7 @@ def run_release_cell(
         if probe is not None:
             probe.append(
                 any(
-                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.3/rag/part6")
+                    path.replace("\\", "/").endswith("try-it-yourself-rag-v1.4/rag/part6")
                     for path in sys.path
                 )
             )
@@ -3461,7 +4044,7 @@ def release_snapshot(path):
 
 
 def release_home(content):
-    return os.path.join(content, "try-it-yourself-rag-v1.3")
+    return os.path.join(content, "try-it-yourself-rag-v1.4")
 
 
 def run_release_case(name, expect_outcome, expect_kind, fn):
@@ -4004,9 +4587,12 @@ def check_rc3():
     live._KEY = ""
     shown_md = []
     shown_plain = []
+    shown_labeled = []
+    real_labeled = live.show_labeled
     real_md = live.show_markdown
     real_plain = live.show_plain
     live.show_markdown = lambda text, box=shown_md: box.append(text)
+    live.show_labeled = _label_box(shown_labeled)
     live.show_plain = lambda text, box=shown_plain: box.append(text)
     try:
         live.show_recorded_run()
@@ -4014,7 +4600,7 @@ def check_rc3():
         expected = []
         for item in data["answers"]:
             expected.append(
-                "**Recorded** gemini, gemini-3.5-flash-lite, December 20, 2026. "
+                "Recorded gemini, gemini-3.5-flash-lite, December 20, 2026. "
                 + item["label"]
                 + ".\n\n"
                 + item["text"]
@@ -4029,16 +4615,23 @@ def check_rc3():
         events = [event for event in read_log(session) if event.get("event") == "recorded_run_viewed"]
         summary_text = "\n".join(summary)
         ok = (
-            shown_md == expected
-            and shown_plain == ["These answers were recorded earlier. Showing them sent no request to a model."]
+            shown_labeled == expected
+            and not shown_md
+            and shown_plain
+            == [
+                "These answers were saved earlier. Reading them sent no request and used no attempt. "
+                "If you haven't completed Part 1 in this session, run it first. Then run both code cells "
+                "in Step 2.4. Complete Stop point 2 and run the final cell."
+            ]
             and len(events) == 1
             and len(stand.requests) == 0
             and "You viewed recorded answers. No model call was made in this session." in summary_text
         )
-        return ok, "blocks %s events %s requests %s" % (len(shown_md), len(events), len(stand.requests))
+        return ok, "blocks %s events %s requests %s" % (len(shown_labeled), len(events), len(stand.requests))
     finally:
         live.show_markdown = real_md
         live.show_plain = real_plain
+        live.show_labeled = real_labeled
         stand.close()
 
 
@@ -4761,7 +5354,7 @@ def fix_interrupted_send():
     cases = (
         ("interrupted send", "_send", KeyboardInterrupt, "unknown"),
         ("saving the answer", "write_requests", OSError, "unknown"),
-        ("showing the answer", "show_markdown", OSError, "ok"),
+        ("showing the answer", "show_labeled", OSError, "ok"),
     )
     stand = _Listener()
     try:
@@ -5057,7 +5650,7 @@ def fix_connect_failure():
             return real_log(event, **fields)
 
         def show(text):
-            if str(text).startswith("Key found"):
+            if str(text).startswith("Key ready for"):
                 raise KeyboardInterrupt()
             real_show(text)
 
