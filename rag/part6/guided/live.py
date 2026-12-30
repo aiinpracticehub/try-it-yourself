@@ -11,24 +11,33 @@ from datetime import datetime
 from pathlib import Path
 
 from guided.setup import (
+    CHECKED,
+    EMPTY_SAVED,
+    REFUSED_SAVED,
+    WITHHELD_ADVICE,
     GuidedStop,
+    HistoryStop,
     _STOP_LINE,
     _in_notebook,
+    _records_place,
+    _show_withheld,
     current_session_id,
     in_colab,
     log_event,
+    note_key_used,
     read_events,
     read_requests,
     redact_spans,
     require_ready,
-    settle_unknown,
     show_block,
     show_labeled,
     show_markdown,
     show_plain,
     stop,
+    usable_text,
     write_requests,
 )
+from guided.setup import _settle_quietly as settle_unknown
 
 PILOT_PROVIDER = "gemini"
 ATTEMPTS = 4
@@ -50,7 +59,7 @@ _CANCELED_REQUEST = (
 )
 _NO_ATTEMPTS_CONNECT = (
     "You have used all your attempts, so this step did not ask for a key. "
-    "Answers you already have can still be shown: run their steps. "
+    "%s"
     "The recorded answers need no key: go back to Recorded answers at the start of Part 2."
 )
 _NO_CONNECTION = (
@@ -328,8 +337,9 @@ def connect_model(provider: str | None = None) -> None:
             "Then run Step 2.1 again.",
         )
     records = settle_unknown()
+    _show_withheld(replies_only=True)
     if len(records) >= ATTEMPTS:
-        stop("next", _NO_ATTEMPTS_CONNECT)
+        stop("next", _NO_ATTEMPTS_CONNECT % _still_shown(records))
     spec = generation.PROVIDERS[chosen]
     model = generation.model_name(chosen)
     title = _provider_title(chosen)
@@ -372,6 +382,7 @@ def connect_model(provider: str | None = None) -> None:
         _remember_mask(key)
         if _current_target() != target:
             stop("next", _NO_CONNECTION)
+        note_key_used(key)
         _KEY = key
         _PROVIDER = chosen
         _CONNECTION = target
@@ -438,6 +449,61 @@ def _colab_secret(name):
 def _local_secret():
     value = _hidden_input("API key: ")
     return str(value or "").strip()
+
+
+# A reply arrived, so advice about the key or the internet could mislead here.
+_UNUSABLE = (
+    "The notebook received a reply, but it had no usable answer text. This used one attempt. "
+    "The connection has ended, and the notebook no longer uses this key. To try again, "
+    "run Step 2.1 again and come back to this step. If it happens again, use the recorded "
+    "answers instead. They need no key: go back to Recorded answers at the start of Part 2."
+)
+
+
+def _still_shown(records):
+    """The sentence about earlier answers. Left out when all of them were withheld."""
+    withheld = any(item.get("error_type") in (EMPTY_SAVED, REFUSED_SAVED) for item in records)
+    if withheld and not any(item["outcome"] == "ok" for item in records):
+        return ""
+    return "Answers you already have can still be shown: run their steps. "
+
+
+def _refused_note(records, retry):
+    """Explain an old saved reply that was refused. Nothing of the reply is shown."""
+    kinds = [item.get("error_type") for item in records]
+    if REFUSED_SAVED in kinds:
+        show_plain(
+            "An earlier session saved a reply for this prompt in a form the notebook can't check. "
+            "The notebook doesn't show it and doesn't count it as an answer. "
+            "The attempt it used stays used.\n\n"
+            "The saved reply is still in this exercise's session records, "
+            + _records_place()
+            + ". This notebook does not delete it. "
+            "A reply like this could contain an API key or part of one. To be safe:\n"
+            + WITHHELD_ADVICE
+            + "\n\n"
+            + retry
+        )
+    elif EMPTY_SAVED in kinds:
+        show_plain(
+            "An earlier session saved a reply for this prompt that had no answer text. "
+            "The notebook doesn't count it as an answer. The attempt it used stays used. " + retry
+        )
+
+
+class UnusableAnswer(Exception):
+    """The provider replied without text to show. It never carries any of the reply."""
+
+
+def _answer_text(response):
+    """The answer text, exactly as sent. Any other reply is refused, never turned into text."""
+    try:
+        content = response.choices[0].message.content
+    except (AttributeError, IndexError, KeyError, TypeError):
+        content = None
+    if usable_text(content):
+        return content
+    raise UnusableAnswer
 
 
 def _classify(exc):
@@ -658,6 +724,9 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
     log_event("prediction", label=str(label), text=str(prediction))
     records = settle_unknown()
     stored = _stored(records, prompt_key)
+    mine = [item for item in records if item.get("prompt") == prompt_key]
+    if stored or not any(item.get("error_type") == REFUSED_SAVED for item in mine):
+        _show_withheld(replies_only=True)  # Otherwise the note for this prompt says it.
     if stored:
         log_event("shown_again", label=str(label), answer_kind=stored.get("kind", ""))
         _show_answer(stored, again=True)
@@ -665,6 +734,12 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
         _attempts_line()
         _what(label, messages)
         return
+    retry = "To ask again, run Step 2.1 and then this cell. Or use the recorded answers at the start of Part 2."
+    if len(records) >= ATTEMPTS:
+        retry = "You have no attempts left, so no new request can be sent. Use the recorded answers at the start of Part 2."
+    elif _connected():
+        retry = "You can ask again now. This cell asks for your yes first. Or use the recorded answers at the start of Part 2."
+    _refused_note(mine, retry)
     if len(records) >= ATTEMPTS:
         if _unknown_for(records, prompt_key):
             stop("next", _INTERRUPTED_CAP)
@@ -747,14 +822,20 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
         finally:
             end_connection()
         left = ATTEMPTS - len(read_requests())
+        unusable = type_name == "UnusableAnswer"
+        lead = "The request did not get an answer: " + phrase + "."
+        if unusable:
+            lead = "The notebook received no usable answer text from this request."
         if left <= 0:
             message = (
-                "The request did not get an answer: "
-                + phrase
-                + ". It used your last attempt, so no new request can be sent. "
-                "The connection has ended. Answers you already have can still be shown: run their steps. "
-                "The recorded answers need no key: go back to Recorded answers at the start of Part 2."
+                lead
+                + " It used your last attempt, so no new request can be sent. "
+                "The connection has ended. "
+                + _still_shown(read_requests())
+                + "The recorded answers need no key: go back to Recorded answers at the start of Part 2."
             )
+        elif unusable:
+            message = _UNUSABLE
         else:
             message = (
                 "The request did not get an answer: "
@@ -766,6 +847,7 @@ def ask(label: str, messages: list, prediction: str, _timeout: float | None = No
         stop("problem", message, detail=_failure_detail(type_name, status))
     record["outcome"] = "ok"
     record["text"] = text
+    record["checked"] = CHECKED
     if type(tokens) is int and tokens > 0:
         record["input_tokens"] = tokens
     stored_records = read_requests()
@@ -830,8 +912,7 @@ def _send(messages, timeout, provider, model):
                 http_client=http_client,
             )
         response = client.chat.completions.create(model=model, messages=messages)
-    text = response.choices[0].message.content or ""
-    return text, _reported_tokens(response)
+    return _answer_text(response), _reported_tokens(response)
 
 
 def _positive_count(record):
@@ -851,7 +932,11 @@ def input_tokens(prompt_rag, prompt_long):
     exist, name the same nonempty provider and model, and both counts are
     positive integers. Sends nothing. Needs no key and no connection.
     """
-    records = settle_unknown()
+    try:
+        records = settle_unknown()
+        _show_withheld(replies_only=True)
+    except HistoryStop:
+        records = []  # The estimates need no saved answer.
     rag = _stored(records, _prompt_key(prompt_rag))
     long = _stored(records, _prompt_key(prompt_long))
     rag_count = _positive_count(rag)

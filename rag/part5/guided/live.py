@@ -10,12 +10,17 @@ from datetime import datetime
 from pathlib import Path
 
 from guided.setup import (
+    EMPTY_SAVED,
+    REFUSED_SAVED,
+    WITHHELD_ADVICE,
     GuidedStop,
     _STOP_LINE,
     _in_notebook,
+    _records_place,
     current_session_id,
     in_colab,
     log_event,
+    note_key_used,
     project_dir,
     read_requests,
     require_ready,
@@ -24,6 +29,7 @@ from guided.setup import (
     show_labeled,
     show_plain,
     stop,
+    usable_text,
     write_requests,
 )
 
@@ -288,6 +294,7 @@ def connect_model(provider=None):
                 "No key was entered. Run this cell again to try once more, or go to Part 4. It needs no key. No model is connected now.",
             )
     try:
+        note_key_used(key)
         _KEY = key
         _PROVIDER = chosen
         _CONNECTION = connection
@@ -406,6 +413,53 @@ def show_message(qid, setting):
     messages = _messages(question, chunks)
     show_labeled("Instruction", messages[0]["content"])
     show_labeled("Message", messages[1]["content"])
+
+
+# A reply arrived, so advice about the key or the internet could mislead here.
+_UNUSABLE = (
+    "The notebook received a reply, but it had no usable answer text. This used one attempt for this step. Answers you already have are kept. "
+    "The connection has ended, and the notebook no longer uses this key. To try again, "
+    "run Step 3.1 again and come back to this step. If it happens again, use the recorded "
+    "answers instead. They need no key: go back to Recorded answers at the start of Part 3."
+)
+
+
+def _refused_note(records, retry):
+    """Explain an old saved reply that was refused. Nothing of the reply is shown."""
+    kinds = [item.get("error_type") for item in records]
+    if REFUSED_SAVED in kinds:
+        show_plain(
+            "An earlier session saved a reply for this prompt in a form the notebook can't check. "
+            "The notebook doesn't show it and doesn't count it as an answer. "
+            "The attempt it used stays used.\n\n"
+            "The saved reply is still in this exercise's session records, "
+            + _records_place()
+            + ". This notebook does not delete it. "
+            "A reply like this could contain an API key or part of one. To be safe:\n"
+            + WITHHELD_ADVICE
+            + "\n\n"
+            + retry
+        )
+    elif EMPTY_SAVED in kinds:
+        show_plain(
+            "An earlier session saved a reply for this prompt that had no answer text. "
+            "The notebook doesn't count it as an answer. The attempt it used stays used. " + retry
+        )
+
+
+class UnusableAnswer(Exception):
+    """The provider replied without text to show. It never carries any of the reply."""
+
+
+def _answer_text(response):
+    """The answer text, exactly as sent. Any other reply is refused, never turned into text."""
+    try:
+        content = response.choices[0].message.content
+    except (AttributeError, IndexError, KeyError, TypeError):
+        content = None
+    if usable_text(content):
+        return content
+    raise UnusableAnswer
 
 
 def _classify(exc):
@@ -575,6 +629,14 @@ def ask_model(qid, setting, expectation, _timeout=None):
     unknown = any(item.get("outcome") == "unknown" for item in step_records)
     if had:
         _show_stored(had)
+    retry = "To ask again, run Step 3.1 and then this cell. Or use the recorded answers at the start of Part 3."
+    if room == 0:
+        retry = "You have no attempts left, so no new request can be sent. Use the recorded answers at the start of Part 3."
+    elif remaining == 0:
+        retry = "You have no attempts left for this step. Use the recorded answers at the start of Part 3."
+    elif _PROVIDER and _connection_matches_route():
+        retry = "You can ask again now. This cell asks for your yes first. Or use the recorded answers at the start of Part 3."
+    _refused_note(step_records, retry)
     if to_send == 0:
         _attempts_line()
         if len(step_records) >= 3:
@@ -669,22 +731,26 @@ def ask_model(qid, setting, expectation, _timeout=None):
                 end_connection()
             _attempts_line()
             left_after = _attempts_left(name)
+            unusable = type_name == "UnusableAnswer"
+            lead = "The request did not get an answer: " + phrase + "."
+            if unusable:
+                lead = "The notebook received no usable answer text from this request."
             if 6 - len(read_requests()) <= 0:
                 stop(
                     "problem",
-                    "The request did not get an answer: "
-                    + phrase
-                    + ". It used your last attempt, so no new request can be sent. The connection has ended. Answers you already have can still be shown: run their steps. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
+                    lead
+                    + " It used your last attempt, so no new request can be sent. The connection has ended. Answers you already have can still be shown: run their steps. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
                     detail=_failure_detail(type_name, status),
                 )
             if left_after <= 0:
                 stop(
                     "problem",
-                    "The request did not get an answer: "
-                    + phrase
-                    + ". It used this step’s last attempt. The connection has ended. Run this cell again to see any answers you have and what to do next. That sends nothing. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
+                    lead
+                    + " It used this step’s last attempt. The connection has ended. Run this cell again to see any answers you have and what to do next. That sends nothing. The recorded answers need no key: go back to Recorded answers at the start of Part 3.",
                     detail=_failure_detail(type_name, status),
                 )
+            if unusable:
+                stop("problem", _UNUSABLE, detail=_failure_detail(type_name, status))
             stop(
                 "problem",
                 "The request did not get an answer: "
@@ -765,7 +831,7 @@ def _send(messages, connection, provider, model, timeout):
     )
     try:
         response = client.chat.completions.create(model=model, messages=messages)
-        return response.choices[0].message.content or ""
+        return _answer_text(response)
     finally:
         http_client.close()
 

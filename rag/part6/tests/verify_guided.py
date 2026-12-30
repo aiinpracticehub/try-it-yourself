@@ -1773,6 +1773,26 @@ def check_q5():
             text = _caught(live, "one passage", _messages("one passage prompt"))
             if stand.requests or CANCELED_REQUEST not in text:
                 ok = False
+        session = tempfile.mkdtemp(prefix="part6-q5old-")
+        live, _setup = _arm(session, stand.url)
+        older = {**_pending(live, "one passage prompt", outcome="ok"), "text": "OLDER_STORED_ANSWER"}
+        _write_json(session, REQUEST_NAME, [older])
+        _script(live, ["no"])
+        shown = []
+        real_labeled, live.show_labeled = live.show_labeled, _label_box(shown)
+        try:
+            shown.append(_caught(live, "one passage", _messages("one passage prompt")))
+        finally:
+            live.show_labeled = real_labeled
+        text = "\n".join(shown)
+        if (
+            stand.requests
+            or CANCELED_REQUEST not in text
+            or "saved a reply for this prompt in a form the notebook can't check" not in text
+            or "OLDER_STORED_ANSWER" in text
+            or read_request_file(session) != [older]
+        ):
+            ok = False
         session = tempfile.mkdtemp(prefix="part6-q5yes-")
         live, _setup = _arm(session, stand.url)
         _write_json(session, REQUEST_NAME, [_pending(live, "one passage prompt")])
@@ -2190,7 +2210,7 @@ def check_s4():
     return closed and old_id and new_id and new_id != old_id and started_clock(summary).startswith(today)
 
 
-def _prepared_summary(events, requests):
+def _prepared_summary(events, requests, current=False):
     import guided.checks as checks
     import guided.setup as setup
 
@@ -2203,7 +2223,11 @@ def _prepared_summary(events, requests):
         event["session"] = sid
     for item in requests:
         item["session"] = sid
-    _write_json(session, LOG_NAME, events)
+    if current:  # The notebook's own writer saves each event, at the present time.
+        for event in events:
+            setup.log_event(event["event"], **{name: event[name] for name in event if name not in ("event", "time", "session")})
+    else:
+        _write_json(session, LOG_NAME, events)
     _write_json(session, REQUEST_NAME, requests)
     shown = []
     real = checks.show_markdown
@@ -2226,18 +2250,7 @@ def check_s5():
         {"event": "stop_point", "number": 2, "sentence": "a small library", "time": _stamp(base)},
     ]
     requests = [
-        {
-            "number": 1,
-            "time": _stamp(base - timedelta(minutes=20)),
-            "kind": "stand-in",
-            "provider": "gemini",
-            "model": "gemini-test",
-            "outcome": "ok",
-            "prompt": "prompt",
-            "label": "one passage",
-            "text": "answer",
-            "input_tokens": 301,
-        }
+        _current_answer(_messages("prompt"), "one passage", time=_stamp(base - timedelta(minutes=20)), model="gemini-test")
     ]
     summary = _prepared_summary(events, requests)
     stop2 = summary_field(summary, "Time to stop point 2")
@@ -2288,6 +2301,8 @@ def check_s7(local):
 
 
 def check_s8():
+    import guided.setup as setup
+
     base = datetime.now().replace(microsecond=0)
     events = [
         {"event": "setup", "time": _stamp(base - timedelta(minutes=2))},
@@ -2295,9 +2310,18 @@ def check_s8():
         {"event": "prediction", "label": "whole library", "text": "LIBRARY_SENTENCE", "time": _stamp(base)},
         {"event": "prediction", "label": "one passage", "text": "PASSAGE_SENTENCE", "time": _stamp(base)},
     ]
-    summary = _prepared_summary(events, [])
+    summary = _prepared_summary([dict(item) for item in events], [], current=True)
+    said = []
+    real = setup.show_plain
+    setup.show_plain = said.append
+    try:
+        older = _prepared_summary(events, [])
+    finally:
+        setup.show_plain = real
     return (
-        summary_field(summary, "one passage") == "PASSAGE_SENTENCE"
+        "_SENTENCE" not in "\n".join([older, *said])
+        and said.count(WITHHELD) == 1
+        and summary_field(summary, "one passage") == "PASSAGE_SENTENCE"
         and summary_field(summary, "whole library") == "LIBRARY_SENTENCE"
         and "warranty-terms#9" not in summary
     )
@@ -2320,6 +2344,9 @@ def check_s10(local):
     )
     import guided.setup as setup
 
+    ordinary = _details_after(
+        lambda setup: setup.log_event("problem", message="old problem", detail="EARLIER_PROBLEM_DETAIL")
+    )
     os.environ["PART6_GUIDED_SESSION_DIR"] = session
     setup.reset_kernel_for_tests()
     shown = []
@@ -2342,10 +2369,10 @@ def check_s10(local):
         if name != "setup.py" and "Still stuck?" in text:
             elsewhere.append(name)
     return (
-        quiet == ["No problem has been recorded in this session.", CONTACT]
-        and "EARLIER_PROBLEM_DETAIL" not in "\n".join(quiet)
-        and noisy[-1] == CONTACT
-        and "THIS_SESSION_DETAIL" in "\n".join(noisy)
+        ordinary == ["No problem has been recorded in this session.", CONTACT]
+        and quiet == ["No problem has been recorded in this session.", WITHHELD, CONTACT]
+        and "EARLIER_PROBLEM_DETAIL" not in "\n".join(quiet + noisy)
+        and noisy == [WITHHELD, "THIS_SESSION_DETAIL", CONTACT]
         and noisy.count(CONTACT) == 1
         and not elsewhere
     )
@@ -2627,7 +2654,68 @@ def _record_pair(number, name, result):
         print(str(number) + " evidence " + detail, flush=True)
 
 
-def _live_record(number, outcome, session="THIS", label="one passage"):
+# Answer correction 04. What a step says when an older notebook saved text that can't be checked.
+WITHHELD = (
+    "Some saved text in this exercise's session records, in the folder set with PART6_GUIDED_SESSION_DIR, is in a form "
+    "the notebook can't check. The notebook doesn't show it, doesn't count it as an answer and does not delete it. "
+    "Attempts already used stay used. Text like this could contain an API key or part of one. To be safe:\n"
+    "- Don't share those session records, or an earlier copy of this notebook that shows the reply.\n"
+    "- If you have already shared either one, revoke the key you used then at your provider."
+)
+
+
+def _current_answer(messages, label, **facts):
+    """One answer as the current notebook saves it. ask() gets it from a loopback stand-in.
+
+    facts replace only number, time, session, kind, provider or model. No caller adds the mark of a checked answer by hand."""
+    import guided.setup as setup
+    from fake_provider import StandIn
+
+    held = os.environ.get("PART6_GUIDED_SESSION_DIR")
+    session = tempfile.mkdtemp(prefix="part6-current-answer-")
+    stand = StandIn(["ok"]).start()
+    try:
+        live, _setup = _arm(session, stand.url)
+        _caught(live, label, messages)
+        live.clear_test_route()
+    finally:
+        stand.close()
+        if held is None:
+            os.environ.pop("PART6_GUIDED_SESSION_DIR", None)
+        else:
+            os.environ["PART6_GUIDED_SESSION_DIR"] = held
+        setup.reset_kernel_for_tests()
+    (answer,) = read_request_file(session)
+    if answer.get("outcome") != "ok" or set(facts) - {"number", "time", "session", "kind", "provider", "model"}:
+        raise RuntimeError("no current answer")
+    return {**answer, **facts}
+
+
+def _details_after(write):
+    """What show_details() shows in a new session, after write(setup) made an earlier one in the same folder."""
+    import guided.setup as setup
+
+    os.environ["PART6_GUIDED_SESSION_DIR"] = tempfile.mkdtemp(prefix="part6-details-")
+    setup.reset_kernel_for_tests()
+    write(setup)
+    setup.reset_kernel_for_tests()
+    shown = []
+    real = setup.show_plain
+    setup.show_plain = shown.append
+    try:
+        setup.show_details()
+    finally:
+        setup.show_plain = real
+    return shown
+
+
+def _live_record(number, outcome, session="THIS", label="one passage", current=True):
+    """A prepared attempt. An answer comes from the current notebook, unless current is False: then it is an older one."""
+    if outcome == "ok" and current:
+        return _current_answer(
+            _messages("prompt-" + str(number)), label,
+            number=number, time="2026-12-17T12:00:0" + str(number), session=session, kind="live",
+        )
     return {
         "number": number,
         "time": "2026-12-17T12:00:0" + str(number),
@@ -2730,6 +2818,12 @@ def check_o1():
                 _live_record(1, "ok", label="one passage"),
                 _live_record(2, "error", label="whole library"),
             ],
+        ),
+        # An older notebook saved this answer. It stays hidden, and its attempt stays used.
+        (
+            ["You sent 1 request to a model in this session, and no answer was received.", "Attempts failed: 1"],
+            [],
+            [_live_record(1, "ok", current=False)],
         ),
     ]
     for snippets, events, requests in cases:
@@ -3196,6 +3290,10 @@ def check_w2():
     import guided.checks as checks
 
     session = tempfile.mkdtemp(prefix="part6-w2-")
+    older, answers = (
+        [_live_record(number, "ok", label=label, current=current) for number, label in enumerate(("one passage", "whole library"), start=1)]
+        for current in (False, True)
+    )
     _arm(session, "")
     shown = []
     real_md = checks.show_markdown
@@ -3208,18 +3306,15 @@ def check_w2():
         checks.checkpoint(2, "A small library.")
         none = "\n".join(shown)
         shown.clear()
-        _write_json(session, REQUEST_NAME, [_live_record(1, "ok", label="one passage")])
+        _write_json(session, REQUEST_NAME, older)
+        checks.checkpoint(2, "A small library.")
+        hidden = "\n".join(shown)
+        shown.clear()
+        _write_json(session, REQUEST_NAME, answers[:1])
         checks.checkpoint(2, "A small library.")
         one = "\n".join(shown)
         shown.clear()
-        _write_json(
-            session,
-            REQUEST_NAME,
-            [
-                _live_record(1, "ok", label="one passage"),
-                _live_record(2, "ok", label="whole library"),
-            ],
-        )
+        _write_json(session, REQUEST_NAME, answers)
         checks.checkpoint(2, "A small library.")
         both = "\n".join(shown)
     finally:
@@ -3229,6 +3324,8 @@ def check_w2():
     ok = (
         checks._STOP2_OPEN in none
         and checks._STOP2_SENT not in none
+        and checks._STOP2_OPEN in hidden
+        and checks._STOP2_SENT not in hidden
         and checks._STOP2_OPEN in one
         and checks._STOP2_SENT not in one
         and checks._STOP2_SENT in both
@@ -3621,7 +3718,7 @@ def check_phase3_words():
                 strings.append(node.value)
     pointing = [text for text in strings if PHASE3_GO_BACK in text]
     old = [text for text in strings if "show_recorded_run()" in text]
-    if len(pointing) != 11 or old:
+    if len(pointing) != 12 or old:
         return False, "redirects " + str(len(pointing)) + " old " + str(len(old))
     session = tempfile.mkdtemp(prefix="part6-words-")
     os.environ["PART6_GUIDED_SESSION_DIR"] = session

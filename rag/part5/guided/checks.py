@@ -458,6 +458,19 @@ def compare_labels(setting, labels):
             "next",
             "There are no answers to label for this setting yet. Run the cell above first.",
         )
+    refused = any(
+        item.get("error_type") in ("EmptySavedAnswer", "UnusableSavedAnswer")
+        for item in live_mod.requests_for(name)
+    )
+    if refused and sum(1 for item in labels if str(item).strip()) > len(answers):
+        # Labels written before a reply was refused no longer line up with the answers.
+        stop(
+            "next",
+            "A reply for this setting had no usable answer text, so it can't be labeled. "
+            "Answers you can label: " + str(len(answers)) + ". Run the cell above to see them. "
+            "Write one label for each, in that order, and leave the other labels empty. "
+            "Then run this cell again.",
+        )
     used = list(labels)[: len(answers)]
     allowed = {"cited", "lacks", "unsupported"}
     if len(used) < len(answers) or any(item not in allowed for item in used):

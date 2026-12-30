@@ -1817,6 +1817,9 @@ def check_r7(local):
     # A second kernel would be a new session. Re-execute both cells in one kernel
     # so the problem logged above belongs to the session show_details is reading.
     noisy = output_text(notebook.cells[1]).strip().splitlines()
+    ordinary = _details_after(
+        lambda setup: setup.log_event("problem", message="old problem", detail="EARLIER_PROBLEM_DETAIL")
+    )
     import guided.setup as setup_mod
 
     helper_text = {
@@ -1833,10 +1836,10 @@ def check_r7(local):
         if name != "setup.py" and "Still stuck?" in text:
             elsewhere.append(name)
     ok = (
-        quiet == ["No problem has been recorded in this session.", CONTACT]
-        and "EARLIER_PROBLEM_DETAIL" not in "\n".join(quiet)
-        and noisy[-1] == CONTACT
-        and "THIS_SESSION_DETAIL" in "\n".join(noisy)
+        ordinary == ["No problem has been recorded in this session.", CONTACT]
+        and quiet == ["No problem has been recorded in this session.", *WITHHELD.splitlines(), CONTACT]
+        and "EARLIER_PROBLEM_DETAIL" not in "\n".join(quiet + noisy)
+        and noisy == [*WITHHELD.splitlines(), "THIS_SESSION_DETAIL", CONTACT]
         and noisy.count(CONTACT) == 1
         and setup_mod.CONTACT_LINE == CONTACT
         and not elsewhere
@@ -1916,7 +1919,14 @@ def check_r8():
             setup.show_details()
         finally:
             setup.show_plain = real_plain
-        _caught(live, "question alone", messages)
+        again = []
+        real_live = (live.show_plain, live.show_markdown, live.show_labeled)
+        live.show_plain = live.show_markdown = again.append
+        live.show_labeled = _label_box(again)
+        try:
+            again.append(_caught(live, "question alone", messages))
+        finally:
+            live.show_plain, live.show_markdown, live.show_labeled = real_live
         kept = setup.read_requests()
         fresh = [
             {"role": "system", "content": "unseen"},
@@ -1931,7 +1941,10 @@ def check_r8():
             and summary_field(summary, "New live answers received") == "0"
             and lines[0] == "No problem has been recorded in this session."
             and lines[-1] == CONTACT
+            and lines.count(WITHHELD) == 1
             and "BASELINE_DETAIL" not in "\n".join(lines)
+            and "stored baseline answer" not in "\n".join([summary, *lines, *again])
+            and "saved a reply for this prompt in a form the notebook can't check" in "\n".join(again)
             and len(kept) == 4
             and len(kept_after) == 4
             and len(stand.requests) == 0
@@ -2341,7 +2354,68 @@ def _record_pair(number, name, result):
         print(str(number) + " evidence " + detail, flush=True)
 
 
-def _live_record(number, outcome, session="THIS", label="question alone"):
+# Answer correction 04. What a step says when an older notebook saved text that can't be checked.
+WITHHELD = (
+    "Some saved text in this exercise's session records, in the folder set with PART2_GUIDED_SESSION_DIR, is in a form "
+    "the notebook can't check. The notebook doesn't show it, doesn't count it as an answer and does not delete it. "
+    "Attempts already used stay used. Text like this could contain an API key or part of one. To be safe:\n"
+    "- Don't share those session records, or an earlier copy of this notebook that shows the reply.\n"
+    "- If you have already shared either one, revoke the key you used then at your provider."
+)
+
+
+def _current_answer(messages, label, **facts):
+    """One answer as the current notebook saves it. ask() gets it from a loopback stand-in.
+
+    facts replace only number, time, session, kind, provider or model. No caller adds the mark of a checked answer by hand."""
+    import guided.setup as setup
+    from fake_provider import StandIn
+
+    held = os.environ.get("PART2_GUIDED_SESSION_DIR")
+    session = tempfile.mkdtemp(prefix="part2-current-answer-")
+    stand = StandIn(["ok"]).start()
+    try:
+        live, _setup = _arm(session, stand.url)
+        _caught(live, label, messages)
+        live.clear_test_route()
+    finally:
+        stand.close()
+        if held is None:
+            os.environ.pop("PART2_GUIDED_SESSION_DIR", None)
+        else:
+            os.environ["PART2_GUIDED_SESSION_DIR"] = held
+        setup.reset_kernel_for_tests()
+    (answer,) = read_request_file(session)
+    if answer.get("outcome") != "ok" or set(facts) - {"number", "time", "session", "kind", "provider", "model"}:
+        raise RuntimeError("no current answer")
+    return {**answer, **facts}
+
+
+def _details_after(write):
+    """What show_details() shows in a new session, after write(setup) made an earlier one in the same folder."""
+    import guided.setup as setup
+
+    os.environ["PART2_GUIDED_SESSION_DIR"] = tempfile.mkdtemp(prefix="part2-details-")
+    setup.reset_kernel_for_tests()
+    write(setup)
+    setup.reset_kernel_for_tests()
+    shown = []
+    real = setup.show_plain
+    setup.show_plain = shown.append
+    try:
+        setup.show_details()
+    finally:
+        setup.show_plain = real
+    return shown
+
+
+def _live_record(number, outcome, session="THIS", label="question alone", current=True):
+    """A prepared attempt. An answer comes from the current notebook, unless current is False: then it is an older one."""
+    if outcome == "ok" and current:
+        return _current_answer(
+            _messages("prompt-" + str(number)), label,
+            number=number, time="2026-12-17T12:00:0" + str(number), session=session, kind="live",
+        )
     return {
         "number": number,
         "time": "2026-12-17T12:00:0" + str(number),
@@ -3147,6 +3221,12 @@ def check_o1():
                 _live_record(2, "error", label="with the passage"),
             ],
         ),
+        # An older notebook saved this answer. It stays hidden, and its attempt stays used.
+        (
+            ["You sent 1 request to a model in this session, and no answer was received.", "Attempts failed: 1"],
+            [],
+            [_live_record(1, "ok", current=False)],
+        ),
     ]
     for snippets, events, requests in cases:
         summary = _finish_prepared(events, requests)
@@ -3285,6 +3365,11 @@ def check_w2():
     import guided.checks as checks
 
     session = tempfile.mkdtemp(prefix="part2-w2-")
+    labels = ("question alone", "with the passage", "changed passage")
+    older, answers = (
+        [_live_record(number, "ok", label=label, current=current) for number, label in enumerate(labels, start=1)]
+        for current in (False, True)
+    )
     _arm(session, "")
     shown = []
     real_md = checks.show_markdown
@@ -3297,15 +3382,11 @@ def check_w2():
         checks.checkpoint(2, "Only the passage.")
         none = "\n".join(shown)
         shown.clear()
-        _write_json(
-            session,
-            REQUEST_NAME,
-            [
-                _live_record(1, "ok", label="question alone"),
-                _live_record(2, "ok", label="with the passage"),
-                _live_record(3, "ok", label="changed passage"),
-            ],
-        )
+        _write_json(session, REQUEST_NAME, older)
+        checks.checkpoint(2, "Only the passage.")
+        hidden = "\n".join(shown)
+        shown.clear()
+        _write_json(session, REQUEST_NAME, answers)
         checks.checkpoint(2, "Only the passage.")
         all_three = "\n".join(shown)
     finally:
@@ -3315,6 +3396,8 @@ def check_w2():
     ok = (
         checks._STOP2_OPEN in none
         and checks._STOP2_SENT not in none
+        and checks._STOP2_OPEN in hidden
+        and checks._STOP2_SENT not in hidden
         and checks._STOP2_SENT in all_three
         and "comparing the answers is still open" not in all_three
     )
@@ -4145,7 +4228,7 @@ def check_phase3_words():
                 strings.append(node.value)
     pointing = [text for text in strings if PHASE3_GO_BACK in text]
     old = [text for text in strings if "show_recorded_run()" in text]
-    if len(pointing) != 11 or old:
+    if len(pointing) != 12 or old:
         return False, "redirects " + str(len(pointing)) + " old " + str(len(old))
     session = tempfile.mkdtemp(prefix="part2-words-")
     os.environ["PART2_GUIDED_SESSION_DIR"] = session
@@ -5503,6 +5586,7 @@ def check_phase2():
         record("P2A6", "exhausted connect asks nothing and reads no key", exhaust_ok, exhausted[-200:])
 
         _write_json(session, REQUEST_NAME, [])
+        current = _current_answer(_messages("stored phase2"), "question alone", session="earlier")
         live, setup = _arm(session, stand.url)
         live.end_connection()
         shown = []
@@ -5523,12 +5607,21 @@ def check_phase2():
                     "prompt": live._prompt_key(_messages("stored phase2")),
                     "label": "question alone",
                     "session": "earlier",
-                    "text": "stored answer",
+                    "text": "OLDER_STORED_ANSWER",
                 }
             ],
         )
+        shown.append(_caught(live, "question alone", _messages("stored phase2")))
+        older = "\n".join(shown)
+        older_ok = (
+            "OLDER_STORED_ANSWER" not in older
+            and "saved a reply for this prompt in a form the notebook can't check" in older
+            and [item.get("outcome") for item in setup.read_requests()] == ["error"]
+        )
+        shown.clear()
+        _write_json(session, REQUEST_NAME, [current])
         live.ask("question alone", _messages("stored phase2"), "because")
-        stored_ok = "stored answer" in "\n".join(shown) and len(stand.requests) == 0 and not live._PROVIDER
+        stored_ok = older_ok and current["text"] in "\n".join(shown) and len(stand.requests) == 0 and not live._PROVIDER
         record("P2B1", "stored answer shows with no connection", stored_ok)
 
         live.show_recorded_run()
@@ -5660,37 +5753,14 @@ def check_phase2():
         prompt_ok = prompt_ok and any("Prompt 1: question only" in item for item in shown_prompt)
         record("P2F1", "prompt display uses the titled literal blocks", prompt_ok)
 
+        pair = [
+            _current_answer(_messages("mixed one"), "question alone", session="earlier", model="gemini-a"),
+            _current_answer(
+                _messages("mixed two"), "with the passage", session="earlier", number=2, provider="openai", model="openai-b"
+            ),
+        ]
         live, setup = _arm(session, stand.url)
-        _write_json(
-            session,
-            REQUEST_NAME,
-            [
-                {
-                    "number": 1,
-                    "time": "2026-12-20T10:00:00",
-                    "kind": "stand-in",
-                    "provider": "gemini",
-                    "model": "gemini-a",
-                    "outcome": "ok",
-                    "prompt": live._prompt_key(_messages("mixed one")),
-                    "label": "question alone",
-                    "session": "earlier",
-                    "text": "one",
-                },
-                {
-                    "number": 2,
-                    "time": "2026-12-20T10:01:00",
-                    "kind": "stand-in",
-                    "provider": "openai",
-                    "model": "openai-b",
-                    "outcome": "ok",
-                    "prompt": live._prompt_key(_messages("mixed two")),
-                    "label": "with the passage",
-                    "session": "earlier",
-                    "text": "two",
-                },
-            ],
-        )
+        _write_json(session, REQUEST_NAME, pair)
         mixed_shown = []
         live.show_plain = lambda text, box=mixed_shown: box.append(text)
         live.show_markdown = lambda text, box=mixed_shown: box.append(text)

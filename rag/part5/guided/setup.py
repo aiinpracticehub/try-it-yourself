@@ -1,12 +1,15 @@
 # AI in Practice Hub | https://aiinpracticehub.com
 """Find the project, install its packages, and stop a cell cleanly."""
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import uuid
 import warnings
 from datetime import datetime, timedelta
@@ -64,6 +67,23 @@ _STOP_LINE = {
     "next": "Stopped for your turn. The message above says what to do and what to run next.",
     "problem": "Stopped by a problem. The message above says how to fix it and what to run again.",
 }
+
+# Characters that draw nothing by themselves. The last five count as letters or symbols.
+_INVISIBLE_KINDS = ("Cc", "Cf", "Me", "Mn", "Zl", "Zp", "Zs")
+_INVISIBLE_SIGNS = "\u115f\u1160\u2800\u3164\uffa0"
+# Half of a character pair. Such text cannot be saved as UTF-8, and it can stop key masking.
+_HALF_CHARACTER = re.compile("[\ud800-\udfff]")
+# Error types of a saved answer that failed the check: an empty one, and any other.
+EMPTY_SAVED = "EmptySavedAnswer"
+REFUSED_SAVED = "UnusableSavedAnswer"
+# Length and fingerprint of each key used since this helper was loaded. Never the key.
+_USED_KEYS = []
+WITHHELD_ADVICE = (
+    "- Don't share those session records, or an earlier copy of this notebook that shows the reply.\n"
+    "- If you have already shared either one, revoke the key you used then at your provider."
+)
+# Shown or saved in place of text that could not be checked for keys.
+_HIDDEN = "[Hidden: the notebook could not check this text for keys.]"
 
 
 class GuidedStop(Exception):
@@ -206,33 +226,37 @@ _BLOCK = {
 }
 
 
+def note_key_used(key):
+    """Keep a fingerprint of a key, so masking still works if the model helper goes missing."""
+    if len(key) >= 4:
+        item = (len(key), hashlib.sha256(key.encode("utf-8")).hexdigest())
+        if item not in _USED_KEYS:
+            _USED_KEYS.append(item)
+
+
 def _secrets():
     found = []
-    fingerprints = []
+    fingerprints = list(_USED_KEYS)
     for name in ("OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY"):
         secret = os.environ.get(name, "")
         if len(secret) >= 4:
             found.append(secret)
     for live_mod in _own_live():
-        try:
-            held = getattr(live_mod, "_KEY", "") or ""
-            if len(held) >= 4:
-                found.append(held)
-            fingerprints.extend(getattr(live_mod, "ended_key_fingerprints", lambda: [])())
-        except Exception:
-            continue
+        held = getattr(live_mod, "_KEY", "") or ""
+        if len(held) >= 4:
+            found.append(held)
+        fingerprints.extend(getattr(live_mod, "ended_key_fingerprints", lambda: [])())
     return found, fingerprints
 
 
-def scrub(text):
-    """Drop key values before anything is shown or written.
+def _masked(text):
+    """The text with every key value replaced.
 
     Every match is found in the original text first, so keys that overlap or
     sit inside one another leave no part behind.
     """
-    import hashlib
-
-    original = str(text or "")
+    # Half of a character pair would stop the search for earlier keys.
+    original = _HALF_CHARACTER.sub("\ufffd", str(text or ""))
     secrets, fingerprints = _secrets()
     spans = []
     for secret in secrets:
@@ -240,7 +264,7 @@ def scrub(text):
         while start >= 0:
             spans.append((start, start + len(secret)))
             start = original.find(secret, start + 1)
-    for length, digest in fingerprints:
+    for length, digest in set(fingerprints):
         if length < 4 or length > len(original):
             continue
         for start in range(len(original) - length + 1):
@@ -258,14 +282,22 @@ def scrub(text):
     return "".join(shown)
 
 
-def scrub_value(value):
+def scrub(text):
+    """Drop key values before anything is shown or written. If that fails, hide the text."""
+    try:
+        return _masked(text)
+    except Exception:
+        return _HIDDEN
+
+
+def scrub_value(value, clean=scrub):
     """Scrub every string in a log or request record. Other types stay as they are."""
     if isinstance(value, str):
-        return scrub(value)
+        return clean(value)
     if isinstance(value, list):
-        return [scrub_value(item) for item in value]
+        return [scrub_value(item, clean) for item in value]
     if isinstance(value, dict):
-        return {key: scrub_value(item) for key, item in value.items()}
+        return {key: scrub_value(item, clean) for key, item in value.items()}
     return value
 
 
@@ -331,7 +363,13 @@ def show_labeled(label, body, note=""):
 def show_details():
     """Technical detail of the last Problem in this session. Never a key."""
     found = None
-    for event in reversed(session_events()):
+    try:
+        events = session_events()
+    except HistoryStop as problem:
+        show_plain(problem)
+        show_plain(CONTACT_LINE)
+        return
+    for event in reversed(events):
         if event.get("event") == "problem":
             found = event
             break
@@ -339,6 +377,7 @@ def show_details():
         show_plain("No problem has been recorded in this session.")
     else:
         show_plain(scrub(found.get("detail") or ""))
+    _show_withheld()
     show_plain(CONTACT_LINE)
 
 
@@ -416,41 +455,224 @@ def session_events():
 
 
 def log_event(kind, **fields):
-    path = session_dir() / "part5_pilot_log.json"
     # Choose the id before appending, so a restart_needed still at the end
     # of the log can continue this session.
-    sid = current_session_id()
-    events = []
-    if path.exists():
-        events = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        events, refused, _ = _history()[1]
+        sid = current_session_id()
+    except HistoryStop:
+        return []  # The files stay as they are. Steps that need them stop by themselves.
     event = {"event": kind, "time": datetime.now().isoformat(timespec="seconds")}
     event.update(scrub_value(fields))
     event["session_id"] = sid
+    if refused and not _goes_on(events, events):
+        return []  # An entry without a time can't be matched later, so no second file is started.
     events.append(event)
+    path = _second(_log_path()) if refused else _log_path()
     path.write_text(json.dumps(events, indent=2) + "\n", encoding="utf-8")
     return events
 
 
 def read_events():
-    path = session_dir() / "part5_pilot_log.json"
-    if not path.exists():
-        return []
-    return json.loads(path.read_text(encoding="utf-8"))
+    """The event log. An old showing or label counts only while its saved answer still does."""
+    (records, _, _), (events, _, _) = _history()
+    refused = [item.get("setting") for item in records if item.get("error_type") in (EMPTY_SAVED, REFUSED_SAVED)]
+    answers = [item for item in records if item["outcome"] == "ok"]
+    if answers and not refused:
+        return events
+    for event in events:
+        setting, number = event.get("setting"), event.get("number")
+        if event["event"] == "shown_again":
+            if setting and number is not None:
+                counts = any(
+                    item.get("setting") == setting and item.get("number") == number for item in answers
+                )
+            else:
+                counts = not refused
+            if not counts:
+                event["event"] = "shown_again_refused"
+        elif event["event"] == "labels" and setting in refused:
+            # The old list also labeled a refused reply. Each answer carries its own label.
+            event["labels"] = [
+                item["label"] for item in answers if item.get("setting") == setting and item.get("label")
+            ]
+    return events
+
+
+def _records_place():
+    """Where the session files are, in words. A full path could name the reader."""
+    if os.environ.get("PART5_GUIDED_SESSION_DIR", "").strip():
+        return "in the folder set with PART5_GUIDED_SESSION_DIR"
+    if in_colab():
+        return "in the /content/part5_session folder of this Colab runtime"
+    return "in the .session folder inside this exercise's " + exercise_dir().name + " folder"
+
+
+def _log_path():
+    return session_dir() / "part5_pilot_log.json"
 
 
 def request_path():
     return session_dir() / "part5_pilot_requests.json"
 
 
+class HistoryStop(GuidedStop):
+    """The saved files cannot show how many attempts were used. Both stay as they are."""
+
+    def __init__(self):
+        super().__init__(
+            "Problem: This exercise's saved session records, "
+            + _records_place()
+            + ", can't be read or don't agree with each other. So the notebook can't tell how many "
+            "attempts you have used. It stopped here and did not change those records. It will not "
+            "send a new request. You can still read the recorded answers at the start of Part 3. They "
+            "need no key. Don't share those session records. They could contain an API key or part of one."
+        )
+
+
+def usable_text(value):
+    """True for text with something to see. New replies and saved answers both have to pass."""
+    if not isinstance(value, str) or _HALF_CHARACTER.search(value):
+        return False
+    return any(
+        unicodedata.category(mark) not in _INVISIBLE_KINDS and mark not in _INVISIBLE_SIGNS
+        for mark in value
+    )
+
+
+def _check_records(records):
+    """Turn each saved answer that fails the check into a failed attempt without its text.
+
+    It keeps its number and its place against the cap. Returns whether any text
+    was refused, and whether any of it could be more than an empty reply.
+    """
+    refused = withheld = False
+    for item in records:
+        if item["outcome"] != "ok" and "text" not in item:
+            continue
+        if usable_text(item.get("text")):
+            continue
+        refused = True
+        text = item.pop("text", item)
+        empty = text is None or (isinstance(text, str) and not text.strip())
+        withheld = withheld or not empty
+        if item["outcome"] == "ok":
+            item["outcome"] = "error"
+            item["error_type"] = EMPTY_SAVED if empty else REFUSED_SAVED
+    return refused, withheld
+
+
+def _check_events(events):
+    """Hide each logged field that an older helper could have saved without masking it."""
+    refused = False
+    for event in events:
+        for name, value in event.items():
+            if _HALF_CHARACTER.search(json.dumps(value, ensure_ascii=False)) or (
+                name == "detail" and value and not isinstance(value, str)
+            ):
+                event[name] = _HIDDEN
+                refused = True
+    return refused, refused
+
+
+def _entries(path, field):
+    """The entries of one saved file, or None without a file. Nothing is assumed about a damaged one."""
+    try:
+        if not path.exists():
+            return None
+        entries = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        raise HistoryStop from None
+    if not isinstance(entries, list) or not all(
+        isinstance(item, dict) and isinstance(item.get(field), str) for item in entries
+    ):
+        raise HistoryStop
+    return entries
+
+
+def _second(path):
+    """The file that takes over when the original holds refused text and has to stay as it is."""
+    return path.with_name(path.stem + "_continued.json")
+
+
+# Facts that no later step changes. An answer's text can be masked and its label can be edited.
+_FACTS = ("event", "number", "time", "kind", "provider", "model", "prompt", "setting", "session", "session_id")
+
+
+def _goes_on(old, new, settling=False):
+    """True when new starts with every entry of old, in order. More entries may follow."""
+    if len(new) < len(old):
+        return False
+    for before, after in zip(old, new):
+        if not before.get("time") or any(before.get(name) != after.get(name) for name in _FACTS):
+            return False
+        was, now = before.get("outcome"), after.get("outcome")
+        # An interrupted request is pending until a later step marks it unknown.
+        if was != now and {was, now} != {"pending", "unknown"} and not (settling and was == "pending"):
+            return False
+    return True
+
+
+def _saved(path, field, check):
+    """The entries to use, whether they belong in the second file, and whether text is withheld."""
+    entries = _entries(path, field) or []
+    refused, withheld = check(entries)
+    later = _entries(_second(path), field)
+    if later is not None:
+        # Without a matching original, the second file proves nothing about the attempts.
+        if not refused or check(later)[0] or not _goes_on(entries, later):
+            raise HistoryStop
+        entries = later
+    return entries, refused, withheld
+
+
+def _history():
+    """Both saved files, checked. Every step that reads or writes them starts here."""
+    records = _saved(request_path(), "outcome", _check_records)
+    events = _saved(_log_path(), "event", _check_events)
+    if records[1] or events[1]:
+        # The log also numbers each request, so it shows a later attempt that went missing.
+        for event in events[0]:
+            number = event.get("number")
+            if event["event"] in ("request", "attempt_saved") and isinstance(number, int) and number > len(records[0]):
+                raise HistoryStop
+    return records, events
+
+
 def read_requests():
-    path = request_path()
-    if not path.exists():
-        return []
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _history()[0][0]
 
 
 def write_requests(records):
-    request_path().write_text(json.dumps(scrub_value(records), indent=2) + "\n", encoding="utf-8")
+    (held, refused, _), (_, log_refused, _) = _history()
+    try:
+        cleaned = scrub_value(records, _masked)
+    except Exception:
+        raise GuidedStop(
+            "Problem: The notebook could not check its attempt record for API keys, so it did not "
+            "save the record. Restart the session or the kernel, then run Step 0.1 again."
+        ) from None
+    guarded = refused or log_refused
+    if guarded and not _goes_on(held, cleaned, settling=True):
+        raise HistoryStop
+    path = _second(request_path()) if refused else request_path()
+    path.write_text(json.dumps(cleaned, indent=2) + "\n", encoding="utf-8")
+    if guarded and len(cleaned) > len(held):
+        # The log keeps the number too, in case the second file goes missing.
+        log_event("attempt_saved", number=len(cleaned))
+
+
+def _show_withheld():
+    """Say that the session files hold text that was not shown. Never what it is."""
+    records, events = _history()
+    if records[2] or events[2]:
+        show_plain(
+            "Some saved text in this exercise's session records, "
+            + _records_place()
+            + ", is in a form the notebook can't check. The notebook doesn't show it and does not "
+            "delete it. Text like this could contain an API key or part of one. To be safe:\n"
+            + WITHHELD_ADVICE
+        )
 
 
 def settle_unknown():
