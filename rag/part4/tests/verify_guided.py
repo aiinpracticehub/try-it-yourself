@@ -172,11 +172,21 @@ def cell_text(cell):
 
 def output_text(cell):
     chunks = []
+    stdout_open = False  # the last chunk is stdout, so the next stdout output continues it
     for item in cell.get("outputs", []):
         if item.get("output_type") == "stream":
             text = item.get("text", "")
-            chunks.append("".join(text) if isinstance(text, list) else text)
-        elif item.get("output_type") == "error":
+            text = "".join(text) if isinstance(text, list) else text
+            stdout = item.get("name") == "stdout"
+            # One print() can arrive as several stdout outputs. Join those with no added line break.
+            if stdout and stdout_open:
+                chunks[-1] += text
+            else:
+                chunks.append(text)
+            stdout_open = stdout
+            continue
+        stdout_open = False
+        if item.get("output_type") == "error":
             chunks.append("\n".join(item.get("traceback", [])))
         else:
             data = item.get("data", {})
@@ -353,6 +363,92 @@ def failed_cells(notebook):
             if item.get("output_type") == "error":
                 bad.append((index, output_text(cell)[:800]))
     return bad
+
+
+def stdout_runs(cell):
+    """The printed text of a cell. Adjacent stdout pieces are one text, and any other output ends it."""
+    runs, stdout_open = [], False
+    for item in cell.get("outputs", []):
+        stdout = item.get("output_type") == "stream" and item.get("name") == "stdout"
+        if stdout:
+            text = item.get("text", "")
+            text = "".join(text) if isinstance(text, list) else text
+            if stdout_open:
+                runs[-1] += text
+            else:
+                runs.append(text)
+        stdout_open = stdout
+    return runs
+
+
+COUNT_CELL = 'print(len(chunk_ids), "chunks indexed")'
+
+
+def count_problem(notebook):
+    """Why the chunk count is not proven, or nothing.
+
+    The whole line must be printed once, by the cell that counts. 145 chunks indexed is another count.
+    The reasons are fixed texts, so none of them repeats what the notebook showed.
+    """
+    try:
+        at = find_source(notebook, COUNT_CELL)
+    except KeyError:
+        return "count: the cell that prints it is missing"
+    found = [
+        (index, line)
+        for index, cell in enumerate(notebook.cells)
+        for text in stdout_runs(cell)
+        for line in text.splitlines(True)
+        if "chunks indexed" in line
+    ]
+    if not found:
+        return "count: no whole line was printed"
+    if len(found) > 1:
+        return "count: more than one line was printed"
+    if found[0][0] != at:
+        return "count: another cell printed it"
+    return "" if found[0][1] == "45 chunks indexed\n" else "count: the line is not the expected one"
+
+
+def level_problem(notebook, level):
+    """Why the execution level is not proven, or nothing. It is one line of the one session summary."""
+    try:
+        at, = [i for i, cell in enumerate(notebook.cells) if cell.get("cell_type") == "code" and cell_text(cell).strip() == "finish()"]
+    except ValueError:
+        return "status: the summary cell is missing"
+    title = "**Your session summary**"
+    found = []
+    for index, cell in enumerate(notebook.cells):
+        for item in cell.get("outputs", []):
+            if item.get("output_type") == "display_data":
+                text = item.get("data", {}).get("text/markdown", "")
+                text = "".join(text) if isinstance(text, list) else text
+                if text.startswith(title):
+                    found.append((index, text))
+    if not found:
+        return "status: no session summary was shown"
+    if len(found) > 1:
+        return "status: more than one session summary was shown"
+    if found[0][0] != at:
+        return "status: another cell showed the summary"
+    whole = re.fullmatch(re.escape(title) + r"\n\n```\n(.*)\n```", found[0][1], re.DOTALL)
+    if not whole:
+        return "status: the summary is not whole"
+    lines = whole.group(1).split("\n")
+    levels = [line for line in lines if line.strip().startswith("Execution level")]
+    if not levels:
+        return "status: the summary has no execution level"
+    if len(levels) > 1:
+        return "status: the summary has more than one execution level"
+    if lines[:2] != ["This session", "  Execution level: " + level]:
+        return "status: the execution level is not the expected one"
+    return ""
+
+
+def cell_problem(notebook):
+    """The first cell that stopped with an error, by number only."""
+    bad = failed_cells(notebook)
+    return "cell: an error in cell " + str(bad[0][0]) + " of the test copy" if bad else ""
 
 
 def find_source(notebook, snippet):
@@ -759,14 +855,12 @@ def check_reference(notebook, first, second, reader_text):
     if errors:
         return False
     text = combined(notebook)
-    missing = [item for item in prints_of(reader_text) if item not in text]
+    missing = [reason for reason in (count_problem(notebook), level_problem(notebook, "Complete")) if reason]
+    missing += [item for item in prints_of(reader_text) if item not in text]
     for needle in (
         "Project ready:",
         "9414fbb",
         "Ready. Continue with Part 1.",
-        "45 chunks indexed",
-        "**Your session summary**",
-        "Execution level: Complete",
         "The semantic search.",
         "The keyword search.",
         "Only one of the two, until it is measured.",
@@ -800,7 +894,8 @@ def check_reference(notebook, first, second, reader_text):
         for chunk_id, score in ranked:
             print("  %s %.6f" % (chunk_id, score), flush=True)
     print("FULL_LISTS_END", flush=True)
-    record("E1", "45 chunks indexed", "CHUNKS 45" in first, first)
+    counts = [line for line in first.splitlines() if line.startswith("CHUNKS")]
+    record("E1", "45 chunks indexed", counts == ["CHUNKS 45"], first)
     lists = {
         "SEM_A": sem_a,
         "KW_A": kw_a,
@@ -898,7 +993,7 @@ def check_reference(notebook, first, second, reader_text):
     record(
         "E5",
         "keyword search keeps only scores above zero",
-        "KW_A_LEN 8" in first and "KW_A_POS True" in first and "KW_A_FACT False" in first,
+        {"KW_A_LEN 8", "KW_A_POS True", "KW_A_FACT False"} <= set(first.splitlines()),
         first,
     )
     hosts = ""
@@ -990,16 +1085,11 @@ def check_colab():
     notebook = prepare(session, "colab")
     try:
         notebook = execute(notebook, session)
-        errors = failed_cells(notebook)
-        text = combined(notebook)
-        record(
-            15,
-            "reference run simulated colab",
-            not errors and "45 chunks indexed" in text and "Execution level: Complete" in text,
-            "\n".join(item[1] for item in errors[:2]),
-        )
+        reasons = (cell_problem(notebook), count_problem(notebook), level_problem(notebook, "Complete"))
+        reasons = [reason for reason in reasons if reason]
+        record(15, "reference run simulated colab", not reasons, "\n".join(reasons))
     except Exception as exc:
-        record(15, "reference run simulated colab", False, str(exc))
+        record(15, "reference run simulated colab", False, "output: the run did not finish, " + type(exc).__name__)
 
 
 def check_restart():
@@ -1026,11 +1116,12 @@ def check_parts():
     end = find_source(filled, "checkpoint(1, two_searches)")
     filled = execute_indexes(filled, filled_session, list(range(0, end + 1)))
     part1_text = combined(filled)
+    count = count_problem(filled)
     record(
         17,
         "part 1 runs after part 0",
-        empty_ok and not failed_cells(filled) and "Stop point 1." in part1_text and "45 chunks indexed" in part1_text,
-        " ".join(stop_problems(text, EMPTY_SENTENCE, "next")),
+        empty_ok and not failed_cells(filled) and "Stop point 1." in part1_text and not count,
+        " ".join(stop_problems(text, EMPTY_SENTENCE, "next") + [count]),
     )
 
     session = tempfile.mkdtemp(prefix="part4-skip-")
@@ -1375,7 +1466,7 @@ def check_restart_window():
     ok = (
         not errors
         and "SESSION " + old not in text
-        and "Not yet at Compared" in text
+        and summary_field(text, "Execution level:") == "Execution level: Not yet at Compared"
         and "OLD_PREDICTION" not in text
         and "OLD_SENTENCE" not in text
     )
@@ -2066,8 +2157,14 @@ for name, faults in (
 index = folder / ".git" / "index"
 kept = index.read_bytes()
 index.write_bytes(b"broken"); step("broken index"); index.write_bytes(kept); step("again after broken index")
-(folder / "part5" / "a.txt").write_text("two\n", encoding="utf-8"); step("changed file")
-(folder / "part5" / "a.txt").write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+text = folder / "part5" / "a.txt"
+# Another length. After a same-second change of equal length, git status may rewrite its own index.
+text.write_text("changed\n", encoding="utf-8"); step("changed file")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+# The same length, with a file time that Git has not recorded.
+earlier = text.stat().st_mtime - 10
+text.write_text("two\n", encoding="utf-8"); os.utime(text, (earlier, earlier)); step("changed file, same length")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file, same length")
 (folder / "part5" / "b.txt").write_text("new\n", encoding="utf-8"); step("extra file"); (folder / "part5" / "b.txt").unlink()
 git("checkout", "-q", "--detach", other); step("other commit")
 '''
@@ -2083,9 +2180,9 @@ def check_project_status():
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
         rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
         shown = str(folder)
-    if done.returncode != 0 or len(rows) != 17:
-        return False, "%d of 17 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
-    wrong = {"changed file", "extra file", "other commit"}
+    if done.returncode != 0 or len(rows) != 19:
+        return False, "%d of 19 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    wrong = {"changed file", "changed file, same length", "extra file", "other commit"}
     problems = []
     for row in rows:
         name, text = row["name"], " ".join(row["text"].split())
@@ -2095,7 +2192,7 @@ def check_project_status():
         found = tuple(min(1, count) for count in counts)
         if found != expected or row["stopped"] == ready or row["fetched"] != ready or not row["same"]:
             problems.append(name)
-    return not problems, "wrong result: " + "; ".join(problems) if problems else "17 cases"
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "19 cases"
 
 
 KEPT_NUMPY = (

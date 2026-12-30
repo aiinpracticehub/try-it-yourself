@@ -150,11 +150,21 @@ def cell_text(cell):
 
 def output_text(cell):
     chunks = []
+    stdout_open = False  # the last chunk is stdout, so the next stdout output continues it
     for item in cell.get("outputs", []):
         if item.get("output_type") == "stream":
             text = item.get("text", "")
-            chunks.append("".join(text) if isinstance(text, list) else text)
-        elif item.get("output_type") == "error":
+            text = "".join(text) if isinstance(text, list) else text
+            stdout = item.get("name") == "stdout"
+            # One print() can arrive as several stdout outputs. Join those with no added line break.
+            if stdout and stdout_open:
+                chunks[-1] += text
+            else:
+                chunks.append(text)
+            stdout_open = stdout
+            continue
+        stdout_open = False
+        if item.get("output_type") == "error":
             chunks.append("\n".join(item.get("traceback", [])))
         else:
             data = item.get("data", {})
@@ -255,7 +265,7 @@ def _host_guard(path):
     ).strip()
 
 
-def prepare(session, mode, numpy_version=None, fills=True, skip_fills=(), probe=False):
+def prepare(session, mode, numpy_version=None, fills=True, skip_fills=(), probe=False, model=False):
     notebook = load_nb()
     if fills:
         for cell in notebook.cells:
@@ -303,12 +313,20 @@ def prepare(session, mode, numpy_version=None, fills=True, skip_fills=(), probe=
         # A real numpy with only its version changed. An empty stand-in module
         # makes IPython's display formatter raise while drawing the stop block.
         lines.append("import numpy\nnumpy.__version__ = '%s'\n" % numpy_version)
+    model_file = str(Path(session) / "model.txt")
+    if model:
+        lines.append(_model_guard(model_file))
     notebook.cells.insert(0, new_code("\n".join(lines) + "\n"))
+    last = ""
     if probe:
-        notebook.cells.append(new_code(
+        last += (
             "from corpus import load_source_texts\n"
             "print('TEXTS_MATCH' if texts == load_source_texts() else 'TEXTS_DIFFER')\n"
-        ))
+        )
+    if model:
+        last += _model_probe(model_file) + "\n"
+    if last:
+        notebook.cells.append(new_code(last))
     return notebook
 
 
@@ -409,6 +427,101 @@ def find_cell(notebook, snippet):
         if snippet in cell_text(cell):
             return index
     raise AssertionError(snippet)
+
+
+def stdout_runs(cell):
+    """The printed text of a cell. Adjacent stdout pieces are one text, and any other output ends it."""
+    runs, stdout_open = [], False
+    for item in cell.get("outputs", []):
+        stdout = item.get("output_type") == "stream" and item.get("name") == "stdout"
+        if stdout:
+            text = item.get("text", "")
+            text = "".join(text) if isinstance(text, list) else text
+            if stdout_open:
+                runs[-1] += text
+            else:
+                runs.append(text)
+        stdout_open = stdout
+    return runs
+
+
+# Each index has its own cell and its own count.
+COUNTS = {
+    "first index": ('print(len(records), "chunks indexed")', "45 chunks indexed\n"),
+    "rebuilt index": ('print(len(records_new), "chunks indexed")', "46 chunks indexed\n"),
+}
+
+
+def count_lines(notebook):
+    """Every printed line about a chunk count, with the cell that printed it."""
+    return [
+        (index, line)
+        for index, cell in enumerate(notebook.cells)
+        for text in stdout_runs(cell)
+        for line in text.splitlines(True)
+        if "chunks indexed" in line
+    ]
+
+
+def count_problem(notebook, name):
+    """Why the count of one index is not proven, or nothing.
+
+    Its own cell must print the whole line once. 145 chunks indexed is another count.
+    The reasons are fixed texts, so none of them repeats what the notebook showed.
+    """
+    cells = {}
+    for key, (source, _) in COUNTS.items():
+        places = [index for index, cell in enumerate(notebook.cells) if cell.cell_type == "code" and source in cell_text(cell)]
+        if len(places) != 1:
+            return "count, " + name + ": the cells that print the counts are not as expected"
+        cells[key] = places[0]
+    found = count_lines(notebook)
+    lines = [line for index, line in found if index == cells[name]]
+    if any(index not in cells.values() for index, _ in found):
+        return "count, " + name + ": another cell printed a count"
+    if any(item.get("output_type") == "error" for item in notebook.cells[cells[name]].get("outputs", [])):
+        return "count, " + name + ": its cell stopped with an error"
+    if not lines:
+        return "count, " + name + ": no whole line was printed"
+    if len(lines) > 1:
+        return "count, " + name + ": more than one line was printed"
+    return "" if lines[0] == COUNTS[name][1] else "count, " + name + ": the line is not the expected one"
+
+
+def level_problem(notebook, level):
+    """Why the execution level is not proven, or nothing. It is the first line of the one session summary."""
+    title = "**Your session summary**"
+    places = [index for index, cell in enumerate(notebook.cells) if cell.cell_type == "code" and "finish()" in cell_text(cell)]
+    if len(places) != 1:
+        return "status: the summary cell is not as expected"
+    if any(item.get("output_type") == "error" for item in notebook.cells[places[0]].get("outputs", [])):
+        return "status: the summary cell stopped with an error"
+    found = []
+    for index, cell in enumerate(notebook.cells):
+        for item in cell.get("outputs", []):
+            if item.get("output_type") == "display_data":
+                text = item.get("data", {}).get("text/markdown", "")
+                text = "".join(text) if isinstance(text, list) else text
+                if text.startswith(title):
+                    found.append((index, text))
+    if not found:
+        return "status: no session summary was shown"
+    if len(found) > 1:
+        return "status: more than one session summary was shown"
+    if found[0][0] != places[0]:
+        return "status: another cell showed the summary"
+    whole = re.fullmatch(re.escape(title) + r"\n\n```\n(.*)\n```", found[0][1], re.DOTALL)
+    if not whole:
+        return "status: the summary is not whole"
+    lines = whole.group(1).split("\n")
+    levels = [line for line in lines if line.strip().startswith("Execution level")]
+    if not levels:
+        return "status: the summary has no execution level"
+    if len(levels) > 1:
+        return "status: the summary has more than one execution level"
+    if lines[0] != "Execution level: " + level:
+        return "status: the execution level is not the expected one"
+    return ""
 
 
 def part_indexes(part):
@@ -595,6 +708,7 @@ def check_objectives(notebook):
     bluetooth = _hits(index, "My WH-1000 doesn't show up in Bluetooth. What do I do?", 3)
     fresh_rows = [(hit["id"], _score(hit)) for hit in bluetooth]
     step_12 = output_text(notebook.cells[find_cell(notebook, "show_hits(index, texts, search(index, question))")])
+    first_count = count_problem(notebook, "first index")
     a_ok = (
         fresh_rows == recorded_rows
         == [
@@ -602,11 +716,11 @@ def check_objectives(notebook):
             ("troubleshooting-guide#4", "0.521"),
             ("troubleshooting-guide#10", "0.455"),
         ]
-        and "45 chunks indexed" in text
+        and not first_count
         and all(chunk_id in step_12 and score in step_12 for chunk_id, score in fresh_rows)
         and "What happened" not in step_12
     )
-    record(15, "A step 1.1 count and step 1.2 recorded results", a_ok, str(fresh_rows))
+    record(15, "A step 1.1 count and step 1.2 recorded results", a_ok, "; ".join(filter(None, [first_count, str(fresh_rows)])))
 
     current = dict(texts)
     current["return-policy.md"] = texts["return-policy.md"] + HOLIDAY_RULE
@@ -667,9 +781,10 @@ def check_objectives(notebook):
         "RETURN_POLICY_6 rank " + str(rule["rank"]) + " score " + _score(rule),
         flush=True,
     )
+    new_count = count_problem(notebook, "rebuilt index")
     d_ok = (
         len(records_new) == 46
-        and "46 chunks indexed" in text
+        and not new_count
         and new_map.get("return-policy#6") == HOLIDAY_TEXT
         and same_old
         and len(new_map) == len(old_map) + 1
@@ -678,7 +793,7 @@ def check_objectives(notebook):
         and "return-policy#6" in step_24
         and _score(rule) in step_24
     )
-    record(18, "D rebuilt index returns the rule", d_ok, "text " + repr(new_map.get("return-policy#6")))
+    record(18, "D rebuilt index returns the rule", d_ok, "; ".join(filter(None, [new_count, "text " + repr(new_map.get("return-policy#6"))])))
 
 
 def _your_turn(text, message):
@@ -720,8 +835,9 @@ def check_parts():
     part_a = prepare(session_a, "local")
     part_a = execute(part_a, session_a, indexes=part_indexes(0) + part_indexes(1)[1:])
     text_a = combined(part_a)
-    if failed_cells(part_a) or "45 chunks indexed" not in text_a or "46 chunks indexed" in text_a or printed(part_a, "46 chunks indexed"):
-        notes.append("part 1 alone")
+    problem_a = count_problem(part_a, "first index")
+    if failed_cells(part_a) or problem_a or len(count_lines(part_a)) != 1 or "46 chunks indexed" in text_a or printed(part_a, "46 chunks indexed"):
+        notes.append("part 1 alone " + problem_a)
     session_b = tempfile.mkdtemp(prefix="part8-b-")
     part_b = prepare(session_b, "local", fills=False)
     part_b = execute(
@@ -738,8 +854,8 @@ def check_parts():
         _your_turn(text_b, PART2_MESSAGE)
         and not later_b
         and "NameError" not in whole_b
-        and "45 chunks indexed" not in whole_b
-        and not printed(part_b, "45 chunks indexed")
+        and "chunks indexed" not in whole_b
+        and not printed(part_b, "chunks indexed")
     ):
         notes.append("part 2 alone: " + text_b[:400])
     session_c = tempfile.mkdtemp(prefix="part8-c-")
@@ -747,8 +863,9 @@ def check_parts():
     indexes = part_indexes(0) + part_indexes(1)[1:] + part_indexes(2)[1:]
     part_c = execute(part_c, session_c, indexes=indexes)
     text_c = combined(part_c)
-    if failed_cells(part_c) or "46 chunks indexed" not in text_c or "**Stop point 2.**" not in text_c:
-        notes.append("parts 0, 1 and 2")
+    problems_c = [found for found in (count_problem(part_c, name) for name in COUNTS) if found]
+    if failed_cells(part_c) or problems_c or "**Stop point 2.**" not in text_c:
+        notes.append("parts 0, 1 and 2 " + "; ".join(problems_c))
     record(8, "parts alone", not notes, "\n".join(notes))
 
 
@@ -1090,24 +1207,331 @@ def check_feedback_and_details(notebook):
 MODEL_HOST = "huggingface.co"
 ALLOWED_HOSTS = ("github.com", MODEL_HOST, "hf.co")
 CONTROL_HOST = "127.0.0.1"
+MODEL_CACHE = "models--minishlab--potion-base-8M"
+# The model this release was checked with: its revision, and the three files the exercise loads.
+# Another model needs a review first. Do not replace these values only to make the check pass.
+MODEL_REVISION = "bf8b056651a2c21b8d2565580b8569da283cab23"
+MODEL_FILES = {
+    "config.json": "2a6ac0e9aaa356a68a5688070db78fc3a464fefe85d2f06a1905ce3718687553",
+    "model.safetensors": "f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2",
+    "tokenizer.json": "e67e803f624fb4d67dea1c730d06e1067e1b14d830e2c2202569e3ef0f70bb50",
+}
+# Other models that a review confirmed at Hugging Face itself: revision, then the SHA-256 of each file.
+# An entry only gives the result "changed", which still fails. A lookup or a new folder is not a review.
+REVIEWED_MODELS = {}
 
 
-def host_evidence(session, offline):
-    """The hosts one real run used, and the first problem with that evidence."""
+def _real(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _fits_name(name, body):
+    """Hugging Face names a saved file by its content: SHA-256, or Git's SHA-1 for a small file."""
+    return name in (hashlib.sha256(body).hexdigest(), hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest())
+
+
+def read_model(folder, wanted=None, reviewed=None):
+    """The model files in one snapshot folder, and what kind of copy they are.
+
+    expected    the files this release was checked with
+    changed     another model that a review confirmed at its source and listed in REVIEWED_MODELS
+    damaged     a file does not fit its saved name, or does not fit the expected revision
+    incomplete  a file is missing
+    unreadable  a file cannot be read
+    unverified  other files. Nothing here can show where they come from
+    """
+    wanted = wanted or MODEL_FILES
+    reviewed = REVIEWED_MODELS if reviewed is None else reviewed
+    copy = {"folder": Path(folder).name, "files": {}, "kind": "unreadable"}
+    fits = []
+    try:
+        for name in wanted:
+            path = Path(folder) / name
+            if not path.is_file():
+                copy["kind"] = "incomplete"
+                return copy
+            body = path.read_bytes()
+            fits.append(_fits_name(Path(os.readlink(path)).name, body) if path.is_symlink() else None)
+            saved = {None: "no-saved-name", True: "saved-name-fits", False: "saved-name-differs"}[fits[-1]]
+            copy["files"][name] = [len(body), hashlib.sha256(body).hexdigest(), saved]
+    except Exception:
+        return copy
+    digests = {name: copy["files"][name][1] for name in wanted}
+    if digests == wanted:
+        copy["kind"] = "expected"
+    elif False in fits or copy["folder"] == MODEL_REVISION:
+        copy["kind"] = "damaged"
+    else:
+        copy["kind"] = "changed" if reviewed.get(copy["folder"]) == digests else "unverified"
+    return copy
+
+
+def model_before(cache=None, wanted=None):
+    """The model cache just before a run, and the copy in it that model2vec 0.10.0 would take: the newest."""
+    state = {"kind": "unreadable", "cache": "", "folders": [], "folder": "", "files": {}}
+    try:
+        if cache is None:
+            from huggingface_hub.constants import HF_HUB_CACHE as cache
+        state["cache"] = _real(cache)
+        snapshots = Path(cache) / MODEL_CACHE / "snapshots"
+        folders = [path for path in snapshots.iterdir() if path.is_dir()] if snapshots.exists() else []
+        state["folders"] = sorted(path.name for path in folders)
+        if not folders:
+            state["kind"] = "empty"
+            return state
+        times = [path.stat().st_mtime for path in folders]
+        if times.count(max(times)) > 1:
+            state["kind"] = "ambiguous"
+        else:
+            state.update(read_model(folders[times.index(max(times))], wanted))
+    except Exception:
+        state["kind"] = "unreadable"
+    return state
+
+
+def _model_guard(path):
+    """Record, inside the kernel, the model folder that the loader itself opens.
+
+    Python reports every file it opens. The guard first opens one control file. A record without it proves nothing.
+    """
+    return textwrap.dedent(
+        """
+        def _start_model_record(path):
+            import os, sys, threading
+            busy = set()
+            def seen(event, args):
+                if event != "open" or threading.get_ident() in busy:
+                    return
+                name = str(args[0])
+                folder, file = os.path.split(name)
+                if file != "config.json" and name != path + ".control":
+                    return
+                busy.add(threading.get_ident())
+                try:
+                    saved = os.path.dirname(folder)
+                    line = ""
+                    if name == path + ".control":
+                        line = "control"
+                    elif "w" not in str(args[1]) and os.path.basename(saved) == "snapshots" and (
+                        os.path.basename(os.path.dirname(saved)) == "%s"
+                    ):
+                        line = "read " + folder
+                    if line:
+                        with open(path, "a", encoding="utf-8") as handle:
+                            handle.write(line + "\\n")
+                finally:
+                    busy.discard(threading.get_ident())
+            sys.addaudithook(seen)
+            open(path + ".control", "w").close()
+        _start_model_record(r"%s")
+        """
+        % (MODEL_CACHE, path)
+    ).strip()
+
+
+def _model_probe(path):
+    """After the last cell: the cache the loader used, and whether the exercise holds a loaded model."""
+    return textwrap.dedent(
+        """
+        def _end_model_record(path):
+            import sys
+            import retrieval
+            lines = []
+            loader = sys.modules.get("model2vec.persistence.hf")
+            if loader is not None:
+                lines.append("cache " + str(loader.HF_HUB_CACHE))
+            model = retrieval._model
+            if type(model).__name__ == "StaticModel" and len(model.embedding):
+                lines.append("loaded")
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("".join(line + "\\n" for line in lines))
+        try:
+            _end_model_record(r"%s")
+        except Exception:
+            pass
+        """
+        % path
+    ).strip()
+
+
+def host_evidence(session):
+    """The hosts one real run used, and the first problem with that record. An unexpected host always comes first."""
     path = Path(session) / "hosts.txt"
     if not path.is_file():
         return [], "no host record"
     lines = path.read_text(encoding="utf-8").splitlines()
     hosts = sorted({line.strip().lower().rstrip(".") for line in lines} - {""})
-    if CONTROL_HOST not in hosts:
-        return hosts, "the record misses its own control connection"
     outside = [host for host in hosts if host not in (CONTROL_HOST, "localhost", "::1")]
     for host in outside:
         if not any(host == item or host.endswith("." + item) for item in ALLOWED_HOSTS):
             return outside, "unexpected host " + host
-    if not offline and MODEL_HOST not in outside:
-        return outside, "the run loaded the model but its host is not in the record"
+    if CONTROL_HOST not in hosts:
+        return outside, "the record misses its own control connection"
     return outside, ""
+
+
+def host_words(hosts):
+    """Fixed words for the hosts, so that a printed line never repeats a host name."""
+    words = set()
+    for host in hosts:
+        if host == MODEL_HOST:
+            words.add("model")
+        elif host.endswith((".hf.co", "." + MODEL_HOST)) or host == "hf.co":
+            words.add("storage")
+        elif host == "github.com" or host.endswith(".github.com"):
+            words.add("project")
+        else:
+            words.add("unexpected")
+    return sorted(words)
+
+
+MODEL_PROBLEMS = {
+    "changed": "MODEL CHANGED, a reviewed model that is not the expected one. It needs a decision",
+    "damaged": "a model file is damaged",
+    "incomplete": "a model file is missing",
+    "unreadable": "a model file cannot be read",
+    "unverified": "the model files are not the expected ones, and their source is not verified",
+}
+
+
+def model_evidence(session, before, hosts, wanted=None, reviewed=None):
+    """The model copy one real run loaded, and the first problem with that evidence.
+
+    before is model_before() from just before the run. The model host may be missing from the
+    record only when the run read the very copy that was already there and was the expected one.
+    The model host in the record shows that the run looked for it, not that a download succeeded.
+    """
+    copy = {"kind": "not-proven", "folder": "", "files": {}}
+    path = Path(session) / "model.txt"
+    if not path.is_file():
+        return copy, "no model record"
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if "control" not in lines:
+        return copy, "the model record misses its own control"
+    if before["kind"] in ("unreadable", "ambiguous", "unknown"):
+        return copy, "the model cache before the run is not known (" + before["kind"] + ")"
+    if {_real(line[6:]) for line in lines if line.startswith("cache ")} != {before["cache"]}:
+        return copy, "the loader did not confirm the model cache that was checked"
+    read = {_real(line[5:]) for line in lines if line.startswith("read ")}
+    if len(read) != 1:
+        return copy, "the run read more than one model folder" if read else "the run read no model folder"
+    folder = read.pop()
+    if os.path.dirname(folder) != os.path.join(before["cache"], os.path.normcase(MODEL_CACHE), "snapshots"):
+        return copy, "the run read a model outside the cache that was checked"
+    if "loaded" not in lines:
+        return copy, "the run did not show a loaded model"
+    copy = read_model(folder, wanted, reviewed)
+    fetched = MODEL_HOST in hosts
+    if copy["kind"] != "expected":
+        return copy, MODEL_PROBLEMS[copy["kind"]]
+    same = all(before[key] == copy[key] for key in ("kind", "folder", "files"))
+    if not fetched and not same:
+        return copy, "the run loaded the model but its host is not in the record (before the run: " + before["kind"] + ")"
+    return copy, ""
+
+
+def capture_run(name, session, before, wanted=None, reviewed=None):
+    """Everything one reference run proved about its hosts and its model, read as soon as that run ends.
+
+    The result is fixed text. A later run can change the files on disk, but not this text.
+    """
+    saved = {"run": name, "before": before, "hosts": [], "host_problem": "the evidence could not be read",
+             "copy": {"kind": "not-proven", "folder": "", "files": {}}, "model_problem": "the evidence could not be read"}
+    try:
+        saved["hosts"], saved["host_problem"] = host_evidence(session)
+        saved["copy"], saved["model_problem"] = model_evidence(session, before, saved["hosts"], wanted, reviewed)
+    except Exception:
+        pass
+    return json.dumps(saved, sort_keys=True)
+
+
+def captured_run(name, text):
+    """The evidence of one run, from the text that capture_run() made. Anything else proves nothing."""
+    try:
+        saved = json.loads(text)
+        whole = (
+            saved["run"] == name
+            and all(isinstance(saved[key], str) for key in ("host_problem", "model_problem"))
+            and isinstance(saved["hosts"], list)
+            and all(isinstance(saved[key][item], str) for key in ("before", "copy") for item in ("kind", "folder"))
+            and (saved["model_problem"] or saved["copy"]["kind"] == "expected" and set(saved["copy"]["files"]) == set(MODEL_FILES))
+        )
+    except Exception:
+        whole = False
+    if whole:
+        return saved
+    missing = "no complete evidence was captured when the run ended"
+    empty = {"kind": "not-proven", "folder": "", "files": {}}
+    return {"run": name, "before": empty, "hosts": [], "host_problem": missing, "copy": empty, "model_problem": missing}
+
+
+def model_controls():
+    """Made-up caches and records. Each problem must be seen, and only a proven model may pass."""
+    text = {name: "made up " + name for name in MODEL_FILES}
+    wanted = {name: hashlib.sha256(body.encode()).hexdigest() for name, body in text.items()}
+    other = {**text, "tokenizer.json": "made up tokenizer.jsoN"}
+    reviewed = {"c": {**wanted, "tokenizer.json": hashlib.sha256(other["tokenizer.json"].encode()).hexdigest()}}
+    part = {name: body for name, body in text.items() if name != "tokenizer.json"}
+    here = [MODEL_HOST]
+    host = "the run loaded the model but its host is not in the record (before the run: %s)"
+    unknown = MODEL_PROBLEMS["unverified"]
+    full = ("control", "read", "cache", "loaded")
+    # saved before the run, saved after it, hosts, lines in the record, expected problem
+    cases = (
+        ({}, {"a": text}, here, full, ""),
+        ({"a": text}, {"a": text}, [], full, ""),
+        ({"a": text}, {"a": text}, here, full, ""),
+        ({"a": part}, {"a": text}, here, full, ""),
+        ({}, {"a": text}, [], full, host % "empty"),
+        ({"a": part}, {"a": text}, [], full, host % "incomplete"),
+        ({"b": text}, {"a": text}, [], full, host % "expected"),
+        ({"a": text}, {"a": part}, [], full, MODEL_PROBLEMS["incomplete"]),
+        ({"a": other}, {"a": other}, [], full, unknown),
+        ({"a": other}, {"a": other}, here, full, unknown),
+        ({}, {"a": other}, here, full, unknown),
+        ({}, {"c": other}, here, full, MODEL_PROBLEMS["changed"]),
+        ({}, {"c": part}, here, full, MODEL_PROBLEMS["incomplete"]),
+        ({}, {MODEL_REVISION: other}, here, full, MODEL_PROBLEMS["damaged"]),
+        ({"a": text}, {"a": text}, [], (), "no model record"),
+        ({"a": text}, {"a": text}, [], full[1:], "the model record misses its own control"),
+        ({"a": text}, {"a": text}, [], ("control", "cache", "loaded"), "the run read no model folder"),
+        ({"a": text}, {"a": text}, [], full[:2] + full[3:], "the loader did not confirm the model cache that was checked"),
+        ({"a": text}, {"a": text}, here, full[:3], "the run did not show a loaded model"),
+    )
+    notes, good = [], ""
+    for number, (saved, later, hosts, lines, expected) in enumerate(cases, 1):
+        cache = Path(tempfile.mkdtemp(prefix="part8-model-case-"))
+        snapshots = cache / MODEL_CACHE / "snapshots"
+
+        def save(copies):
+            if snapshots.exists():
+                shutil.rmtree(snapshots)
+            for revision, bodies in copies.items():
+                (snapshots / revision).mkdir(parents=True)
+                for name, body in bodies.items():
+                    (snapshots / revision / name).write_text(body, encoding="utf-8")
+
+        save(saved)
+        before = model_before(cache, wanted)
+        save(later)
+        values = {"read": "read " + str(snapshots / list(later)[0]), "cache": "cache " + str(cache)}
+        if lines:
+            text_lines = "".join(values.get(line, line) + "\n" for line in lines)
+            (cache / "model.txt").write_text(text_lines, encoding="utf-8")
+        if hosts:
+            (cache / "hosts.txt").write_text("\n".join([CONTROL_HOST] + hosts), encoding="utf-8")
+        else:
+            (cache / "hosts.txt").write_text(CONTROL_HOST, encoding="utf-8")
+        kept = capture_run("local", cache, before, wanted, reviewed)
+        # What happens to the files after the run must not change what the run proved.
+        save({list(later)[0]: other if later[list(later)[0]] == text else text})
+        found = captured_run("local", kept)["model_problem"]
+        good = kept if number == 1 else good
+        if found != expected:
+            notes.append("model case " + str(number) + ": " + (found or "accepted"))
+    if not captured_run("local", None)["model_problem"] or not captured_run("colab", good)["model_problem"]:
+        notes.append("missing evidence was accepted")
+    return notes
 
 
 def host_controls():
@@ -1148,42 +1572,66 @@ def host_controls():
     notes = []
     if "STAND-IN SAW " + other not in output_text(notebook.cells[1]):
         notes.append("stand-in: " + output_text(notebook.cells[1])[-200:])
-    if host_evidence(session, True) != ([other], "unexpected host " + other):
-        notes.append("a request to another host: " + str(host_evidence(session, True)))
+    if host_evidence(session) != ([other], "unexpected host " + other):
+        notes.append("a request to another host: " + str(host_evidence(session)))
     no_record = "no host record"
     no_control = "the record misses its own control connection"
-    no_model = "the run loaded the model but its host is not in the record"
     cases = (
-        (None, True, no_record),
-        ("", True, no_control),
-        ("huggingface.co\n", True, no_control),
-        ("127.0.0.1\n", False, no_model),
-        ("127.0.0.1\ngithub.com\n", False, no_model),
-        ("127.0.0.1\n", True, ""),
-        ("127.0.0.1\nHuggingFace.co.\ncdn.hf.co\n", False, ""),
-        ("127.0.0.1\nhuggingface.co.example.invalid\n", False, "unexpected host huggingface.co.example.invalid"),
-        ("127.0.0.1\nnothf.co\n", True, "unexpected host nothf.co"),
+        (None, no_record),
+        ("", no_control),
+        ("huggingface.co\n", no_control),
+        ("127.0.0.1\n", ""),
+        ("127.0.0.1\ngithub.com\n", ""),
+        ("127.0.0.1\nHuggingFace.co.\ncdn.hf.co\n", ""),
+        ("127.0.0.1\nhuggingface.co.example.invalid\n", "unexpected host huggingface.co.example.invalid"),
+        ("127.0.0.1\nhuggingface.co\nmodel-provider.invalid\n", "unexpected host model-provider.invalid"),
+        ("127.0.0.1\nnothf.co\n", "unexpected host nothf.co"),
+        ("huggingface.co\nmodel-provider.invalid\n", "unexpected host model-provider.invalid"),
     )
-    for text, offline, expected in cases:
+    for text, expected in cases:
         folder = Path(tempfile.mkdtemp(prefix="part8-host-case-"))
         if text is not None:
             (folder / "hosts.txt").write_text(text, encoding="utf-8")
-        found = host_evidence(folder, offline)[1]
+        found = host_evidence(folder)[1]
         if found != expected:
             notes.append(repr(text) + ": " + (found or "accepted"))
     return notes
 
 
-def check_hosts(sessions):
-    """The hosts the reference runs really used, read from the record each run wrote."""
-    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in ("1", "ON", "YES", "TRUE")
-    bad = []
-    for name, session in sessions.items():
-        hosts, problem = host_evidence(session, offline)
-        print("HOSTS " + name + " " + (", ".join(hosts) or "none") + (" (offline)" if offline else ""), flush=True)
-        if problem:
-            bad.append(name + ": " + problem)
-    bad += ["control: " + note for note in host_controls()]
+MODEL_OUTCOMES = ("not-proven", "unreadable", "incomplete", "damaged", "unverified", "changed", "expected")
+
+
+def check_hosts(evidence):
+    """The hosts and the model copy the reference runs really used, from the evidence captured when each run ended."""
+    bad, model_bad, host_results, model_results = [], [], [], []
+
+    def revision(copy):
+        return copy["folder"] if re.fullmatch(r"[0-9a-f]{40}", copy["folder"]) else "no-revision"
+
+    for name in ("local", "colab"):
+        run = captured_run(name, evidence.get(name))
+        copy, before = run["copy"], run["before"]
+        host = "ok" if not run["host_problem"] else "evidence-missing"
+        if run["host_problem"].startswith("unexpected host"):
+            host = "unexpected-host"
+        model = copy["kind"]
+        if run["model_problem"] and model == "expected":
+            model = "not-proven"
+        print("HOSTS " + name + " " + (" ".join(host_words(run["hosts"])) or "none"), flush=True)
+        print("HOST RESULT " + name + " " + host, flush=True)
+        print("MODEL BEFORE " + name + " " + before["kind"] + " " + revision(before), flush=True)
+        print("MODEL LOADED " + name + " " + copy["kind"] + " " + revision(copy), flush=True)
+        for file, (size, digest, saved) in sorted(copy["files"].items()):
+            print("MODEL FILE " + name + " " + file + " " + str(size) + " " + digest + " " + saved, flush=True)
+        print("MODEL RESULT " + name + " " + model, flush=True)
+        host_results.append(host)
+        model_results.append(model)
+        if run["host_problem"]:
+            bad.append(name + ": " + run["host_problem"])
+        if run["model_problem"]:
+            model_bad.append(name + ": " + run["model_problem"])
+    notes = ["control: " + note for note in host_controls()]
+    model_notes = ["control: " + note for note in model_controls()]
     urls = []
     for path in list((ROOT / "guided").glob("*.py")) + [NOTEBOOK]:
         text = path.read_text(encoding="utf-8")
@@ -1191,6 +1639,19 @@ def check_hosts(sessions):
             if "github.com" in url or "aiinpracticehub.com" in url:
                 continue
             urls.append(url)
+    # Two separate results for a reviewer, in fixed words. Only "ok" with "expected" can pass.
+    outcome = "ok"
+    for word, seen in (
+        ("evidence-missing", "evidence-missing" in host_results),
+        ("control-failed", notes),
+        ("unexpected-address", urls),
+        ("unexpected-host", "unexpected-host" in host_results),
+    ):
+        outcome = word if seen else outcome
+    print("HOST OUTCOME " + outcome, flush=True)
+    model_results += ["not-proven"] if model_notes else []
+    print("MODEL OUTCOME " + min(model_results, key=MODEL_OUTCOMES.index), flush=True)
+    bad += model_bad + notes + model_notes
     record(13, "hosts and zero model requests", not bad and not urls, ", ".join(bad + urls))
 
 
@@ -1203,8 +1664,6 @@ def check_printed(notebook):
         "Project ready:",
         "9414fbb",
         "Ready. Continue with Part 1.",
-        "45 chunks indexed",
-        "46 chunks indexed",
         "['return-policy.md']",
         WHAT_23,
         WHAT_24,
@@ -1214,7 +1673,6 @@ def check_printed(notebook):
         "Part 2 needs no API key.",
         "**Stop point 2.**",
         "**Your session summary**",
-        "Execution level: Complete",
         "elapsed",
         "Estimated active learning time:",
         "return-policy#6",
@@ -1223,7 +1681,9 @@ def check_printed(notebook):
         "0.455",
     ]
     missing = [item for item in needed if item not in text]
-    record(6, "printed text", not missing, "missing " + " | ".join(missing))
+    problems = [found for found in (count_problem(notebook, name) for name in COUNTS) if found]
+    problems += [found for found in (level_problem(notebook, "Complete"),) if found]
+    record(6, "printed text", not missing and not problems, "; ".join(problems + ["missing " + " | ".join(missing)]))
 
 
 def check_html(executed_path):
@@ -1308,6 +1768,7 @@ def check_session_reruns():
             captured["after_r1"] = output_text(nb.cells[finish_index])
             run([find_cell(nb, "get_project()"), finish_index])
             captured["after_r4"] = output_text(nb.cells[finish_index])
+            captured["level_r4"] = level_problem(nb, "Complete")
 
         execute(notebook, session, between=between)
         before = captured.get("before", "")
@@ -1340,7 +1801,7 @@ def check_session_reruns():
         r4_ok = (
             started_before
             and started_before == _started_clock(later)
-            and "Execution level: Complete" in later
+            and captured.get("level_r4") == ""
             and time_before == _summary_line(later, "Time to stop point 1:")
             and "Step 2.3: " + new_prediction in later
             and "Step 2.4: " + kept_prediction in later
@@ -1358,7 +1819,7 @@ def check_session_reruns():
             "R4",
             "rerunning Step 0.1 does not reset the summary",
             r4_ok,
-            "started " + started_before + " -> " + _started_clock(later) + " sessions " + str(sessions),
+            captured.get("level_r4", "status: no summary was captured") + " started " + started_before + " -> " + _started_clock(later) + " sessions " + str(sessions),
         )
     except Exception as exc:
         record("R1", "rerun keeps the new sentence and prediction", False, str(exc))
@@ -2335,8 +2796,14 @@ for name, faults in (
 index = folder / ".git" / "index"
 kept = index.read_bytes()
 index.write_bytes(b"broken"); step("broken index"); index.write_bytes(kept); step("again after broken index")
-(folder / "part5" / "a.txt").write_text("two\n", encoding="utf-8"); step("changed file")
-(folder / "part5" / "a.txt").write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+text = folder / "part5" / "a.txt"
+# Another length. After a same-second change of equal length, git status may rewrite its own index.
+text.write_text("changed\n", encoding="utf-8"); step("changed file")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+# The same length, with a file time that Git has not recorded.
+earlier = text.stat().st_mtime - 10
+text.write_text("two\n", encoding="utf-8"); os.utime(text, (earlier, earlier)); step("changed file, same length")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file, same length")
 (folder / "part5" / "b.txt").write_text("new\n", encoding="utf-8"); step("extra file"); (folder / "part5" / "b.txt").unlink()
 git("checkout", "-q", "--detach", other); step("other commit")
 '''
@@ -2352,9 +2819,9 @@ def check_project_status():
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
         rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
         shown = str(folder)
-    if done.returncode != 0 or len(rows) != 17:
-        return False, "%d of 17 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
-    wrong = {"changed file", "extra file", "other commit"}
+    if done.returncode != 0 or len(rows) != 19:
+        return False, "%d of 19 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    wrong = {"changed file", "changed file, same length", "extra file", "other commit"}
     problems = []
     for row in rows:
         name, text = row["name"], " ".join(row["text"].split())
@@ -2364,7 +2831,7 @@ def check_project_status():
         found = tuple(min(1, count) for count in counts)
         if found != expected or row["stopped"] == ready or row["fetched"] != ready or not row["same"]:
             problems.append(name)
-    return not problems, "wrong result: " + "; ".join(problems) if problems else "17 cases"
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "19 cases"
 
 
 KEPT_NUMPY = (
@@ -3443,9 +3910,14 @@ def main():
     check_static_boundaries()
 
     session = tempfile.mkdtemp(prefix="part8-ref-")
-    local = prepare(session, "local", probe=True)
+    local = prepare(session, "local", probe=True, model=True)
+    evidence, before_run = {}, model_before()
     try:
-        local, times = execute_timed(local, session)
+        try:
+            local, times = execute_timed(local, session)
+        finally:
+            # Now, before anything else can use or change the model cache.
+            evidence["local"] = capture_run("local", session, before_run)
     except Exception as exc:
         record(3, "reference run local", False, str(exc))
         local = None
@@ -3461,9 +3933,13 @@ def main():
     check_objectives(local)
 
     colab_session = tempfile.mkdtemp(prefix="part8-colab-")
-    colab = prepare(colab_session, "colab")
+    colab = prepare(colab_session, "colab", model=True)
+    before_run = model_before()
     try:
-        colab = execute(colab, colab_session)
+        try:
+            colab = execute(colab, colab_session)
+        finally:
+            evidence["colab"] = capture_run("colab", colab_session, before_run)
         errors = failed_cells(colab)
         record(4, "reference run simulated colab", not errors, "\n".join(item[1] for item in errors[:3]))
     except Exception as exc:
@@ -3476,7 +3952,7 @@ def main():
     _guard(check_rerun)
     _guard(check_isolation)
     check_feedback_and_details(local)
-    check_hosts({"local": session, "colab": colab_session})
+    check_hosts(evidence)
     check_session_reruns()
     check_second_session()
     check_restart_continues_session()

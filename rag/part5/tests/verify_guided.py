@@ -376,11 +376,21 @@ def cell_text(cell):
 
 def output_text(cell):
     chunks = []
+    stdout_open = False  # the last chunk is stdout, so the next stdout output continues it
     for item in cell.get("outputs", []):
         if item.get("output_type") == "stream":
             text = item.get("text", "")
-            chunks.append("".join(text) if isinstance(text, list) else text)
-        elif item.get("output_type") == "error":
+            text = "".join(text) if isinstance(text, list) else text
+            stdout = item.get("name") == "stdout"
+            # One print() can arrive as several stdout outputs. Join those with no added line break.
+            if stdout and stdout_open:
+                chunks[-1] += text
+            else:
+                chunks.append(text)
+            stdout_open = stdout
+            continue
+        stdout_open = False
+        if item.get("output_type") == "error":
             chunks.append("\n".join(item.get("traceback", [])))
         else:
             data = item.get("data", {})
@@ -4680,7 +4690,7 @@ def check_exposure_controls():
     whole, part, encoded = "value 1 is shown", "part of value 1 is shown", "value 1 is shown encoded"
     cases = (
         ("whole", [[stream("key " + value)]], whole, True),
-        ("two prints", [[stream(left), stream(right)]], whole, False),
+        ("two prints", [[stream(left), stream(right)]], whole, True),
         ("two cells", [[stream(left + "\n")], [stream("other text\n"), stream(right)]], part, False),
         ("one character per line", [[stream("\n".join(value))]], whole, False),
         ("inside HTML tags", [[shown(text_html="<b>" + left + "</b><i>" + right + "</i>", text_plain="ok")]], whole, False),
@@ -5678,8 +5688,14 @@ for name, faults in (
 index = folder / ".git" / "index"
 kept = index.read_bytes()
 index.write_bytes(b"broken"); step("broken index"); index.write_bytes(kept); step("again after broken index")
-(folder / "part5" / "a.txt").write_text("two\n", encoding="utf-8"); step("changed file")
-(folder / "part5" / "a.txt").write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+text = folder / "part5" / "a.txt"
+# Another length. After a same-second change of equal length, git status may rewrite its own index.
+text.write_text("changed\n", encoding="utf-8"); step("changed file")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+# The same length, with a file time that Git has not recorded.
+earlier = text.stat().st_mtime - 10
+text.write_text("two\n", encoding="utf-8"); os.utime(text, (earlier, earlier)); step("changed file, same length")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file, same length")
 (folder / "part5" / "b.txt").write_text("new\n", encoding="utf-8"); step("extra file"); (folder / "part5" / "b.txt").unlink()
 git("checkout", "-q", "--detach", other); step("other commit")
 '''
@@ -5695,9 +5711,9 @@ def check_project_status():
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
         rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
         shown = str(folder)
-    if done.returncode != 0 or len(rows) != 17:
-        return False, "%d of 17 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
-    wrong = {"changed file", "extra file", "other commit"}
+    if done.returncode != 0 or len(rows) != 19:
+        return False, "%d of 19 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    wrong = {"changed file", "changed file, same length", "extra file", "other commit"}
     problems = []
     for row in rows:
         name, text = row["name"], " ".join(row["text"].split())
@@ -5707,7 +5723,7 @@ def check_project_status():
         found = tuple(min(1, count) for count in counts)
         if found != expected or row["stopped"] == ready or row["fetched"] != ready or not row["same"]:
             problems.append(name)
-    return not problems, "wrong result: " + "; ".join(problems) if problems else "17 cases"
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "19 cases"
 
 
 KEPT_NUMPY = (

@@ -2144,8 +2144,14 @@ for name, faults in (
 index = folder / ".git" / "index"
 kept = index.read_bytes()
 index.write_bytes(b"broken"); step("broken index"); index.write_bytes(kept); step("again after broken index")
-(folder / "part5" / "a.txt").write_text("two\n", encoding="utf-8"); step("changed file")
-(folder / "part5" / "a.txt").write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+text = folder / "part5" / "a.txt"
+# Another length. After a same-second change of equal length, git status may rewrite its own index.
+text.write_text("changed\n", encoding="utf-8"); step("changed file")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file")
+# The same length, with a file time that Git has not recorded.
+earlier = text.stat().st_mtime - 10
+text.write_text("two\n", encoding="utf-8"); os.utime(text, (earlier, earlier)); step("changed file, same length")
+text.write_text("one\n", encoding="utf-8"); git("status", "--porcelain"); step("again after changed file, same length")
 (folder / "part5" / "b.txt").write_text("new\n", encoding="utf-8"); step("extra file"); (folder / "part5" / "b.txt").unlink()
 git("checkout", "-q", "--detach", other); step("other commit")
 '''
@@ -2161,9 +2167,9 @@ def check_project_status():
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
         rows = [json.loads(line[5:]) for line in done.stdout.splitlines() if line.startswith("CASE ")]
         shown = str(folder)
-    if done.returncode != 0 or len(rows) != 17:
-        return False, "%d of 17 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
-    wrong = {"changed file", "extra file", "other commit"}
+    if done.returncode != 0 or len(rows) != 19:
+        return False, "%d of 19 cases, exit %d: %s" % (len(rows), done.returncode, "; ".join(done.stderr.strip().splitlines()[-1:]))
+    wrong = {"changed file", "changed file, same length", "extra file", "other commit"}
     problems = []
     for row in rows:
         name, text = row["name"], " ".join(row["text"].split())
@@ -2173,7 +2179,7 @@ def check_project_status():
         found = tuple(min(1, count) for count in counts)
         if found != expected or row["stopped"] == ready or row["fetched"] != ready or not row["same"]:
             problems.append(name)
-    return not problems, "wrong result: " + "; ".join(problems) if problems else "17 cases"
+    return not problems, "wrong result: " + "; ".join(problems) if problems else "19 cases"
 
 
 KEPT_NUMPY = (
