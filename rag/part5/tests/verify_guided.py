@@ -2309,6 +2309,8 @@ def check_r8():
             "number": 1,
             "time": "2020-01-01T00:04:00",
             "kind": "live",
+            "provider": "gemini",
+            "model": "gemini-test",
             "outcome": "ok",
             "text": "old answer",
         },
@@ -2317,7 +2319,10 @@ def check_r8():
             "number": 2,
             "time": "2020-01-01T00:04:01",
             "kind": "live",
+            "provider": "gemini",
+            "model": "gemini-test",
             "outcome": "error",
+            "error_type": "AuthenticationError",
         },
     ]
     _write_json(session, "part5_pilot_log.json", events)
@@ -5211,7 +5216,11 @@ def check_key_state():
 
 
 def check_replay_guidance():
-    """Eight messages lead back to the recorded answers. None tells the reader to type a call."""
+    """Nine messages lead back to the recorded answers. None tells the reader to type a call.
+
+    Eight carry one of the five known endings. The ninth is _UNUSABLE, for a reply with no
+    usable answer text. It is told apart by its assignment, its guidance and the place that shows it.
+    """
     import ast
 
     place = "go back to Recorded answers at the start of Part 3"
@@ -5224,25 +5233,48 @@ def check_replay_guidance():
         ("Run Step 3.1 first, or " + place + ", and then go to Part 4.", 1),
         ("To go on without a key, " + place + ". Then go to Part 4.", 1),
     )
+    again = "If it happens again, use the recorded answers instead. They need no key: " + place + "."
     source = (ROOT / "guided" / "live.py").read_text(encoding="utf-8")
     texts = []
+    unusable = []
     typed = []
     for path in sorted((ROOT / "guided").glob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        ninth = [
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign) and [ast.unparse(name) for name in node.targets] == ["_UNUSABLE"]
+        ]
+        for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 if place in node.value:
-                    texts.append((path.name, node.value))
+                    (unusable if node in ninth else texts).append((path.name, node.value))
                 if "show_recorded_run()" in node.value:
                     typed.append(path.name)
     counts = [(sum(ending in text for _name, text in texts), wanted) for ending, wanted in endings]
+    # The ninth text has one assignment, and only the branch for an unusable reply shows it.
+    nodes = list(ast.walk(ast.parse(source)))
+    named = sorted(type(node.ctx).__name__ for node in nodes if isinstance(node, ast.Name) and node.id == "_UNUSABLE")
+    shown = [
+        ast.unparse(line)
+        for node in nodes
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "unusable"
+        for line in node.body
+        if ast.unparse(line).startswith("stop('problem', _UNUSABLE,")
+    ]
+    guided = [name == "live.py" and text.endswith(again) and text.count(place) == 1 for name, text in unusable]
     ok = (
         not typed
+        and guided == [True]
+        and named == ["Load", "Store"]
+        and len(shown) == 1
         and [name for name, _text in texts] == ["live.py"] * 8
         and all(found == wanted for found, wanted in counts)
         and source.count("def show_recorded_run():") == 1
         and cell_text(load_nb().cells[44]).splitlines()[-1] == "show_recorded_run()"
     )
-    return ok, "eight messages" if ok else "%d texts, %s, typed calls %s" % (len(texts), counts, typed)
+    detail = "%d texts, %s, ninth text %s, names %s, shown %d, typed calls %s"
+    return ok, "nine messages" if ok else detail % (len(texts) + len(unusable), counts, guided, named, len(shown), typed)
 
 
 def check_n1(reader_cells, reader_path):
