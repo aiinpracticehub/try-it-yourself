@@ -3752,6 +3752,40 @@ def _fixture_marked(path, cell_number, text):
     return _path_marks(judged) or _drive_path_in(text) or named
 
 
+def _allow_setup_escapes(path, text):
+    """Drop three approved Unicode literals before leftover-backslash marks.
+
+    Only guided/setup.py qualifies. Each literal must stand in its exact approved
+    expression and occur once in the file. Everything else stays, also on its line.
+    """
+    import ast
+
+    if Path(path).resolve() != (ROOT / "guided" / "setup.py").resolve():
+        return text
+    escape = chr(92) + "u"
+    signs = '"' + "".join(escape + code for code in ("115f", "1160", "2800", "3164", "ffa0")) + '"'
+    half = '"[' + escape + "d800-" + escape + 'dfff]"'
+    mark = '"' + escape + 'fffd"'
+    approved = (
+        ("_INVISIBLE_SIGNS = " + signs, signs),
+        ("_HALF_CHARACTER = re.compile(" + half + ")", half),
+        ("_HALF_CHARACTER.sub(" + mark + ', str(text or ""))', mark),
+    )
+    # Real code only. The same words in a comment or inside a string are not an expression.
+    try:
+        found = {
+            ast.get_source_segment(text, node)
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, (ast.Assign, ast.Call))
+        }
+    except (SyntaxError, ValueError):
+        return text
+    for expression, literal in approved:
+        if expression in found and text.count(literal) == 1:
+            text = text.replace(literal, '""', 1)
+    return text
+
+
 def check_portable():
     names = _portable_names()
     windows = []
@@ -3778,7 +3812,7 @@ def check_portable():
             if named:
                 bad.append(path.name)
             continue
-        judged = sample
+        judged = _allow_setup_escapes(path, sample)
         if path.suffix == ".ipynb":
             judged = _notebook_marks_text(path, data)
         # Name and drive-path checks stay on the unmodified text. The Cell 3

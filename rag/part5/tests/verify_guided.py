@@ -6314,6 +6314,40 @@ def _portable_names():
     return [name for name in names if len(name) > 3]
 
 
+def _allow_setup_escapes(path, text):
+    """Drop three approved Unicode literals before leftover-backslash marks.
+
+    Only guided/setup.py qualifies. Each literal must stand in its exact approved
+    expression and occur once in the file. Everything else stays, also on its line.
+    """
+    import ast
+
+    if Path(path).resolve() != (ROOT / "guided" / "setup.py").resolve():
+        return text
+    escape = chr(92) + "u"
+    signs = '"' + "".join(escape + code for code in ("115f", "1160", "2800", "3164", "ffa0")) + '"'
+    half = '"[' + escape + "d800-" + escape + 'dfff]"'
+    mark = '"' + escape + 'fffd"'
+    approved = (
+        ("_INVISIBLE_SIGNS = " + signs, signs),
+        ("_HALF_CHARACTER = re.compile(" + half + ")", half),
+        ("_HALF_CHARACTER.sub(" + mark + ', str(text or ""))', mark),
+    )
+    # Real code only. The same words in a comment or inside a string are not an expression.
+    try:
+        found = {
+            ast.get_source_segment(text, node)
+            for node in ast.walk(ast.parse(text))
+            if isinstance(node, (ast.Assign, ast.Call))
+        }
+    except (SyntaxError, ValueError):
+        return text
+    for expression, literal in approved:
+        if expression in found and text.count(literal) == 1:
+            text = text.replace(literal, '""', 1)
+    return text
+
+
 def check_portable():
     names = _portable_names()
     windows = []
@@ -6351,8 +6385,10 @@ def check_portable():
             if named or marker in text or drive:
                 bad.append(path.name)
             continue
-        marked = _path_marks(sample)
-        if path.suffix == ".ipynb":
+        judged = _allow_setup_escapes(path, sample)
+        marked = _path_marks(judged)
+        # The drive check stays on the unmodified text.
+        if path.suffix == ".ipynb" or judged != sample:
             slash = chr(92)
             drive = re.search("(?<![A-Za-z])[A-Za-z]:" + re.escape(slash) + "[A-Za-z]", text)
             marked = marked or drive is not None
